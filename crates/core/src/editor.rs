@@ -1680,6 +1680,11 @@ impl Editor {
     }
 
     pub fn set_size(&mut self, size: SizeLevel) {
+        if self.current_style().is_some() {
+            for t in Tool::ALL {
+                self.styles[t.index()].size = size;
+            }
+        }
         self.update_style(|s| s.size = size);
     }
 
@@ -2939,11 +2944,42 @@ mod tests {
         for tool in Tool::ALL {
             e.toggle_tool(tool);
             assert_eq!(e.current_style().unwrap().1.size, SizeLevel::Small, "{tool:?}");
-            for size in [SizeLevel::Medium, SizeLevel::Large] {
+        }
+        for tool in Tool::ALL {
+            e.toggle_tool(tool);
+            for size in [SizeLevel::Small, SizeLevel::Medium, SizeLevel::Large] {
                 e.set_size(size);
                 assert_eq!(e.current_style().unwrap().1.size, size, "{tool:?}");
             }
         }
+    }
+
+    #[test]
+    fn chosen_size_carries_across_tools_within_a_single_session() {
+        let mut e = editor();
+        drag(&mut e, (0.0, 0.0), (400.0, 300.0));
+        // Change a drawn shape's boldness to Large -> switching to other tools keeps Large by default.
+        e.toggle_tool(Tool::Ellipse);
+        drag(&mut e, (50.0, 50.0), (150.0, 120.0));
+        e.set_size(SizeLevel::Large);
+        assert_eq!(shapes_of(&e)[0].style.size, SizeLevel::Large);
+
+        for tool in Tool::ALL {
+            e.toggle_tool(tool);
+            assert_eq!(e.current_style().unwrap().1.size, SizeLevel::Large, "{tool:?}");
+        }
+
+        // Changing boldness before drawing updates the default for all tools without mutating unselected shapes.
+        e.set_size(SizeLevel::Medium);
+        e.toggle_tool(Tool::Rect);
+        assert_eq!(e.current_style().unwrap().1.size, SizeLevel::Medium);
+        assert_eq!(shapes_of(&e)[0].style.size, SizeLevel::Large);
+
+        // A new session starts fresh with Small boldness.
+        let mut fresh = editor();
+        drag(&mut fresh, (0.0, 0.0), (400.0, 300.0));
+        fresh.toggle_tool(Tool::Text);
+        assert_eq!(fresh.current_style().unwrap().1.size, SizeLevel::Small);
     }
 
     #[test]
