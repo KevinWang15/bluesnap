@@ -16,7 +16,12 @@ app="$work/input/$app_name.app"
 plist="$app/Contents/Info.plist"
 test "$(plutil -extract CFBundleIdentifier raw "$plist")" = "$bundle_id"
 executable=$(plutil -extract CFBundleExecutable raw "$plist")
-lipo -verify_arch "$@" "$app/Contents/MacOS/$executable"
+actual_archs=$(lipo -archs "$app/Contents/MacOS/$executable" | xargs -n1 | LC_ALL=C sort)
+expected_archs=$(printf '%s\n' "$@" | LC_ALL=C sort)
+if [[ "$actual_archs" != "$expected_archs" ]]; then
+    echo "Unexpected architectures in $app_name: $actual_archs" >&2
+    exit 1
+fi
 
 keychain_password=$(openssl rand -hex 32)
 security create-keychain -p "$keychain_password" "$keychain"
