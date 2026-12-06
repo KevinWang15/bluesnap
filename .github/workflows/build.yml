@@ -5,9 +5,14 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      notarize_macos:
+        description: Sign and notarize the Mac app for distribution
+        type: boolean
+        default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -46,16 +51,8 @@ jobs:
       - name: Build release
         run: cargo build --release --locked -p bluesnap
 
-      # Always sign the complete bundle; ad-hoc signing supports local permissions.
-      # Set MACOS_CERTIFICATE_P12 (base64 .p12), MACOS_CERTIFICATE_PASSWORD and
-      # MACOS_SIGNING_IDENTITY to use a real identity for distribution and stable
-      # permission grants across rebuilds.
-      - name: Bundle and sign macOS app
+      - name: Bundle macOS app
         if: runner.os == 'macOS'
-        env:
-          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
           app=target/release/bluesnap.app
@@ -64,22 +61,8 @@ jobs:
           cp target/release/bluesnap "$app/Contents/MacOS/"
           cp packaging/macos/Info.plist "$app/Contents/"
           cp packaging/macos/AppIcon.icns "$app/Contents/Resources/"
-          if [ -n "$MACOS_CERTIFICATE_P12" ]; then
-            keychain="$RUNNER_TEMP/signing.keychain-db"
-            keychain_password="$(uuidgen)"
-            echo "$MACOS_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-            security create-keychain -p "$keychain_password" "$keychain"
-            security set-keychain-settings -lut 3600 "$keychain"
-            security unlock-keychain -p "$keychain_password" "$keychain"
-            security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-            security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain"
-            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-            codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$app"
-          else
-            echo "::warning::No signing certificate configured; ad-hoc signing. Re-enable Screen Recording if macOS ties the grant to a previous build's code hash."
-            codesign --force --sign - "$app"
-          fi
-          codesign --verify --verbose "$app"
+          codesign --force --sign - "$app"
+          codesign --verify --strict "$app"
           ditto -c -k --keepParent "$app" target/release/bluesnap-macos.zip
 
       - uses: actions/upload-artifact@v4
@@ -87,3 +70,35 @@ jobs:
           name: bluesnap-${{ matrix.name }}
           path: ${{ matrix.artifact }}
           if-no-files-found: error
+
+  notarize:
+    name: Sign and notarize macOS download
+    if: github.event_name == 'workflow_dispatch' && inputs.notarize_macos && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 45
+    environment: macos-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: bluesnap-macos-arm64
+          path: unsigned
+      - name: Sign, notarize and verify the final ZIP with Gatekeeper
+        env:
+          MAC_CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          MAC_NOTARY_APPLE_ID: ${{ secrets.MAC_NOTARY_APPLE_ID }}
+          MAC_NOTARY_APP_PASSWORD: ${{ secrets.MAC_NOTARY_APP_PASSWORD }}
+          MAC_TEAM_ID: ${{ secrets.MAC_TEAM_ID }}
+        run: bash packaging/macos/notarize.sh unsigned/bluesnap-macos.zip bluesnap com.kevinwang15.bluesnap signed/bluesnap-macos.zip arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bluesnap-macos-arm64-notarized
+          path: signed/bluesnap-macos.zip
+          if-no-files-found: error
+          compression-level: 0
