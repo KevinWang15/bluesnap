@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+#[cfg(not(windows))]
 use bluesnap_core::render::to_rgba_straight;
 use bluesnap_core::editor::SaveSnapshot;
 use bluesnap_core::Pixmap;
@@ -29,14 +30,21 @@ pub fn copy_to_clipboard(image: Pixmap, cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.background_executor()
             .spawn(async move {
-                let data = arboard::ImageData {
-                    width: image.width() as usize,
-                    height: image.height() as usize,
-                    bytes: to_rgba_straight(&image).into(),
-                };
-                match arboard::Clipboard::new().and_then(|mut c| c.set_image(data)) {
+                #[cfg(windows)]
+                let result = crate::clipboard::write_windows_image(&image, None, None);
+                #[cfg(not(windows))]
+                let result = arboard::Clipboard::new()
+                    .and_then(|mut c| {
+                        c.set_image(arboard::ImageData {
+                            width: image.width() as usize,
+                            height: image.height() as usize,
+                            bytes: to_rgba_straight(&image).into(),
+                        })
+                    })
+                    .map_err(anyhow::Error::from);
+                match result {
                     Ok(()) => log::info!("copied {}x{} to clipboard", image.width(), image.height()),
-                    Err(e) => log::error!("copy to clipboard failed: {e}"),
+                    Err(e) => log::error!("copy to clipboard failed: {e:#}"),
                 }
             })
             .await;

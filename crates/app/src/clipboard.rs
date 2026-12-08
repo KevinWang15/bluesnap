@@ -125,27 +125,140 @@ fn write_formats(clipboard: &ClipboardContext, pixels: Pixmap, encoded: Option<V
     clipboard.set(formats).map_err(anyhow::Error::from_boxed)
 }
 
+#[cfg(any(windows, test))]
+fn write_bottom_up_bgra(out: &mut Vec<u8>, pixels: &Pixmap) {
+    let bgra = bluesnap_core::render::to_bgra_straight(pixels);
+    let stride = pixels.width() as usize * 4;
+    for row in bgra.chunks_exact(stride).rev() {
+        out.extend_from_slice(row);
+    }
+}
+
+/// Encodes `pixels` as a standard 40-byte `BITMAPINFOHEADER` (`CF_DIB`) with
+/// `biCompression = BI_RGB (0)` and bottom-up 32-bit BGRA rows.
+///
+/// Using `BI_RGB` with a 40-byte header avoids the Windows `CF_DIB` bug where
+/// `BITMAPV4HEADER` + `BI_BITFIELDS` causes readers and the OS clipboard
+/// synthesizer to skip an extra 12 bytes (3 pixels), shifting the image left
+/// by 3 columns and wrapping the left edge onto the right border.
+#[cfg(any(windows, test))]
+fn encode_dib(pixels: &Pixmap) -> Vec<u8> {
+    const HEADER_SIZE: u32 = 40;
+    const BI_RGB: u32 = 0;
+    let (w, h) = (pixels.width(), pixels.height());
+    let image_size = w * h * 4;
+    let mut out = Vec::with_capacity(HEADER_SIZE as usize + image_size as usize);
+    out.extend_from_slice(&HEADER_SIZE.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&BI_RGB.to_le_bytes());
+    out.extend_from_slice(&image_size.to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]); // biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant
+    debug_assert_eq!(out.len(), HEADER_SIZE as usize);
+    write_bottom_up_bgra(&mut out, pixels);
+    out
+}
+
+/// Encodes `pixels` as a 124-byte `BITMAPV5HEADER` (`CF_DIBV5`) with
+/// `bV5Compression = BI_RGB (0)` and bottom-up 32-bit BGRA rows so alpha-aware
+/// Windows readers get straight BGRA without triggering `BI_BITFIELDS` 12-byte
+/// offset bugs in legacy consumers or Windows's `CF_DIB` synthesizer.
+#[cfg(any(windows, test))]
+fn encode_dibv5(pixels: &Pixmap) -> Vec<u8> {
+    const HEADER_SIZE: u32 = 124;
+    const BI_RGB: u32 = 0;
+    const LCS_SRGB: u32 = 0x7352_4742;
+    const LCS_GM_IMAGES: u32 = 4;
+    let (w, h) = (pixels.width(), pixels.height());
+    let image_size = w * h * 4;
+    let mut out = Vec::with_capacity(HEADER_SIZE as usize + image_size as usize);
+    out.extend_from_slice(&HEADER_SIZE.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // bV5Planes
+    out.extend_from_slice(&32u16.to_le_bytes()); // bV5BitCount
+    out.extend_from_slice(&BI_RGB.to_le_bytes());
+    out.extend_from_slice(&image_size.to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]); // pels/meter, clrUsed, clrImportant
+    out.extend_from_slice(&0x00FF_0000u32.to_le_bytes()); // bV5RedMask
+    out.extend_from_slice(&0x0000_FF00u32.to_le_bytes()); // bV5GreenMask
+    out.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // bV5BlueMask
+    out.extend_from_slice(&0xFF00_0000u32.to_le_bytes()); // bV5AlphaMask
+    out.extend_from_slice(&LCS_SRGB.to_le_bytes());
+    out.extend_from_slice(&[0u8; 48]); // bV5Endpoints (36) + bV5Gamma{Red,Green,Blue} (12)
+    out.extend_from_slice(&LCS_GM_IMAGES.to_le_bytes());
+    out.extend_from_slice(&[0u8; 12]); // bV5ProfileData, bV5ProfileSize, bV5Reserved
+    debug_assert_eq!(out.len(), HEADER_SIZE as usize);
+    write_bottom_up_bgra(&mut out, pixels);
+    out
+}
+
 #[cfg(windows)]
-fn write_formats(_: &ClipboardContext, pixels: Pixmap, encoded: Option<Vec<u8>>, text: Option<String>) -> Result<()> {
-    use clipboard_win::{formats::CF_DIB, options::NoClear, raw};
+pub(crate) fn write_windows_image(pixels: &Pixmap, encoded: Option<&[u8]>, text: Option<&str>) -> Result<()> {
+    use clipboard_win::{
+        formats::{CF_DIB, CF_DIBV5},
+        options::NoClear,
+        raw,
+    };
     let png = pixels.encode_png()?;
-    // Some applications only accept a DIB. The encoder emits a 14-byte BMP
-    // file header followed by the DIB header, channel masks and bitmap bits.
-    let mut bmp = Vec::new();
-    image::codecs::bmp::BmpEncoder::new(&mut bmp).encode(
-        &bluesnap_core::render::to_rgba_straight(&pixels), pixels.width(), pixels.height(), image::ExtendedColorType::Rgba8,
-    )?;
+    let dibv5 = encode_dibv5(pixels);
+    let dib = encode_dib(pixels);
     let png_format = clipboard_win::register_format("PNG").context("Could not register PNG clipboard format")?;
-    let element_format = clipboard_win::register_format(ELEMENT_FORMAT).context("Could not register element clipboard format")?;
+    let element_format = encoded
+        .is_some()
+        .then(|| clipboard_win::register_format(ELEMENT_FORMAT).context("Could not register element clipboard format"))
+        .transpose()?;
     let _open = clipboard_win::Clipboard::new_attempts(10)?;
     raw::empty()?;
     raw::set_without_clear(png_format.get(), &png)?;
-    raw::set_without_clear(CF_DIB, &bmp[14..])?;
-    if let Some(bytes) = encoded {
-        raw::set_without_clear(element_format.get(), &bytes)?;
+    raw::set_without_clear(CF_DIBV5, &dibv5)?;
+    raw::set_without_clear(CF_DIB, &dib)?;
+    if let (Some(fmt), Some(bytes)) = (element_format, encoded) {
+        raw::set_without_clear(fmt.get(), bytes)?;
     }
     if let Some(text) = text {
-        raw::set_string_with(&text, NoClear)?;
+        raw::set_string_with(text, NoClear)?;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn write_formats(_: &ClipboardContext, pixels: Pixmap, encoded: Option<Vec<u8>>, text: Option<String>) -> Result<()> {
+    write_windows_image(&pixels, encoded.as_deref(), text.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_dib_and_dibv5_use_bi_rgb_and_preserve_edge_columns_without_shift() {
+        // 5x2 image: leftmost 3 cols dark (15, 16, 21), rightmost 2 cols white (255, 255, 255),
+        // with distinct top/bottom rows to verify bottom-up ordering too.
+        let mut rgba = Vec::new();
+        let top = [[15, 16, 21, 255], [15, 16, 21, 255], [15, 16, 21, 255], [255, 255, 255, 255], [255, 255, 255, 255]];
+        let bot = [[1, 2, 3, 255], [4, 5, 6, 255], [7, 8, 9, 255], [200, 210, 220, 255], [250, 251, 252, 255]];
+        for px in top.into_iter().chain(bot) {
+            rgba.extend_from_slice(&px);
+        }
+        let pixmap = pixmap_from_straight_rgba(5, 2, rgba).unwrap();
+
+        let dib = encode_dib(&pixmap);
+        assert_eq!(dib.len(), 40 + 5 * 2 * 4);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0); // BI_RGB, never BI_BITFIELDS
+        // Bottom row starts right at offset 40, pixel 0 is [B, G, R, A] = [3, 2, 1, 255].
+        assert_eq!(&dib[40..44], &[3, 2, 1, 255]);
+        // Top row rightmost pixel (x=4, y=0) sits at the very end and stays pure white (no wrap from x=0..3).
+        assert_eq!(&dib[dib.len() - 4..], &[255, 255, 255, 255]);
+
+        let dibv5 = encode_dibv5(&pixmap);
+        assert_eq!(dibv5.len(), 124 + 5 * 2 * 4);
+        assert_eq!(u32::from_le_bytes(dibv5[0..4].try_into().unwrap()), 124);
+        assert_eq!(u32::from_le_bytes(dibv5[16..20].try_into().unwrap()), 0); // BI_RGB
+        assert_eq!(&dibv5[124..128], &[3, 2, 1, 255]);
+        assert_eq!(&dibv5[dibv5.len() - 4..], &[255, 255, 255, 255]);
+    }
 }
