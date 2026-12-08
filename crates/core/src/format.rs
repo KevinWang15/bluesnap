@@ -10,7 +10,9 @@ use crate::composition::{Composition, Element, ImageAsset, ImageId, MAX_IMAGE_PI
 use crate::geom::{Point, Rect};
 use crate::pixels::{par_map, pixmap_from_rgba, pixmap_from_straight_rgba, to_rgba_straight};
 use crate::shape::{Geometry, RedactShape, Shape};
-use crate::style::{ArrowStyle, Color, CounterFormat, RedactEffect, SizeLevel, Style, TextStyle};
+use crate::style::{
+    ArrowStyle, Color, CounterFormat, DEFAULT_SPOTLIGHT_OPACITY, RedactEffect, SizeLevel, Style, TextStyle,
+};
 
 const FORMAT_MAGIC: &str = "bluesnap";
 const FORMAT_VERSION: i32 = 1;
@@ -418,6 +420,11 @@ fn encode_shape(d: &mut Doc, shape: &Shape) {
                 }
             }
         }
+        Geometry::Spotlight { rect, opacity } => {
+            d.push("kind", Value::String("spotlight".into()));
+            d.push("bounds", Value::Document(encode_rect(*rect)));
+            d.push("opacity", Value::Double(*opacity as f64));
+        }
         Geometry::Text { origin, content, style, max_width, min_height } => {
             d.push("kind", Value::String("text".into()));
             d.push("origin", Value::Document(encode_point(*origin)));
@@ -538,6 +545,14 @@ fn decode_shape(d: &Doc, kind: &str) -> Result<Shape, FormatError> {
             };
             Geometry::Redact { area, effect, strength }
         }
+        "spotlight" => {
+            let rect = decode_rect(d.req_doc("bounds")?)?;
+            let opacity = match d.get("opacity") {
+                Some(_) => d.req_f32("opacity")?.clamp(0.05, 0.98),
+                None => DEFAULT_SPOTLIGHT_OPACITY,
+            };
+            Geometry::Spotlight { rect, opacity }
+        }
         "text" => {
             let origin = decode_point(d.req_doc("origin")?)?;
             let content = d.req_str("content")?.to_owned();
@@ -623,6 +638,10 @@ mod tests {
                     effect: RedactEffect::Mosaic,
                     strength: 0.25,
                 },
+                style: Style::default(),
+            },
+            Shape {
+                geometry: Geometry::Spotlight { rect: Rect::new(2.0, 3.0, 9.0, 6.0), opacity: 0.7 },
                 style: Style::default(),
             },
             Shape {

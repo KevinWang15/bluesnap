@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use bluesnap_core::{
     ArrowStyle, BACKGROUND_PALETTE, Color, CounterFormat, LayerOrder, PALETTE, RedactArea, RedactEffect, Redaction,
-    SizeLevel, THEME_BLUE, TextStyle, Tool,
+    SizeLevel, THEME_BLUE, TextStyle, Tool, spotlight_opacity_to_slider,
 };
+use gpui::components::{Input, InputState};
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, rgb, rgba, svg, white,
+    AnyElement, AnyView, App, AppContext, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder, px, rgb, rgba, svg, white,
 };
 
 use crate::canvas_view::CanvasView;
@@ -77,6 +78,7 @@ impl Action {
             Action::Tool(Tool::Highlighter) => "icons/highlighter.svg",
             Action::Tool(Tool::Counter) => "icons/counter.svg",
             Action::Tool(Tool::Redact) => "icons/mosaic.svg",
+            Action::Tool(Tool::Spotlight) => "icons/spotlight.svg",
             Action::Tool(Tool::Text) => "icons/text.svg",
             Action::Undo => "icons/undo.svg",
             Action::Redo => "icons/redo.svg",
@@ -106,6 +108,7 @@ impl Action {
             Action::Tool(Tool::Highlighter) => "Highlighter (Shift: straight line)",
             Action::Tool(Tool::Counter) => "Counter: click to place 1, 2, 3 …",
             Action::Tool(Tool::Redact) => "Redact",
+            Action::Tool(Tool::Spotlight) => "Spotlight: dim everything outside",
             Action::Tool(Tool::Text) => "Text",
             Action::Undo => {
                 if cfg!(target_os = "macos") {
@@ -170,6 +173,7 @@ const TOOLS: [Action; Tool::ALL.len()] = [
     Action::Tool(Tool::Highlighter),
     Action::Tool(Tool::Counter),
     Action::Tool(Tool::Redact),
+    Action::Tool(Tool::Spotlight),
     Action::Tool(Tool::Text),
 ];
 /// How every toolbar ends.
@@ -275,6 +279,8 @@ pub fn style_slots_ex(tool: Tool, with_layer_ops: bool) -> Vec<Slot> {
         slots.extend([Slot::Sep, item("slider".into(), SLIDER), Slot::Sep]);
         slots.extend(sizes());
         slots.extend([Slot::Sep, item("auto".into(), AUTO)]);
+    } else if tool == Tool::Spotlight {
+        slots.extend([item("spotlight-label".into(), 30.0), item("slider".into(), SLIDER), item("spotlight-pct".into(), 34.0)]);
     } else {
         slots.extend(sizes());
         if tool.uses_color() {
@@ -351,13 +357,13 @@ pub fn text_style_button(bar_x: f32) -> (f32, f32) {
     (x, w)
 }
 
-fn slider_ends(bar_x: f32) -> (f32, f32) {
-    let (x, _, w, _) = style_item(Tool::Redact, "slider", (bar_x, 0.0));
+fn slider_ends_for(tool: Tool, bar_x: f32) -> (f32, f32) {
+    let (x, _, w, _) = style_item(tool, "slider", (bar_x, 0.0));
     (x + SLIDER_INSET, x + w - SLIDER_INSET)
 }
 
-pub fn slider_value(bar_x: f32, x: f32) -> f32 {
-    let (lo, hi) = slider_ends(bar_x);
+pub fn slider_value_for(tool: Tool, bar_x: f32, x: f32) -> f32 {
+    let (lo, hi) = slider_ends_for(tool, bar_x);
     ((x - lo) / (hi - lo)).clamp(0.0, 1.0)
 }
 
@@ -802,10 +808,59 @@ fn color_chip(color: Color, chip_px: f32) -> Div {
     }
 }
 
+/// Parses a user-entered background color string (`#RGB`, `RGB`, `#RRGGBB`,
+/// `RRGGBB`, fully opaque/transparent `#RRGGBBAA`, or `"transparent"`).
+pub fn parse_bg_hex(raw: &str) -> Option<Color> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("transparent") {
+        return Some(Color::TRANSPARENT);
+    }
+    let hex = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+            Some(Color { r: r * 17, g: g * 17, b: b * 17, a: 255 })
+        }
+        6 => u32::from_str_radix(hex, 16).ok().map(Color::rgb),
+        8 => {
+            let rgba = u32::from_str_radix(hex, 16).ok()?;
+            match (rgba & 0xFF) as u8 {
+                0 => Some(Color::TRANSPARENT),
+                255 => Some(Color::rgb(rgba >> 8)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Stricter variant applied live while typing so typing a 6-digit hex (e.g.
+/// `#13151B`) doesn't flash or record an intermediate undo step at 3 digits.
+pub fn parse_bg_hex_live(raw: &str) -> Option<Color> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("transparent") {
+        return Some(Color::TRANSPARENT);
+    }
+    let hex = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    (hex.len() == 6 || hex.len() == 8).then(|| parse_bg_hex(trimmed)).flatten()
+}
+
 /// Context-menu-style floating toolbar anchored under the cursor when the user
 /// right-clicks exposed background space in the Composition Editor.
 pub fn background_menu(
     current: Color,
+    preview: Color,
+    hex_input: &Entity<InputState>,
     has_custom: bool,
     x: f32,
     y: f32,
@@ -873,11 +928,6 @@ pub fn background_menu(
         card = card.child(row);
     }
 
-    let hex_label = if current.is_transparent() {
-        "Transparent".to_string()
-    } else {
-        format!("#{:06X}", current.to_hex())
-    };
     let mut footer = div()
         .h(px(24.0))
         .flex()
@@ -890,8 +940,8 @@ pub fn background_menu(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .child(color_chip(current, 14.0))
-                .child(div().text_size(px(11.5)).text_color(rgb(0x555555)).child(hex_label)),
+                .child(color_chip(preview, 16.0))
+                .child(Input::new(hex_input).w(px(88.0)).h(px(24.0)).rounded(px(4.0))),
         );
     if has_custom {
         footer = footer.child(
@@ -899,7 +949,7 @@ pub fn background_menu(
                 .id("bg-custom-color")
                 .tooltip(tooltip("Choose a custom background color"))
                 .px(px(7.0))
-                .h(px(22.0))
+                .h(px(24.0))
                 .flex()
                 .items_center()
                 .rounded(px(4.0))
@@ -1001,6 +1051,53 @@ pub fn redact_bar(
     bar.into_any_element()
 }
 
+pub fn spotlight_bar(
+    opacity: f32,
+    layer_ops: Option<(bool, bool)>,
+    x: f32,
+    y: f32,
+    cx: &mut Context<CanvasView>,
+) -> AnyElement {
+    let mut bar = floating_panel(style_bar_size_ex(Tool::Spotlight, layer_ops.is_some()), x, y);
+    bar = bar
+        .child(
+            div()
+                .flex_none()
+                .w(px(30.0))
+                .h(px(STYLE_BUTTON))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0x444444))
+                .child("Dim"),
+        )
+        .child(slider_track(
+            Tool::Spotlight,
+            "Dim darkness",
+            spotlight_opacity_to_slider(opacity),
+            true,
+            cx,
+        ))
+        .child(
+            div()
+                .flex_none()
+                .w(px(34.0))
+                .h(px(STYLE_BUTTON))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .text_color(rgb(0x666666))
+                .child(format!("{}%", (opacity * 100.0).round() as u32)),
+        );
+    if let Some(ops) = layer_ops {
+        bar = append_layer_ops(bar, ops, true, cx);
+    }
+    bar.into_any_element()
+}
+
 fn slider(redaction: Redaction, cx: &mut Context<CanvasView>) -> Stateful<Div> {
     let enabled = redaction.effect.has_strength();
     let label = match redaction.effect {
@@ -1008,10 +1105,20 @@ fn slider(redaction: Redaction, cx: &mut Context<CanvasView>) -> Stateful<Div> {
         RedactEffect::Blur => "Blur strength",
         RedactEffect::Gray => "Gray covers fully",
     };
+    slider_track(Tool::Redact, label, redaction.strength, enabled, cx)
+}
+
+fn slider_track(
+    tool: Tool,
+    label: &'static str,
+    value: f32,
+    enabled: bool,
+    cx: &mut Context<CanvasView>,
+) -> Stateful<Div> {
     let (fill, thumb): (Hsla, Hsla) =
         if enabled { (hsla(THEME_BLUE), hsla(THEME_BLUE)) } else { (rgb(0xD0D0D0).into(), rgb(0xC0C0C0).into()) };
     let track = SLIDER - 2.0 * SLIDER_INSET;
-    let at = SLIDER_INSET + redaction.strength.clamp(0.0, 1.0) * track;
+    let at = SLIDER_INSET + value.clamp(0.0, 1.0) * track;
     let line = |left: f32, width: f32, color: Hsla| {
         div().absolute().left(px(left)).top(px((STYLE_BUTTON - 4.0) / 2.0)).w(px(width)).h(px(4.0)).rounded(px(2.0)).bg(color)
     };
@@ -1039,9 +1146,9 @@ fn slider(redaction: Redaction, cx: &mut Context<CanvasView>) -> Stateful<Div> {
         .when(enabled, |d| {
             d.cursor_pointer().on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.press_slider(ev.position.x, window);
+                    this.press_slider(tool, ev.position.x, window);
                     cx.notify();
                 }),
             )
@@ -1055,8 +1162,8 @@ mod tests {
     #[test]
     fn panel_size_counts_buttons_separators_and_gaps() {
         let frame = 2.0 * (BORDER + PAD);
-        // CAPTURE_TOOLBAR: 8 tools | Undo, Redo | Scrolling, ToText, AddToEditor, Save, Cancel, Done = 16 buttons, 2 separators, 17 gaps.
-        assert_eq!(panel_size(CAPTURE_TOOLBAR, 0.0), (frame + 16.0 * BUTTON + 2.0 * SEP + 17.0 * GAP, 42.0));
+        // CAPTURE_TOOLBAR: 9 tools | Undo, Redo | Scrolling, ToText, AddToEditor, Save, Cancel, Done = 17 buttons, 2 separators, 18 gaps.
+        assert_eq!(panel_size(CAPTURE_TOOLBAR, 0.0), (frame + 17.0 * BUTTON + 2.0 * SEP + 18.0 * GAP, 42.0));
         // CAPTURE_FOR_EDITOR_TOOLBAR hides AddToEditor: one button + gap narrower.
         assert_eq!(panel_size(CAPTURE_TOOLBAR, 0.0).0 - panel_size(CAPTURE_FOR_EDITOR_TOOLBAR, 0.0).0, BUTTON + GAP);
         // EDITOR_TOOLBAR starts with AddImage on the far left.
@@ -1095,13 +1202,16 @@ mod tests {
 
     #[test]
     fn slider_maps_its_track_to_strength() {
-        let (lo, hi) = slider_ends(100.0);
+        let (lo, hi) = slider_ends_for(Tool::Redact, 100.0);
         assert!(lo > 100.0 + 5.0 * STYLE_BUTTON && hi < 100.0 + style_bar_size(Tool::Redact).0);
         assert_eq!(hi - lo, SLIDER - 2.0 * SLIDER_INSET);
-        assert_eq!(slider_value(100.0, lo), 0.0);
-        assert_eq!(slider_value(100.0, (lo + hi) / 2.0), 0.5);
-        assert_eq!(slider_value(100.0, lo - 50.0), 0.0);
-        assert_eq!(slider_value(100.0, hi + 50.0), 1.0);
+        assert_eq!(slider_value_for(Tool::Redact, 100.0, lo), 0.0);
+        assert_eq!(slider_value_for(Tool::Redact, 100.0, (lo + hi) / 2.0), 0.5);
+        assert_eq!(slider_value_for(Tool::Redact, 100.0, lo - 50.0), 0.0);
+        assert_eq!(slider_value_for(Tool::Redact, 100.0, hi + 50.0), 1.0);
+        let (slo, shi) = slider_ends_for(Tool::Spotlight, 100.0);
+        assert_eq!(shi - slo, SLIDER - 2.0 * SLIDER_INSET);
+        assert_eq!(slider_value_for(Tool::Spotlight, 100.0, (slo + shi) / 2.0), 0.5);
     }
 
     #[test]
@@ -1109,6 +1219,25 @@ mod tests {
         let (w, h) = background_menu_size();
         assert_eq!(w, 194.0);
         assert_eq!(h, 135.0);
+    }
+
+    #[test]
+    fn parse_bg_hex_handles_shorthand_full_transparent_and_live_rules() {
+        assert_eq!(parse_bg_hex("#13151B"), Some(Color::rgb(0x13151B)));
+        assert_eq!(parse_bg_hex("1677ff"), Some(Color::rgb(0x1677FF)));
+        assert_eq!(parse_bg_hex(" 0x0fA "), Some(Color::rgb(0x00FFAA)));
+        assert_eq!(parse_bg_hex("#fff"), Some(Color::rgb(0xFFFFFF)));
+        assert_eq!(parse_bg_hex("Transparent"), Some(Color::TRANSPARENT));
+        assert_eq!(parse_bg_hex("#00000000"), Some(Color::TRANSPARENT));
+        assert_eq!(parse_bg_hex("#1677FFFF"), Some(Color::rgb(0x1677FF)));
+        assert_eq!(parse_bg_hex("#1677FF80"), None);
+        assert_eq!(parse_bg_hex("#12"), None);
+        assert_eq!(parse_bg_hex("#zzzzzz"), None);
+
+        // Live parsing waits for full 6-digit hex (or "transparent") so 3-digit prefixes don't flash.
+        assert_eq!(parse_bg_hex_live("#131"), None);
+        assert_eq!(parse_bg_hex_live("#13151B"), Some(Color::rgb(0x13151B)));
+        assert_eq!(parse_bg_hex_live("transparent"), Some(Color::TRANSPARENT));
     }
 
     #[test]

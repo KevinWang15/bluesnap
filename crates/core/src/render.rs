@@ -8,7 +8,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use tiny_skia::{
-    FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pattern, Pixmap, SpreadMode, Stroke, Transform,
+    BlendMode, FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pattern, Pixmap, PixmapPaint, SpreadMode,
+    Stroke, Transform,
 };
 
 use crate::composition::{Composition, Element, PlacedImage};
@@ -17,7 +18,10 @@ use crate::outline::WindowOutline;
 pub use crate::pixels::{swap_red_blue, to_bgra_straight, to_rgba_straight};
 use crate::pixels::{blur_margin, crop, gaussian_blur, par_map, pixelate, pixmap_from_rgba};
 use crate::shape::{ArrowPath, Geometry, Metrics, RedactShape, Shape, arrow_head_len, counter_box, counter_font_size, text_box};
-use crate::style::{ArrowStyle, COUNTER_DARK_TEXT, Color, HIGHLIGHT_ALPHA, REDACT_GRAY, RedactEffect, TextBackdrop, TextStyle};
+use crate::style::{
+    ArrowStyle, COUNTER_DARK_TEXT, Color, HIGHLIGHT_ALPHA, REDACT_GRAY, RedactEffect, TextBackdrop, TextStyle, Tool,
+    spotlight_alpha,
+};
 use crate::text::{FontSet, Fonts};
 
 /// The frozen screenshot an editing session works on.
@@ -217,6 +221,43 @@ pub fn render_layer(doc: &Document, region: Rect, shapes: &[&Shape], m: Metrics,
     Some(pixmap)
 }
 
+/// Corner radius of each spotlight cutout, in logical pixels.
+const SPOTLIGHT_RADIUS_LOGICAL: f32 = 8.0;
+
+/// Renders a unified dark dim mask covering `region` (pixel aligned), with every
+/// non-degenerate spotlight in `spotlights` cleanly punched out (union, never
+/// double-dimmed or XOR'd where spotlights overlap).
+pub fn render_spotlight_mask(region: Rect, spotlights: &[Rect], opacity: f32, scale: f32) -> Option<Pixmap> {
+    let mut pixmap = Pixmap::new(region.w as u32, region.h as u32)?;
+    pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 0, spotlight_alpha(opacity)));
+    let clear = Paint { blend_mode: BlendMode::Clear, anti_alias: true, ..Paint::default() };
+    let ts = Transform::from_translate(-region.x, -region.y);
+    let radius = SPOTLIGHT_RADIUS_LOGICAL * scale;
+    for r in spotlights {
+        if r.w >= 2.0
+            && r.h >= 2.0
+            && let Some(path) = rounded_rect(*r, radius)
+        {
+            pixmap.fill_path(&path, &clear, FillRule::Winding, ts, None);
+        }
+    }
+    Some(pixmap)
+}
+
+fn active_spotlights<'a>(shapes: impl IntoIterator<Item = &'a Shape>) -> Option<(Vec<Rect>, f32)> {
+    let mut rects = Vec::new();
+    let mut opacity = None;
+    for s in shapes {
+        if !s.is_degenerate()
+            && let Some((r, op)) = s.spotlight()
+        {
+            rects.push(r);
+            opacity.get_or_insert(op);
+        }
+    }
+    Some((rects, opacity?))
+}
+
 /// The final image: the screenshot cropped to `region` with all shapes drawn on top.
 pub fn export(doc: &Document, region: Rect, shapes: &[Shape], m: Metrics) -> Option<Pixmap> {
     export_within(doc, region, None, shapes, m)
@@ -238,8 +279,22 @@ pub fn export_within(
     if let Some(outline) = outline {
         outline.clip(&mut pixmap, origin);
     }
-    let shapes: Vec<&Shape> = shapes.iter().collect();
-    draw_shapes(&mut pixmap, doc, &shapes, m, origin, None);
+    if let Some((spotlights, opacity)) = active_spotlights(shapes.iter()) {
+        let redacts: Vec<&Shape> = shapes.iter().filter(|s| s.tool() == Tool::Redact).collect();
+        draw_shapes(&mut pixmap, doc, &redacts, m, origin, None);
+        if let Some(mut mask) = render_spotlight_mask(region, &spotlights, opacity, m.scale) {
+            if let Some(outline) = outline {
+                outline.clip(&mut mask, origin);
+            }
+            pixmap.draw_pixmap(0, 0, mask.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+        let callouts: Vec<&Shape> =
+            shapes.iter().filter(|s| !matches!(s.tool(), Tool::Redact | Tool::Spotlight)).collect();
+        draw_shapes(&mut pixmap, doc, &callouts, m, origin, None);
+    } else {
+        let shapes: Vec<&Shape> = shapes.iter().collect();
+        draw_shapes(&mut pixmap, doc, &shapes, m, origin, None);
+    }
     Some(pixmap)
 }
 
@@ -249,6 +304,7 @@ const BACKDROP_PAD: u32 = 256;
 /// redactions on multi-image and very tall canvases.
 pub struct CanvasBackdrop {
     upto: usize,
+    skip_callouts: bool,
     rect: Rect,
     pixmap: Pixmap,
     effects: EffectCache,
@@ -265,6 +321,7 @@ impl CanvasBackdrop {
         canvas_size: (u32, u32),
         background: Color,
         elements_below: &[Element],
+        skip_callouts: bool,
         m: Metrics,
         effect: RedactEffect,
         amount: u32,
@@ -276,7 +333,7 @@ impl CanvasBackdrop {
         // (including complete mosaic blocks or a blur halo) is smaller than one tile.
         let source = effect_sample_bounds(canvas_size, effect, amount, area)?;
         if source.w * source.h < (EFFECT_TILE * EFFECT_TILE) as f32 {
-            let pixels = render_backdrop_region(canvas_size, background, elements_below, m, source)?;
+            let pixels = render_backdrop_region(canvas_size, background, elements_below, skip_callouts, m, source)?;
             return Some((apply_effect(&pixels, effect, amount), (source.x as u32, source.y as u32)));
         }
 
@@ -292,13 +349,20 @@ impl CanvasBackdrop {
         let tiled = snap(area, tile).intersect(&canvas)?;
         let needed = effect_sample_bounds(canvas_size, effect, amount, tiled)?;
         let upto = elements_below.len();
-        if slot.as_ref().is_none_or(|b| b.upto != upto || b.rect.intersect(&needed) != Some(needed)) {
+        if slot
+            .as_ref()
+            .is_none_or(|b| b.upto != upto || b.skip_callouts != skip_callouts || b.rect.intersect(&needed) != Some(needed))
+        {
             let pad = BACKDROP_PAD as f32;
             let rect = snap(needed.inflate(pad), pad).intersect(&canvas)?;
-            let pixmap = render_backdrop_region(canvas_size, background, elements_below, m, rect)?;
+            let pixmap = render_backdrop_region(canvas_size, background, elements_below, skip_callouts, m, rect)?;
             // Tiles for the same prefix remain valid as the viewport moves.
-            let effects = slot.take().filter(|b| b.upto == upto).map(|b| b.effects).unwrap_or_default();
-            *slot = Some(Self { upto, rect, pixmap, effects });
+            let effects = slot
+                .take()
+                .filter(|b| b.upto == upto && b.skip_callouts == skip_callouts)
+                .map(|b| b.effects)
+                .unwrap_or_default();
+            *slot = Some(Self { upto, skip_callouts, rect, pixmap, effects });
         }
         let b = slot.as_ref()?;
         b.effects.region_at(&b.pixmap, (b.rect.x as u32, b.rect.y as u32), canvas_size, effect, amount, area)
@@ -311,12 +375,16 @@ fn render_backdrop_region(
     canvas_size: (u32, u32),
     background: Color,
     elements_below: &[Element],
+    skip_callouts: bool,
     m: Metrics,
     rect: Rect,
 ) -> Option<Pixmap> {
     let mut needed = rect;
     let mut visible = Vec::new();
     for el in elements_below.iter().rev() {
+        if skip_callouts && el.as_shape().is_some_and(|s| s.tool() != Tool::Redact) {
+            continue;
+        }
         let Some(area) = el.bounds(m).round_out().intersect(&needed) else { continue };
         let mut sample = None;
         if let Element::Shape(Shape { geometry: Geometry::Redact { effect, strength, .. }, .. }) = el
@@ -368,12 +436,23 @@ pub fn render_canvas_layer(
     let mut pixmap = Pixmap::new(region.w as u32, region.h as u32)?;
     let ts = Transform::from_translate(-region.x, -region.y);
     let visible = region.inflate(2.0);
+    let has_spotlights = active_spotlights(all_elements.iter().filter_map(Element::as_shape)).is_some();
     for (i, &(elem_idx, shape)) in shapes.iter().enumerate() {
         draw_shape_with(&mut pixmap, shape, m, ts, |effect, amount, bounds| {
             let clipped = bounds.intersect(&visible)?;
             let below = all_elements.get(..elem_idx)?;
             let mut guard = backdrop.borrow_mut();
-            CanvasBackdrop::ensure_and_region(&mut guard, canvas_size, background, below, m, effect, amount, clipped)
+            CanvasBackdrop::ensure_and_region(
+                &mut guard,
+                canvas_size,
+                background,
+                below,
+                has_spotlights,
+                m,
+                effect,
+                amount,
+                clipped,
+            )
         });
         if let Some((idx, range)) = &underline
             && *idx == i
@@ -396,23 +475,40 @@ pub fn render_composition(comp: &Composition, fonts: &Fonts) -> Option<Pixmap> {
     ));
     let m = Metrics { scale: comp.scale, fonts };
     let canvas_bounds = comp.bounds();
-    for el in &comp.elements {
-        match el {
-            Element::Image(placed) => draw_placed_image(&mut pixmap, placed, Point::default()),
-            Element::Shape(shape) => {
-                let region = match &shape.geometry {
-                    Geometry::Redact { effect, strength, .. } if *effect != RedactEffect::Gray => {
-                        let amount = effect.amount(*strength, m.scale);
-                        shape
-                            .bounds(m)
-                            .round_out()
-                            .intersect(&canvas_bounds)
-                            .and_then(|area| EffectCache::default().region(&pixmap, *effect, amount, area))
-                    }
-                    _ => None,
-                };
-                draw_shape_with(&mut pixmap, shape, m, Transform::identity(), |_, _, _| region);
+    let draw_el = |pixmap: &mut Pixmap, el: &Element| match el {
+        Element::Image(placed) => draw_placed_image(pixmap, placed, Point::default()),
+        Element::Shape(shape) => {
+            let region = match &shape.geometry {
+                Geometry::Redact { effect, strength, .. } if *effect != RedactEffect::Gray => {
+                    let amount = effect.amount(*strength, m.scale);
+                    shape
+                        .bounds(m)
+                        .round_out()
+                        .intersect(&canvas_bounds)
+                        .and_then(|area| EffectCache::default().region(pixmap, *effect, amount, area))
+                }
+                _ => None,
+            };
+            draw_shape_with(pixmap, shape, m, Transform::identity(), |_, _, _| region);
+        }
+    };
+    if let Some((spotlights, opacity)) = active_spotlights(comp.elements.iter().filter_map(Element::as_shape)) {
+        for el in &comp.elements {
+            if matches!(el, Element::Image(_)) || el.as_shape().is_some_and(|s| s.tool() == Tool::Redact) {
+                draw_el(&mut pixmap, el);
             }
+        }
+        if let Some(mask) = render_spotlight_mask(canvas_bounds, &spotlights, opacity, m.scale) {
+            pixmap.draw_pixmap(0, 0, mask.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+        for el in &comp.elements {
+            if el.as_shape().is_some_and(|s| !matches!(s.tool(), Tool::Redact | Tool::Spotlight)) {
+                draw_el(&mut pixmap, el);
+            }
+        }
+    } else {
+        for el in &comp.elements {
+            draw_el(&mut pixmap, el);
         }
     }
     Some(pixmap)
@@ -590,6 +686,9 @@ fn draw_shape_with(
                     }
                 }
             }
+        }
+        Geometry::Spotlight { .. } => {
+            // Rendered as a single unified dim overlay below callout annotations.
         }
         Geometry::Text { origin, content, style, max_width, min_height } => {
             draw_text(
@@ -1145,5 +1244,52 @@ mod tests {
                 assert_eq!(out.pixel(x, y), d.image().pixel(x, y), "{effect:?} changed ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn spotlights_dim_outside_unite_overlaps_and_keep_callouts_bright() {
+        let d = Document::from_rgba(200, 120, vec![255; 200 * 120 * 4]).unwrap();
+        let fonts = crate::text::Fonts::empty();
+        let m = Metrics { scale: 1.0, fonts: &fonts };
+        // A red rectangle drawn BEFORE the spotlights must still render un-dimmed above them.
+        let shapes = vec![
+            Shape {
+                geometry: Geometry::Rect(Rect::new(150.0, 20.0, 30.0, 30.0)),
+                style: Style { color: PALETTE[0], size: SizeLevel::Large },
+            },
+            Shape {
+                geometry: Geometry::Spotlight { rect: Rect::new(20.0, 20.0, 60.0, 60.0), opacity: 0.6 },
+                style: Style::default(),
+            },
+            // Second spotlight overlaps the first: their intersection must stay bright (union, not XOR).
+            Shape {
+                geometry: Geometry::Spotlight { rect: Rect::new(50.0, 40.0, 60.0, 60.0), opacity: 0.6 },
+                style: Style::default(),
+            },
+        ];
+        let out = export(&d, d.bounds(), &shapes, m).unwrap();
+        let rgb = |x, y| {
+            let p = out.pixel(x, y).unwrap();
+            (p.red(), p.green(), p.blue())
+        };
+        // Outside both spotlights: dimmed by 60% (~102).
+        let outside = rgb(5, 5);
+        assert!(outside.0.abs_diff(102) <= 2 && outside.0 == outside.1 && outside.1 == outside.2, "outside={outside:?}");
+        // Uniform darkness everywhere outside (never double-dimmed).
+        assert_eq!(rgb(5, 5), rgb(190, 110));
+        // Inside spotlight 1, inside spotlight 2, and inside their overlap: full white (255, 255, 255).
+        assert_eq!(rgb(35, 35), (255, 255, 255));
+        assert_eq!(rgb(95, 85), (255, 255, 255));
+        assert_eq!(rgb(65, 55), (255, 255, 255));
+        // Callout rectangle drawn BEFORE the spotlights sits outside them, yet stays full red!
+        assert_eq!(rgb(150, 20), (0xF5, 0x22, 0x2D));
+        // Inside the hollow callout rectangle (outside spotlights): dimmed.
+        assert_eq!(rgb(165, 35), outside);
+
+        // Same invariants hold in Canvas Composition export.
+        let mut comp = Composition::from_slice(d.into_pixmap(), 1.0, shapes).unwrap();
+        comp.background = Color::rgb(0xFFFFFF);
+        let comp_out = render_composition(&comp, &fonts).unwrap();
+        assert_eq!(comp_out.data(), out.data());
     }
 }

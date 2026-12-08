@@ -20,7 +20,10 @@ use crate::outline::{PickableWindow, WindowOutline};
 use crate::pixels::crop;
 use crate::render::{self, CanvasBackdrop, Document};
 use crate::shape::{EditHandle, Geometry, Metrics, RedactShape, Shape};
-use crate::style::{ArrowStyle, Color, CounterFormat, RedactArea, RedactEffect, Redaction, SizeLevel, Style, TextStyle, Tool};
+use crate::style::{
+    ArrowStyle, Color, CounterFormat, DEFAULT_SPOTLIGHT_OPACITY, RedactArea, RedactEffect, Redaction,
+    SPOTLIGHT_OPACITY_RANGE, SizeLevel, Style, TextStyle, Tool,
+};
 use crate::text::{Fonts, TextLayout};
 
 /// Movement (in logical pixels) before a press turns into a drag.
@@ -106,6 +109,9 @@ pub enum RightClick {
 pub enum VisualBand {
     Image(PlacedImage),
     Shapes { range: Range<usize>, revision: u64, active: bool },
+    /// Unified dark dim overlay punched out by all active spotlight areas,
+    /// positioned above images/redactions and below all callout annotations.
+    Spotlight { revision: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -283,6 +289,7 @@ pub struct Editor {
     tool: Option<Tool>,
     styles: [Style; Tool::ALL.len()],
     redaction: Redaction,
+    spotlight_opacity: f32,
     counter_format: CounterFormat,
     text_style: TextStyle,
     arrow_style: ArrowStyle,
@@ -294,6 +301,7 @@ pub struct Editor {
     content_revision: u64,
     static_revision: u64,
     active_revision: u64,
+    spotlight_revision: u64,
 }
 
 impl Editor {
@@ -361,6 +369,12 @@ impl Editor {
 
     fn with_workspace(workspace: Workspace, elements: Vec<Element>, fonts: Arc<Fonts>, scale: f32) -> Self {
         let scale = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
+        let spotlight_opacity = elements
+            .iter()
+            .filter_map(Element::as_shape)
+            .find_map(Shape::spotlight)
+            .map(|(_, op)| op)
+            .unwrap_or(DEFAULT_SPOTLIGHT_OPACITY);
         Self {
             workspace,
             fonts,
@@ -376,6 +390,7 @@ impl Editor {
             tool: None,
             styles: Tool::ALL.map(Tool::default_style),
             redaction: Redaction::default(),
+            spotlight_opacity,
             counter_format: CounterFormat::default(),
             text_style: TextStyle::default(),
             arrow_style: ArrowStyle::default(),
@@ -386,6 +401,7 @@ impl Editor {
             content_revision: 0,
             static_revision: 0,
             active_revision: 0,
+            spotlight_revision: 0,
         }
     }
 
@@ -439,6 +455,12 @@ impl Editor {
             return Some((crop(&visible, bounds.x as u32, bounds.y as u32, bounds.w as u32, bounds.h as u32)?, None));
         }
         match item {
+            Element::Shape(shape) if shape.tool() == Tool::Spotlight => {
+                let item = item.clone();
+                let visible = self.export()?;
+                let cropped = crop(&visible, bounds.x as u32, bounds.y as u32, bounds.w as u32, bounds.h as u32)?;
+                Some((cropped, Some(item)))
+            }
             Element::Shape(_) => {
                 let (_, pixels) = self.render_band(idx..idx + 1, false, self.screen())?;
                 Some((pixels, Some(item.clone())))
@@ -670,11 +692,25 @@ impl Editor {
         self.touch();
         self.static_revision += 1;
         self.active_revision += 1;
+        self.spotlight_revision += 1;
     }
 
     fn touch_active(&mut self) {
         self.touch();
         self.active_revision += 1;
+    }
+
+    fn touch_spotlight(&mut self) {
+        self.touch();
+        self.spotlight_revision += 1;
+    }
+
+    fn has_spotlights(&self) -> bool {
+        self.elements.iter().filter_map(Element::as_shape).any(|s| !s.is_degenerate() && s.tool() == Tool::Spotlight)
+    }
+
+    fn is_spotlight_at(&self, idx: usize) -> bool {
+        self.elements.get(idx).and_then(Element::as_shape).is_some_and(|s| s.tool() == Tool::Spotlight)
     }
 
     fn active_index(&self) -> Option<usize> {
@@ -896,6 +932,53 @@ impl Editor {
         } else {
             self.touch_shapes();
         }
+    }
+
+    pub fn current_spotlight_opacity(&self) -> Option<f32> {
+        let showing = match self.selected.and_then(|i| self.elements.get(i)) {
+            Some(Element::Shape(shape)) => shape.tool() == Tool::Spotlight,
+            Some(Element::Image(_)) => false,
+            None => self.tool == Some(Tool::Spotlight),
+        };
+        showing.then(|| self.spotlight_opacity())
+    }
+
+    fn spotlight_opacity(&self) -> f32 {
+        self.elements
+            .iter()
+            .filter_map(Element::as_shape)
+            .find_map(Shape::spotlight)
+            .map(|(_, op)| op)
+            .unwrap_or(self.spotlight_opacity)
+    }
+
+    pub fn set_spotlight_opacity(&mut self, opacity: f32) {
+        let opacity = opacity.clamp(SPOTLIGHT_OPACITY_RANGE.0, SPOTLIGHT_OPACITY_RANGE.1);
+        self.spotlight_opacity = opacity;
+        let has_any = self.elements.iter().filter_map(Element::as_shape).any(|s| s.tool() == Tool::Spotlight);
+        if !has_any {
+            return self.touch();
+        }
+        let record = match self.continuous {
+            Some(true) => false,
+            Some(false) => {
+                self.continuous = Some(true);
+                true
+            }
+            None => true,
+        };
+        if record {
+            self.begin_change();
+        }
+        for el in &mut self.elements {
+            if let Element::Shape(Shape { geometry: Geometry::Spotlight { opacity: op, .. }, .. }) = el {
+                *op = opacity;
+            }
+        }
+        if self.continuous.is_none() {
+            self.end_change();
+        }
+        self.touch_spotlight();
     }
 
     pub fn current_counter_format(&self) -> Option<CounterFormat> {
@@ -1134,7 +1217,27 @@ impl Editor {
 
     fn element_at(&self, p: Point, allow_images: bool) -> Option<usize> {
         let m = self.metrics();
-        self.elements.iter().rposition(|e| e.hit(p, m, allow_images))
+        if !self.has_spotlights() {
+            return self.elements.iter().rposition(|e| e.hit(p, m, allow_images));
+        }
+        // Callout annotations render above the spotlight dim layer, so they win
+        // hits over spotlights even when created earlier.
+        if let Some(idx) = self.elements.iter().rposition(|e| {
+            e.as_shape().is_some_and(|s| !matches!(s.tool(), Tool::Redact | Tool::Spotlight)) && e.hit(p, m, false)
+        }) {
+            return Some(idx);
+        }
+        if let Some(idx) = self
+            .elements
+            .iter()
+            .rposition(|e| e.as_shape().is_some_and(|s| s.tool() == Tool::Spotlight) && e.hit(p, m, false))
+        {
+            return Some(idx);
+        }
+        self.elements.iter().rposition(|e| {
+            (matches!(e, Element::Image(_)) || e.as_shape().is_some_and(|s| s.tool() == Tool::Redact))
+                && e.hit(p, m, allow_images)
+        })
     }
 
     fn selection_handle_at(&self, sel: Rect, p: Point) -> Option<Handle> {
@@ -1236,9 +1339,10 @@ impl Editor {
 
         if let Some((idx, handle)) = self.element_handle_at(p) {
             self.begin_change();
-            let is_shape = self.elements[idx].as_shape().is_some();
+            let is_non_spotlight_shape =
+                self.elements[idx].as_shape().is_some_and(|s| s.tool() != Tool::Spotlight);
             self.drag = Some(Drag::ElementHandle { idx, handle, orig: self.elements[idx].clone(), start: p });
-            if is_shape {
+            if is_non_spotlight_shape {
                 self.touch_shapes();
             }
             return;
@@ -1294,6 +1398,7 @@ impl Editor {
                 effect: self.redaction.effect,
                 strength: self.redaction.strength,
             },
+            Tool::Spotlight => Geometry::Spotlight { rect: Rect::from_points(p, p), opacity: self.spotlight_opacity() },
             Tool::Text => {
                 let size = style.size.logical_px(Tool::Text) * self.scale;
                 let half_line = self.fonts.get(self.text_style.family()).layout("", size).line_height / 2.0;
@@ -1336,10 +1441,12 @@ impl Editor {
         let scale = self.ui_scale;
         let content_scale = self.scale;
         let is_canvas = matches!(self.workspace, Workspace::Canvas { .. });
+        let had_spotlights = self.has_spotlights();
         let mut created = None;
         let mut split_static = false;
         let mut moved_element = None;
         let mut text_select = false;
+        let mut target_rect_changed = false;
 
         let metrics = Metrics { scale: content_scale, fonts: &self.fonts };
         match self.drag.as_mut().expect("checked") {
@@ -1357,12 +1464,14 @@ impl Editor {
                 let clamped = r.intersect(&screen).unwrap_or_else(|| Rect::new(r.x, r.y, 1.0, 1.0).clamp_within(&screen));
                 if let Workspace::Capture { selection, .. } = &mut self.workspace {
                     *selection = Some(clamped);
+                    target_rect_changed = true;
                 }
             }
             Drag::SelMove { orig, start } => {
                 let moved = orig.translate(p - *start).clamp_within(&screen);
                 if let Workspace::Capture { selection, .. } = &mut self.workspace {
                     *selection = Some(moved);
+                    target_rect_changed = true;
                 }
             }
             Drag::CanvasResize { handle, orig, current, start } => {
@@ -1371,6 +1480,7 @@ impl Editor {
                 let next = Rect::new(r.x.round(), r.y.round(), r.w.round().max(min_side), r.h.round().max(min_side));
                 if crate::format::valid_canvas_size(next.w.round() as u32, next.h.round() as u32) {
                     *current = next;
+                    target_rect_changed = true;
                 }
             }
             Drag::Create { idx, start } => {
@@ -1379,7 +1489,10 @@ impl Editor {
                 let start = *start;
                 if let Some(Shape { geometry, .. }) = self.elements.get_mut(elem_idx).and_then(Element::as_shape_mut) {
                     match geometry {
-                        Geometry::Rect(r) | Geometry::Ellipse(r) | Geometry::Redact { area: RedactShape::Rect(r), .. } => {
+                        Geometry::Rect(r)
+                        | Geometry::Ellipse(r)
+                        | Geometry::Redact { area: RedactShape::Rect(r), .. }
+                        | Geometry::Spotlight { rect: r, .. } => {
                             *r = Rect::from_points(start, constrained(start, p, constrain))
                         }
                         Geometry::Arrow { to, .. } => *to = snapped(start, p, constrain),
@@ -1408,7 +1521,7 @@ impl Editor {
                 if *moved {
                     let elem_idx = *idx;
                     let next = orig.translated(p - *start);
-                    split_static = !was_moved && matches!(next, Element::Shape(_));
+                    split_static = !was_moved && next.as_shape().is_some_and(|s| s.tool() != Tool::Spotlight);
                     moved_element = Some((elem_idx, std::mem::replace(&mut self.elements[elem_idx], next)));
                 }
             }
@@ -1424,21 +1537,40 @@ impl Editor {
         if text_select {
             self.set_caret_from_point(p, true);
         } else if let Some((idx, previous)) = moved_element {
-            self.invalidate_backdrop_from(idx);
-            if split_static || (is_canvas && self.edit_affects_upper_effect(idx, &previous)) {
-                self.touch_shapes();
-            } else if self.elements[idx].as_shape().is_some() {
-                self.touch_active();
+            if self.is_spotlight_at(idx) {
+                if had_spotlights != self.has_spotlights() {
+                    self.touch_shapes();
+                } else {
+                    self.touch_spotlight();
+                }
             } else {
-                self.touch();
+                self.invalidate_backdrop_from(idx);
+                if split_static || (is_canvas && self.edit_affects_upper_effect(idx, &previous)) {
+                    self.touch_shapes();
+                } else if self.elements[idx].as_shape().is_some() {
+                    self.touch_active();
+                } else {
+                    self.touch();
+                }
             }
         } else if let Some(idx) = created {
-            self.invalidate_backdrop_from(idx);
-            if is_canvas && self.has_effect_redaction_above(idx) {
-                self.touch_shapes();
+            if self.is_spotlight_at(idx) {
+                if had_spotlights != self.has_spotlights() {
+                    self.invalidate_backdrop();
+                    self.touch_shapes();
+                } else {
+                    self.touch_spotlight();
+                }
             } else {
-                self.touch_active();
+                self.invalidate_backdrop_from(idx);
+                if is_canvas && self.has_effect_redaction_above(idx) {
+                    self.touch_shapes();
+                } else {
+                    self.touch_active();
+                }
             }
+        } else if target_rect_changed && had_spotlights {
+            self.touch_spotlight();
         } else if prev != p {
             self.touch();
         }
@@ -1474,7 +1606,11 @@ impl Editor {
                 }
             }
             Drag::SelResize { orig, .. } | Drag::SelMove { orig, .. } => {
-                self.touch();
+                if self.has_spotlights() {
+                    self.touch_spotlight();
+                } else {
+                    self.touch();
+                }
                 if let Workspace::Capture { selection, snapped, .. } = &mut self.workspace {
                     *selection = selection.map(|s| s.round());
                     // Any change to a snapped selection makes it a plain region.
@@ -1504,6 +1640,7 @@ impl Editor {
                 self.touch_shapes();
             }
             Drag::Create { idx, .. } => {
+                let is_spotlight = self.is_spotlight_at(idx);
                 let degenerate = self.elements[idx].is_degenerate();
                 if degenerate {
                     self.elements.remove(idx);
@@ -1511,13 +1648,16 @@ impl Editor {
                     self.selected = None;
                 }
                 self.end_change();
-                if degenerate && idx == self.elements.len() {
+                if is_spotlight {
+                    self.touch_spotlight();
+                } else if degenerate && idx == self.elements.len() {
                     self.touch_active();
                 } else {
                     self.touch_shapes();
                 }
             }
             Drag::ElementMove { idx, moved, .. } => {
+                let is_spotlight = self.is_spotlight_at(idx);
                 self.end_change();
                 if !moved {
                     if self
@@ -1530,6 +1670,8 @@ impl Editor {
                     } else {
                         self.touch();
                     }
+                } else if is_spotlight {
+                    self.touch_spotlight();
                 } else {
                     self.invalidate_backdrop_from(idx);
                     if matches!(self.elements[idx], Element::Shape(_)) || self.has_effect_redaction_above(idx) {
@@ -1540,13 +1682,16 @@ impl Editor {
                 }
             }
             Drag::ElementHandle { idx, orig, .. } => {
+                let is_spotlight = self.is_spotlight_at(idx);
                 let changed = self.elements[idx] != orig;
-                if changed {
+                if changed && !is_spotlight {
                     self.invalidate_backdrop_from(idx);
                 }
                 if self.text.is_none() {
                     self.end_change();
-                    if matches!(self.elements[idx], Element::Shape(_)) || (changed && self.has_effect_redaction_above(idx)) {
+                    if is_spotlight {
+                        self.touch_spotlight();
+                    } else if matches!(self.elements[idx], Element::Shape(_)) || (changed && self.has_effect_redaction_above(idx)) {
                         self.touch_shapes();
                     } else {
                         self.touch();
@@ -1680,9 +1825,13 @@ impl Editor {
     }
 
     pub fn set_size(&mut self, size: SizeLevel) {
-        if self.current_style().is_some() {
+        if let Some((tool, _)) = self.current_style()
+            && tool.uses_size()
+        {
             for t in Tool::ALL {
-                self.styles[t.index()].size = size;
+                if t.uses_size() {
+                    self.styles[t.index()].size = size;
+                }
             }
         }
         self.update_style(|s| s.size = size);
@@ -2399,6 +2548,10 @@ impl Editor {
 
     /// Z-ordered GPU rendering bands: placed images are drawn directly by GPUI,
     /// while contiguous runs of shapes are rasterized into cached GPU layers.
+    ///
+    /// When one or more spotlight areas are active, placed images and redactions
+    /// render beneath the unified [`VisualBand::Spotlight`] dim mask, while all
+    /// callout annotations render above it so they stay bright.
     pub fn visual_bands(&self) -> Vec<VisualBand> {
         let active = self.active_index();
         let mut bands = Vec::new();
@@ -2408,24 +2561,89 @@ impl Editor {
                 bands.push(VisualBand::Shapes { range, revision: self.static_revision, active: false });
             }
         };
+        let push_shape = |i: usize, run: &mut Option<Range<usize>>, bands: &mut Vec<VisualBand>| {
+            if Some(i) == active {
+                flush_run(run, bands);
+                bands.push(VisualBand::Shapes { range: i..i + 1, revision: self.active_revision, active: true });
+            } else {
+                match run {
+                    Some(r) if r.end == i => r.end = i + 1,
+                    Some(_) => {
+                        flush_run(run, bands);
+                        *run = Some(i..i + 1);
+                    }
+                    None => *run = Some(i..i + 1),
+                }
+            }
+        };
+
+        if self.has_spotlights() {
+            // Pass 1: images and redactions sit beneath the spotlight dim overlay.
+            for (i, el) in self.elements.iter().enumerate() {
+                match el {
+                    Element::Image(placed) => {
+                        flush_run(&mut shape_run, &mut bands);
+                        bands.push(VisualBand::Image(placed.clone()));
+                    }
+                    Element::Shape(s) if s.tool() == Tool::Redact => push_shape(i, &mut shape_run, &mut bands),
+                    Element::Shape(_) => flush_run(&mut shape_run, &mut bands),
+                }
+            }
+            flush_run(&mut shape_run, &mut bands);
+
+            // Pass 2: unified spotlight dim mask.
+            bands.push(VisualBand::Spotlight { revision: self.spotlight_revision });
+
+            // Pass 3: all callout annotations sit above the dim mask, never dimmed.
+            for (i, el) in self.elements.iter().enumerate() {
+                if el.as_shape().is_some_and(|s| !matches!(s.tool(), Tool::Redact | Tool::Spotlight)) {
+                    push_shape(i, &mut shape_run, &mut bands);
+                } else {
+                    flush_run(&mut shape_run, &mut bands);
+                }
+            }
+            flush_run(&mut shape_run, &mut bands);
+            return bands;
+        }
+
         for (i, el) in self.elements.iter().enumerate() {
             match el {
                 Element::Image(placed) => {
                     flush_run(&mut shape_run, &mut bands);
                     bands.push(VisualBand::Image(placed.clone()));
                 }
-                Element::Shape(_) if Some(i) == active => {
+                Element::Shape(s) if s.tool() == Tool::Spotlight => {
                     flush_run(&mut shape_run, &mut bands);
-                    bands.push(VisualBand::Shapes { range: i..i + 1, revision: self.active_revision, active: true });
                 }
-                Element::Shape(_) => match &mut shape_run {
-                    Some(r) => r.end = i + 1,
-                    None => shape_run = Some(i..i + 1),
-                },
+                Element::Shape(_) => push_shape(i, &mut shape_run, &mut bands),
             }
         }
         flush_run(&mut shape_run, &mut bands);
         bands
+    }
+
+    /// Renders the unified spotlight dim mask clipped to `clip` (and to the
+    /// active capture selection or canvas bounds).
+    pub fn render_spotlight_layer(&self, clip: Rect) -> Option<(Rect, Pixmap)> {
+        let mut spotlights = Vec::new();
+        let mut opacity = None;
+        for el in &self.elements {
+            if let Some(s) = el.as_shape()
+                && !s.is_degenerate()
+                && let Some((r, op)) = s.spotlight()
+            {
+                spotlights.push(r);
+                opacity.get_or_insert(op);
+            }
+        }
+        let opacity = opacity?;
+        let target = match &self.workspace {
+            Workspace::Capture { selection, .. } => (*selection)?.round().intersect(&self.screen())?,
+            Workspace::Canvas { .. } => self.active_canvas_rect().round_out(),
+        };
+        let region = target.intersect(&clip.round_out())?;
+        let pixmap = render::render_spotlight_mask(region, &spotlights, opacity, self.scale)?;
+        Some((region, pixmap))
     }
 
     pub fn render_band(&self, range: Range<usize>, active: bool, clip: Rect) -> Option<(Rect, Pixmap)> {
@@ -2941,11 +3159,11 @@ mod tests {
     fn each_tool_starts_small_and_accepts_other_sizes() {
         let mut e = editor();
         drag(&mut e, (0.0, 0.0), (400.0, 300.0));
-        for tool in Tool::ALL {
+        for tool in Tool::ALL.into_iter().filter(|t| t.uses_size()) {
             e.toggle_tool(tool);
             assert_eq!(e.current_style().unwrap().1.size, SizeLevel::Small, "{tool:?}");
         }
-        for tool in Tool::ALL {
+        for tool in Tool::ALL.into_iter().filter(|t| t.uses_size()) {
             e.toggle_tool(tool);
             for size in [SizeLevel::Small, SizeLevel::Medium, SizeLevel::Large] {
                 e.set_size(size);
@@ -2964,7 +3182,7 @@ mod tests {
         e.set_size(SizeLevel::Large);
         assert_eq!(shapes_of(&e)[0].style.size, SizeLevel::Large);
 
-        for tool in Tool::ALL {
+        for tool in Tool::ALL.into_iter().filter(|t| t.uses_size()) {
             e.toggle_tool(tool);
             assert_eq!(e.current_style().unwrap().1.size, SizeLevel::Large, "{tool:?}");
         }
@@ -4017,5 +4235,60 @@ mod tests {
         drag(&mut e, (20.0, 40.0), (30.0, 50.0));
         assert!(!e.is_editing_text());
         assert_eq!(shapes_of(&e)[0].geometry, Geometry::Rect(Rect::new(30.0, 30.0, 60.0, 40.0)));
+    }
+
+    #[test]
+    fn spotlight_supports_multiple_areas_opacity_undo_and_callout_priority() {
+        let mut e = editor();
+        drag(&mut e, (0.0, 0.0), (400.0, 300.0));
+
+        // Draw a callout rectangle BEFORE creating any spotlight.
+        e.toggle_tool(Tool::Rect);
+        drag(&mut e, (40.0, 40.0), (120.0, 100.0));
+        assert_eq!(shapes_of(&e).len(), 1);
+
+        // Create two spotlight areas (one covering the rectangle, one separate).
+        e.toggle_tool(Tool::Spotlight);
+        assert_eq!(e.current_spotlight_opacity(), Some(DEFAULT_SPOTLIGHT_OPACITY));
+        drag(&mut e, (20.0, 20.0), (140.0, 120.0));
+        drag(&mut e, (200.0, 50.0), (320.0, 180.0));
+        assert_eq!(shapes_of(&e).len(), 3);
+
+        // Visual bands place the unified Spotlight band BELOW the callout rectangle.
+        let bands = e.visual_bands();
+        let spot_pos = bands.iter().position(|b| matches!(b, VisualBand::Spotlight { .. })).expect("spotlight band");
+        let callout_pos = bands.iter().position(|b| matches!(b, VisualBand::Shapes { .. })).expect("callout band");
+        assert!(spot_pos < callout_pos, "callout must sit above spotlight: {bands:?}");
+
+        // Clicking the rectangle's outline inside the first spotlight selects the rectangle, NOT the spotlight.
+        click(&mut e, 40.0, 70.0);
+        assert_eq!(e.selected_index(), Some(0));
+
+        // Clicking empty space inside the first spotlight selects the spotlight (index 1) and exposes 8 handles.
+        click(&mut e, 80.0, 70.0);
+        assert_eq!(e.selected_index(), Some(1));
+        assert_eq!(e.selected_frame().unwrap().1.len(), 8);
+
+        // Adjusting opacity via continuous slider updates all spotlights in a single undo step.
+        let depth_before = e.undo_depth();
+        e.begin_continuous_edit();
+        e.set_spotlight_opacity(0.4);
+        e.set_spotlight_opacity(0.8);
+        e.end_continuous_edit();
+        assert_eq!(e.undo_depth(), depth_before + 1);
+        assert_eq!(e.current_spotlight_opacity(), Some(0.8));
+        for s in shapes_of(&e).into_iter().filter(|s| s.tool() == Tool::Spotlight) {
+            assert_eq!(s.spotlight().unwrap().1, 0.8);
+        }
+        assert!(e.undo());
+        assert_eq!(e.current_spotlight_opacity(), Some(DEFAULT_SPOTLIGHT_OPACITY));
+
+        // Deleting both spotlights removes the Spotlight band cleanly.
+        click(&mut e, 80.0, 70.0);
+        assert!(e.delete_selected());
+        assert!(e.visual_bands().iter().any(|b| matches!(b, VisualBand::Spotlight { .. })));
+        click(&mut e, 250.0, 100.0);
+        assert!(e.delete_selected());
+        assert!(!e.visual_bands().iter().any(|b| matches!(b, VisualBand::Spotlight { .. })));
     }
 }

@@ -18,6 +18,9 @@ pub enum Geometry {
     /// Hides what's under `area` with `effect`; `strength` is the 0..=1 slider
     /// value (see [`RedactEffect::amount`]).
     Redact { area: RedactShape, effect: RedactEffect, strength: f32 },
+    /// Keeps `rect` bright while dimming everything outside all spotlight areas.
+    /// `opacity` (`0.15..=0.90`) controls the darkness of the dim overlay.
+    Spotlight { rect: Rect, opacity: f32 },
     /// `origin` is the top-left corner of the first line. When `max_width` is
     /// `Some`, lines soft-wrap to that inner width; `min_height` keeps the box
     /// at least that tall without clipping reflowed lines.
@@ -69,6 +72,14 @@ impl Shape {
         }
     }
 
+    /// Canvas bounds and dim opacity of a spotlight area.
+    pub fn spotlight(&self) -> Option<(Rect, f32)> {
+        match &self.geometry {
+            Geometry::Spotlight { rect, opacity } => Some((*rect, *opacity)),
+            _ => None,
+        }
+    }
+
     pub fn tool(&self) -> Tool {
         match self.geometry {
             Geometry::Rect(_) => Tool::Rect,
@@ -78,6 +89,7 @@ impl Shape {
             Geometry::Highlight(_) => Tool::Highlighter,
             Geometry::Counter { .. } => Tool::Counter,
             Geometry::Redact { .. } => Tool::Redact,
+            Geometry::Spotlight { .. } => Tool::Spotlight,
             Geometry::Text { .. } => Tool::Text,
         }
     }
@@ -105,6 +117,7 @@ impl Shape {
                 effect: *effect,
                 strength: *strength,
             },
+            Geometry::Spotlight { rect, opacity } => Geometry::Spotlight { rect: rect.translate(d), opacity: *opacity },
             Geometry::Text { origin, content, style, max_width, min_height } => Geometry::Text {
                 origin: *origin + d,
                 content: content.clone(),
@@ -139,6 +152,7 @@ impl Shape {
                 effect: *effect,
                 strength: *strength,
             },
+            Geometry::Spotlight { rect, opacity } => Geometry::Spotlight { rect: rect.scale(k), opacity: *opacity },
             Geometry::Text { origin, content, style, max_width, min_height } => Geometry::Text {
                 origin: *origin * k,
                 content: content.clone(),
@@ -164,7 +178,7 @@ impl Shape {
             Geometry::Counter { center, number, format } => {
                 counter_box(*center, &format.label(*number), w, m.fonts.sans()).inflate(1.0)
             }
-            Geometry::Redact { area: RedactShape::Rect(r), .. } => *r,
+            Geometry::Redact { area: RedactShape::Rect(r), .. } | Geometry::Spotlight { rect: r, .. } => *r,
             Geometry::Text { .. } => self.text_rect(m).expect("text geometry").inflate(1.0),
         }
     }
@@ -197,7 +211,9 @@ impl Shape {
                     || pts.first().is_some_and(|q| q.distance(p) <= tol)
             }
             Geometry::Counter { .. } => self.bounds(m).inflate(2.0 * m.scale).contains(p),
-            Geometry::Redact { area: RedactShape::Rect(r), .. } => r.inflate(5.0 * m.scale).contains(p),
+            Geometry::Redact { area: RedactShape::Rect(r), .. } | Geometry::Spotlight { rect: r, .. } => {
+                r.inflate(5.0 * m.scale).contains(p)
+            }
             Geometry::Text { .. } => self.bounds(m).inflate(4.0 * m.scale).contains(p),
         }
     }
@@ -221,7 +237,10 @@ impl Shape {
 
     pub fn handles(&self, m: Metrics) -> Vec<(EditHandle, Point)> {
         match &self.geometry {
-            Geometry::Rect(r) | Geometry::Ellipse(r) | Geometry::Redact { area: RedactShape::Rect(r), .. } => {
+            Geometry::Rect(r)
+            | Geometry::Ellipse(r)
+            | Geometry::Redact { area: RedactShape::Rect(r), .. }
+            | Geometry::Spotlight { rect: r, .. } => {
                 Handle::ALL.iter().map(|h| (EditHandle::Bounds(*h), r.handle_point(*h))).collect()
             }
             Geometry::Text { .. } => {
@@ -250,6 +269,9 @@ impl Shape {
             (Geometry::Ellipse(r), EditHandle::Bounds(h)) => Geometry::Ellipse(resize_box(r, h)),
             (Geometry::Redact { area: RedactShape::Rect(r), effect, strength }, EditHandle::Bounds(h)) => {
                 Geometry::Redact { area: RedactShape::Rect(resize_box(r, h)), effect: *effect, strength: *strength }
+            }
+            (Geometry::Spotlight { rect, opacity }, EditHandle::Bounds(h)) => {
+                Geometry::Spotlight { rect: resize_box(rect, h), opacity: *opacity }
             }
             (Geometry::Text { origin, content, style, max_width, min_height }, EditHandle::Bounds(h)) => {
                 let font_size = self.size_px(m.scale);
@@ -329,7 +351,10 @@ impl Shape {
     /// True for shapes too small to keep after the user releases the mouse.
     pub fn is_degenerate(&self) -> bool {
         match &self.geometry {
-            Geometry::Rect(r) | Geometry::Ellipse(r) | Geometry::Redact { area: RedactShape::Rect(r), .. } => {
+            Geometry::Rect(r)
+            | Geometry::Ellipse(r)
+            | Geometry::Redact { area: RedactShape::Rect(r), .. }
+            | Geometry::Spotlight { rect: r, .. } => {
                 r.w < 2.0 || r.h < 2.0
             }
             Geometry::Arrow { from, to, .. } => from.distance(*to) < 4.0,

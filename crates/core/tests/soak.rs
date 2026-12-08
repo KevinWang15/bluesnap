@@ -59,6 +59,7 @@ type BandSlot = (Option<BandKey>, Vec<(Rect, Pixmap)>);
 #[derive(Default)]
 struct GpuBandSimulator {
     slots: Vec<BandSlot>,
+    spotlight: (Option<(u64, Rect)>, Option<(Rect, Pixmap)>),
 }
 
 impl GpuBandSimulator {
@@ -71,21 +72,37 @@ impl GpuBandSimulator {
         while self.slots.len() < shape_count {
             self.slots.push((None, Vec::new()));
         }
+        if !bands.iter().any(|b| matches!(b, VisualBand::Spotlight { .. })) {
+            self.spotlight = (None, None);
+        }
         let mut slot_idx = 0;
         let mut rasterized_bytes = 0;
         for band in bands {
-            if let VisualBand::Shapes { range, revision, active } = band {
-                let key = (revision, range.start, range.end, clip, active);
-                let (cached_key, cached_img) = &mut self.slots[slot_idx];
-                if *cached_key != Some(key) {
-                    *cached_key = Some(key);
-                    cached_img.clear();
-                    editor.render_band_parts(range, active, clip, true, |r, p| {
-                        rasterized_bytes += p.data().len();
-                        cached_img.push((r, p));
-                    });
+            match band {
+                VisualBand::Shapes { range, revision, active } => {
+                    let key = (revision, range.start, range.end, clip, active);
+                    let (cached_key, cached_img) = &mut self.slots[slot_idx];
+                    if *cached_key != Some(key) {
+                        *cached_key = Some(key);
+                        cached_img.clear();
+                        editor.render_band_parts(range, active, clip, true, |r, p| {
+                            rasterized_bytes += p.data().len();
+                            cached_img.push((r, p));
+                        });
+                    }
+                    slot_idx += 1;
                 }
-                slot_idx += 1;
+                VisualBand::Spotlight { revision } => {
+                    let key = (revision, clip);
+                    if self.spotlight.0 != Some(key) {
+                        self.spotlight.0 = Some(key);
+                        self.spotlight.1 = editor.render_spotlight_layer(clip);
+                        if let Some((_, p)) = &self.spotlight.1 {
+                            rasterized_bytes += p.data().len();
+                        }
+                    }
+                }
+                VisualBand::Image(_) => {}
             }
         }
         rasterized_bytes
@@ -119,6 +136,18 @@ impl GpuBandSimulator {
                         );
                     }
                     slot_idx += 1;
+                }
+                VisualBand::Spotlight { .. } => {
+                    if let Some((region, layer)) = &self.spotlight.1 {
+                        out.draw_pixmap(
+                            (region.x - screen.x).round() as i32,
+                            (region.y - screen.y).round() as i32,
+                            layer.as_ref(),
+                            &tiny_skia::PixmapPaint::default(),
+                            tiny_skia::Transform::identity(),
+                            None,
+                        );
+                    }
                 }
             }
         }
@@ -865,4 +894,66 @@ fn adversarial_and_fuzz_bson_and_bs_decoder_soak_test() {
             let _ = ed.export();
         }
     }
+}
+
+/// Verifies live `VisualBand::Spotlight` GPU compositing matches CPU export
+/// pixel-for-pixel across interleaved images, redactions, callouts created
+/// before/after spotlights, overlapping spotlights, and opacity drags.
+#[test]
+fn live_spotlight_bands_match_export_with_images_redactions_and_callouts() {
+    let fonts = Arc::new(Fonts::empty());
+    let mut comp = Composition::from_slice(patterned_pixmap(320, 220, 42), 1.0, Vec::new()).unwrap();
+    comp.background = Color::rgb(0xFFFFFF);
+    comp.elements.push(Element::Shape(Shape {
+        geometry: Geometry::Rect(Rect::new(210.0, 30.0, 80.0, 50.0)),
+        style: Style { color: PALETTE[0], size: SizeLevel::Large },
+    }));
+    comp.elements.push(Element::Shape(Shape {
+        geometry: Geometry::Redact {
+            area: RedactShape::Rect(Rect::new(150.0, 120.0, 70.0, 60.0)),
+            effect: RedactEffect::Blur,
+            strength: 0.6,
+        },
+        style: Style::default(),
+    }));
+    comp.elements.push(Element::Shape(Shape {
+        geometry: Geometry::Spotlight { rect: Rect::new(20.0, 20.0, 100.0, 90.0), opacity: 0.65 },
+        style: Style::default(),
+    }));
+    comp.elements.push(Element::Shape(Shape {
+        geometry: Geometry::Spotlight { rect: Rect::new(80.0, 60.0, 90.0, 90.0), opacity: 0.65 },
+        style: Style::default(),
+    }));
+    comp.elements.push(Element::Shape(Shape {
+        geometry: Geometry::Arrow {
+            from: Point::new(260.0, 150.0),
+            to: Point::new(180.0, 100.0),
+            style: ArrowStyle::Curved,
+        },
+        style: Style { color: PALETTE[3], size: SizeLevel::Medium },
+    }));
+
+    let mut editor = Editor::from_composition(comp, fonts);
+    let mut gpu = GpuBandSimulator::default();
+    let live = gpu.composite(&editor);
+    let exported = editor.export().unwrap();
+    assert_pixels_close(&live, &exported, "initial multi-spotlight scene");
+
+    // Dragging the spotlight opacity slider must NOT re-rasterize static callout/redact bands.
+    let static_rev_before = editor.static_layer_revision();
+    editor.begin_continuous_edit();
+    editor.set_spotlight_opacity(0.45);
+    assert_eq!(editor.static_layer_revision(), static_rev_before);
+    let live_mid = gpu.composite(&editor);
+    let exp_mid = editor.export().unwrap();
+    assert_pixels_close(&live_mid, &exp_mid, "after spotlight opacity change");
+    editor.end_continuous_edit();
+
+    // `.bs` save/reload preserves spotlight rendering pixel-for-pixel.
+    let bytes = encode_bs(&editor.to_composition().unwrap()).unwrap();
+    let mut reopened = Editor::from_composition(decode_bs(&bytes).unwrap(), Arc::new(Fonts::empty()));
+    let live_reopened = gpu.composite(&reopened);
+    let exp_reopened = reopened.export().unwrap();
+    assert_pixels_close(&live_reopened, &exp_reopened, "reopened spotlight .bs");
+    assert_eq!(exp_reopened.data(), exp_mid.data());
 }

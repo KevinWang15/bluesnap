@@ -27,6 +27,10 @@ pub use editor::{BrushRing, CANVAS_HANDLE_OFFSET, Editor, RightClick, SelectionM
 pub use geom::{CursorKind, Point, Rect};
 pub use outline::WindowOutline;
 pub use render::Document;
-pub use style::{ArrowStyle, BACKGROUND_PALETTE, Color, CounterFormat, PALETTE, REDACT_GRAY, RedactArea, RedactEffect, Redaction, SizeLevel, Style, THEME_BLUE, TextStyle, Tool};
+pub use style::{
+    ArrowStyle, BACKGROUND_PALETTE, Color, CounterFormat, DEFAULT_SPOTLIGHT_OPACITY, PALETTE, REDACT_GRAY, RedactArea,
+    RedactEffect, Redaction, SizeLevel, Style, THEME_BLUE, TextStyle, Tool, spotlight_alpha,
+    spotlight_opacity_to_slider, spotlight_slider_to_opacity,
+};
 pub use text::{FontFamily, FontSet, FontSource, Fonts};
 pub use tiny_skia::Pixmap;

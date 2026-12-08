@@ -15,18 +15,20 @@ use bluesnap_core::{
     THEME_BLUE, TextKey, VisualBand,
 };
 use bluesnap_platform::{DisplayInfo, Platform};
+use gpui::components::{ComponentSize, InputEvent, InputState};
 use gpui::{
-    App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Deferred, DispatchPhase,
-    DisplayId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Hitbox, HitboxBehavior, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, Styled, Task, UTF16Selection,
-    Window, canvas, deferred, div, fill, point, px, quad, rgb, rgba, size, transparent_black, white,
+    App, AppContext, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Deferred,
+    DispatchPhase, DisplayId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Hitbox,
+    HitboxBehavior, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent,
+    Styled, Subscription, Task, UTF16Selection, Window, canvas, deferred, div, fill, point, px, quad, rgb, rgba,
+    size, transparent_black, white,
 };
 
 use crate::AppState;
 use crate::capture::{CaptureMode, CapturedSlice};
 use crate::clipboard::{CopyContent, EditorClipboard, Paste};
-use crate::gpu_image::{ImageAtlasCache, ImageTiles, LayerBandPool, LayerKey, paint_tiles};
+use crate::gpu_image::{ImageAtlasCache, ImageTiles, LayerBandPool, LayerKey, SpotlightCache, paint_tiles};
 use crate::output::{self, Finish};
 use crate::text_field::{byte_to_utf16, range_from_utf16, range_to_utf16, truncate_chars, utf16_to_byte};
 use crate::toast::{self, Toast};
@@ -133,6 +135,7 @@ pub struct CanvasView {
     surface: Surface,
     focus: FocusHandle,
     layers: LayerBandPool,
+    spotlight: SpotlightCache,
     viewport: Viewport,
     top_bar: f32,
     finished: bool,
@@ -142,8 +145,11 @@ pub struct CanvasView {
     loupe: crate::loupe::Loupe,
     text_menu: bool,
     bg_menu: Option<Point<f32>>,
+    bg_hex_input: Entity<InputState>,
+    _bg_hex_sub: Subscription,
+    refocus_canvas: bool,
     text_previews: Option<(bluesnap_core::Color, f32, Vec<toolbar::TextPreview>)>,
-    slider: Option<f32>,
+    slider: Option<(bluesnap_core::Tool, f32)>,
     canvas_hovered: bool,
     /// Distinguishes documents opened successively in the same window.
     document_generation: u64,
@@ -237,11 +243,19 @@ impl CanvasView {
             })
             .detach();
         let viewport = Viewport::native(editor.scale());
+        let bg_hex_input = cx.new(|cx| {
+            InputState::new(cx)
+                .size(ComponentSize::Xs)
+                .placeholder("#FFFFFF")
+                .max_length(11)
+        });
+        let _bg_hex_sub = cx.subscribe(&bg_hex_input, Self::on_bg_hex_event);
         Self {
             editor,
             surface,
             focus: cx.focus_handle(),
             layers: LayerBandPool::default(),
+            spotlight: SpotlightCache::default(),
             viewport,
             top_bar: 0.0,
             finished: false,
@@ -251,6 +265,9 @@ impl CanvasView {
             loupe: Default::default(),
             text_menu: false,
             bg_menu: None,
+            bg_hex_input,
+            _bg_hex_sub,
+            refocus_canvas: false,
             text_previews: None,
             slider: None,
             canvas_hovered: true,
@@ -305,6 +322,7 @@ impl CanvasView {
             *zoom_override = None;
         }
         self.layers.clear(window);
+        self.spotlight.drop_image(window);
         cx.notify();
     }
 
@@ -438,7 +456,7 @@ impl CanvasView {
                 .iter()
                 .filter_map(|b| match b {
                     VisualBand::Image(img) => Some(img.asset.id),
-                    VisualBand::Shapes { .. } => None,
+                    VisualBand::Shapes { .. } | VisualBand::Spotlight { .. } => None,
                 })
                 .collect();
             images.prune(&live, window);
@@ -451,6 +469,9 @@ impl CanvasView {
 
         let shape_band_count = bands.iter().filter(|b| matches!(b, VisualBand::Shapes { .. })).count();
         self.layers.resize(shape_band_count, window);
+        if !bands.iter().any(|b| matches!(b, VisualBand::Spotlight { .. })) {
+            self.spotlight.drop_image(window);
+        }
 
         let mut shape_slot = 0usize;
         let mut out = Vec::with_capacity(bands.len());
@@ -470,6 +491,11 @@ impl CanvasView {
                         out.push(SceneBand::Layer(self.viewport.to_window(*r), img.clone()));
                     }
                     shape_slot += 1;
+                }
+                VisualBand::Spotlight { revision } => {
+                    if let Some((r, img)) = self.spotlight.sync(&self.editor, revision, clip, window) {
+                        out.push(SceneBand::Layer(self.viewport.to_window(*r), img.clone()));
+                    }
                 }
             }
         }
@@ -512,6 +538,7 @@ impl CanvasView {
             Surface::Editor { images, .. } => images.clear(window),
         }
         self.layers.clear(window);
+        self.spotlight.drop_image(window);
         self.loupe.drop_image(window);
         if let Some((_, _, old)) = self.text_previews.take() {
             for (_, img, _) in old {
@@ -883,13 +910,69 @@ impl CanvasView {
         self.text_menu = false;
     }
 
+    fn open_bg_menu(&mut self, anchor: Point<f32>, cx: &mut Context<Self>) {
+        if let Some(bg) = self.editor.background_color() {
+            let (value, placeholder) = if bg.is_transparent() {
+                (String::new(), "Transparent")
+            } else {
+                (format!("#{:06X}", bg.to_hex()), "#FFFFFF")
+            };
+            self.bg_hex_input.update(cx, |input, cx| {
+                input.set_value_silent(value, cx);
+                input.set_placeholder(placeholder, cx);
+                input.set_invalid(false, cx);
+            });
+        }
+        self.bg_menu = Some(anchor);
+    }
+
+    fn commit_bg_hex(&mut self, cx: &mut Context<Self>) {
+        let raw = self.bg_hex_input.read(cx).value().to_string();
+        if let Some(color) = toolbar::parse_bg_hex(&raw) {
+            self.editor.set_background_color(color);
+        }
+    }
+
+    fn on_bg_hex_event(&mut self, input: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>) {
+        if self.bg_menu.is_none() {
+            return;
+        }
+        match event {
+            InputEvent::Change(text) => {
+                input.update(cx, |state, cx| state.set_invalid(false, cx));
+                if let Some(color) = toolbar::parse_bg_hex_live(text) {
+                    self.editor.set_background_color(color);
+                }
+                cx.notify();
+            }
+            InputEvent::Submit(text) => {
+                if let Some(color) = toolbar::parse_bg_hex(text) {
+                    self.editor.set_background_color(color);
+                    input.update(cx, |state, cx| state.set_invalid(false, cx));
+                    self.bg_menu = None;
+                    self.refocus_canvas = true;
+                } else {
+                    input.update(cx, |state, cx| state.set_invalid(true, cx));
+                }
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                self.commit_bg_hex(cx);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
     pub fn choose_background_color(&mut self, color: bluesnap_core::Color) {
         self.editor.set_background_color(color);
         self.bg_menu = None;
+        self.refocus_canvas = true;
     }
 
     pub fn pick_custom_background_color(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.bg_menu = None;
+        self.refocus_canvas = true;
         let initial = self.editor.background_color().unwrap_or(bluesnap_core::Color::rgb(0xFFFFFF));
         let owner = bluesnap_platform::window_ref(window).ok();
         let entity = cx.entity();
@@ -971,17 +1054,23 @@ impl CanvasView {
         (x, y, w)
     }
 
-    pub fn press_slider(&mut self, x: Pixels, window: &Window) {
+    pub fn press_slider(&mut self, tool: bluesnap_core::Tool, x: Pixels, window: &Window) {
         let Some(bar) = self.panel_positions(window).1 else { return };
         self.editor.begin_continuous_edit();
-        self.slider = Some(bar.x);
+        self.slider = Some((tool, bar.x));
         self.drag_slider(x);
     }
 
     fn drag_slider(&mut self, x: Pixels) {
-        if let Some(bar_x) = self.slider {
-            let strength = toolbar::slider_value(bar_x, f32::from(x));
-            self.editor.set_redaction(|r| r.strength = strength);
+        if let Some((tool, bar_x)) = self.slider {
+            let t = toolbar::slider_value_for(tool, bar_x, f32::from(x));
+            match tool {
+                bluesnap_core::Tool::Redact => self.editor.set_redaction(|r| r.strength = t),
+                bluesnap_core::Tool::Spotlight => {
+                    self.editor.set_spotlight_opacity(bluesnap_core::spotlight_slider_to_opacity(t));
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1170,14 +1259,18 @@ impl CanvasView {
         if std::mem::take(&mut self.text_menu) {
             return cx.notify();
         }
-        if ev.button == MouseButton::Left && self.bg_menu.take().is_some() {
+        if ev.button == MouseButton::Left && self.bg_menu.is_some() {
+            self.commit_bg_hex(cx);
+            self.bg_menu = None;
             return cx.notify();
         }
         if self.toast.as_ref().is_some_and(Toast::dismissable) {
             self.toast = None;
         }
         if !self.is_capture() && f32::from(ev.position.y) < self.top_bar {
-            self.bg_menu = None;
+            if self.bg_menu.take().is_some() {
+                self.commit_bg_hex(cx);
+            }
             return cx.notify();
         }
         let p = self.viewport.to_image(ev.position);
@@ -1193,7 +1286,7 @@ impl CanvasView {
             MouseButton::Right => match self.editor.right_click_at(p) {
                 RightClick::Exit => return self.finish(Finish::Cancel, window, cx),
                 RightClick::BackgroundMenu => {
-                    self.bg_menu = Some(Point { x: f32::from(ev.position.x), y: f32::from(ev.position.y) });
+                    self.open_bg_menu(Point { x: f32::from(ev.position.x), y: f32::from(ev.position.y) }, cx);
                 }
                 RightClick::Handled => {
                     self.bg_menu = None;
@@ -1334,6 +1427,15 @@ impl CanvasView {
     }
 
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bg_menu.is_some() && self.bg_hex_input.read(cx).focus_handle(cx).is_focused(window) {
+            if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                self.bg_menu = None;
+                window.focus(&self.focus, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         let ks = &ev.keystroke;
         let cmd = ks.modifiers.secondary(cx);
         let shift = ks.modifiers.shift;
@@ -1604,6 +1706,9 @@ impl CanvasView {
 
 impl Render for CanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.refocus_canvas) && !self.focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
         self.layout(window);
         let bands = self.sync_gpu_resources(window);
 
@@ -1678,20 +1783,21 @@ impl Render for CanvasView {
             if let (Some((tool, style)), Some(at)) = (self.editor.current_style(), style_at) {
                 root = root.child(overlay(
                     OverlayLayer::Toolbar,
-                    match self.editor.current_redaction() {
-                        Some(redaction) => toolbar::redact_bar(redaction, style.size, auto, layer_ops, at.x, at.y, cx),
-                        None => {
-                            let extra = if let Some(numbering) = self.editor.current_counter_format() {
-                                toolbar::Extra::Numbering(numbering)
-                            } else if let Some(text) = self.editor.current_text_style() {
-                                toolbar::Extra::TextStyle(text, self.text_menu)
-                            } else if let Some(arrow) = self.editor.current_arrow_style() {
-                                toolbar::Extra::ArrowStyle(arrow)
-                            } else {
-                                toolbar::Extra::None
-                            };
-                            toolbar::style_bar(tool, style, extra, layer_ops, at.x, at.y, cx)
-                        }
+                    if let Some(redaction) = self.editor.current_redaction() {
+                        toolbar::redact_bar(redaction, style.size, auto, layer_ops, at.x, at.y, cx)
+                    } else if let Some(opacity) = self.editor.current_spotlight_opacity() {
+                        toolbar::spotlight_bar(opacity, layer_ops, at.x, at.y, cx)
+                    } else {
+                        let extra = if let Some(numbering) = self.editor.current_counter_format() {
+                            toolbar::Extra::Numbering(numbering)
+                        } else if let Some(text) = self.editor.current_text_style() {
+                            toolbar::Extra::TextStyle(text, self.text_menu)
+                        } else if let Some(arrow) = self.editor.current_arrow_style() {
+                            toolbar::Extra::ArrowStyle(arrow)
+                        } else {
+                            toolbar::Extra::None
+                        };
+                        toolbar::style_bar(tool, style, extra, layer_ops, at.x, at.y, cx)
                     },
                 ));
                 if let Some(current) = self.editor.current_text_style().filter(|_| self.text_menu) {
@@ -1716,7 +1822,11 @@ impl Render for CanvasView {
         if let (Some(anchor), Some(current_bg)) = (self.bg_menu, self.editor.background_color()) {
             let (mx, my) = self.bg_menu_origin(anchor, window);
             let has_custom = bluesnap_platform::Native::HAS_COLOR_DIALOG;
-            root = root.child(overlay(OverlayLayer::Menu, toolbar::background_menu(current_bg, has_custom, mx, my, cx)));
+            let preview = toolbar::parse_bg_hex(self.bg_hex_input.read(cx).value()).unwrap_or(current_bg);
+            root = root.child(overlay(
+                OverlayLayer::Menu,
+                toolbar::background_menu(current_bg, preview, &self.bg_hex_input, has_custom, mx, my, cx),
+            ));
         }
 
         if let Some(toast) = &self.toast {

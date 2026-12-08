@@ -259,6 +259,42 @@ impl LayerBandPool {
     }
 }
 
+/// Cached GPU texture for the unified [`bluesnap_core::VisualBand::Spotlight`] dim layer.
+#[derive(Default)]
+pub struct SpotlightCache {
+    key: Option<(u64, PxRect)>,
+    image: Option<(PxRect, Arc<RenderImage>)>,
+}
+
+impl SpotlightCache {
+    pub fn sync(
+        &mut self,
+        editor: &Editor,
+        revision: u64,
+        clip: PxRect,
+        window: &mut Window,
+    ) -> Option<&(PxRect, Arc<RenderImage>)> {
+        let key = (revision, clip);
+        if self.key != Some(key) {
+            let next = editor
+                .render_spotlight_layer(clip)
+                .and_then(|(rect, pixmap)| Some((rect, pixmap_image(&pixmap)?)));
+            if let Some((_, old)) = std::mem::replace(&mut self.image, next) {
+                window.drop_image(old).ok();
+            }
+            self.key = Some(key);
+        }
+        self.image.as_ref()
+    }
+
+    pub fn drop_image(&mut self, window: &mut Window) {
+        self.key = None;
+        if let Some((_, image)) = self.image.take() {
+            window.drop_image(image).ok();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

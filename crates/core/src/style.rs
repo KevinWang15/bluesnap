@@ -70,6 +70,28 @@ pub const BACKGROUND_PALETTE: [(Color, &str); 12] = [
 /// Opacity of highlighter strokes.
 pub const HIGHLIGHT_ALPHA: u8 = 115; // 45%
 
+/// Default darkness (alpha fraction) of the Spotlight dim overlay outside spotlight areas.
+pub const DEFAULT_SPOTLIGHT_OPACITY: f32 = 0.65;
+/// Range of user-configurable Spotlight dim opacity via the style bar slider.
+pub const SPOTLIGHT_OPACITY_RANGE: (f32, f32) = (0.15, 0.90);
+
+/// Maps a spotlight opacity (`0.15..=0.90`) to a `0.0..=1.0` slider position.
+pub fn spotlight_opacity_to_slider(opacity: f32) -> f32 {
+    let (lo, hi) = SPOTLIGHT_OPACITY_RANGE;
+    ((opacity - lo) / (hi - lo)).clamp(0.0, 1.0)
+}
+
+/// Maps a `0.0..=1.0` slider position to a spotlight dim opacity (`0.15..=0.90`).
+pub fn spotlight_slider_to_opacity(t: f32) -> f32 {
+    let (lo, hi) = SPOTLIGHT_OPACITY_RANGE;
+    lo + (hi - lo) * t.clamp(0.0, 1.0)
+}
+
+/// Alpha byte (`0..=255`) for a spotlight dim overlay opacity.
+pub fn spotlight_alpha(opacity: f32) -> u8 {
+    (opacity.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 /// Text color of counters on light colors (white text elsewhere).
 pub const COUNTER_DARK_TEXT: Color = Color::rgb(0x1F1F1F);
 
@@ -84,11 +106,13 @@ pub enum Tool {
     /// Numbered markers placed with a click: 1, 2, 3, …
     Counter,
     Redact,
+    /// Dims everything outside the spotlighted areas; annotations stay bright.
+    Spotlight,
     Text,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 8] = [
+    pub const ALL: [Tool; 9] = [
         Tool::Rect,
         Tool::Ellipse,
         Tool::Arrow,
@@ -96,6 +120,7 @@ impl Tool {
         Tool::Highlighter,
         Tool::Counter,
         Tool::Redact,
+        Tool::Spotlight,
         Tool::Text,
     ];
 
@@ -103,9 +128,14 @@ impl Tool {
         self as usize
     }
 
-    /// Whether the tool's color can be changed (redaction has effects instead).
+    /// Whether the tool's color can be changed (redaction and spotlight have their own controls).
     pub fn uses_color(self) -> bool {
-        self != Tool::Redact
+        !matches!(self, Tool::Redact | Tool::Spotlight)
+    }
+
+    /// Whether the tool has a stroke/brush/font size setting.
+    pub fn uses_size(self) -> bool {
+        self != Tool::Spotlight
     }
 
     /// Style of the tool's first shapes in a session.
@@ -137,6 +167,7 @@ impl SizeLevel {
             // Marker diameter.
             Tool::Counter => [20.0, 28.0, 40.0],
             Tool::Redact => [12.0, 24.0, 40.0],
+            Tool::Spotlight => [2.0, 4.0, 6.0],
             Tool::Text => [16.0, 24.0, 36.0],
         };
         table[self as usize]
