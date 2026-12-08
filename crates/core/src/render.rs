@@ -815,22 +815,29 @@ fn fill_rounded(pixmap: &mut Pixmap, r: Rect, radius: f32, color: Color, ts: Tra
     }
 }
 
-/// `r` with corners rounded by `radius` (clamped to half its sides).
+/// `r` with corners rounded by `radius` (clamped to half its sides), using two
+/// quadratic Béziers per quarter-circle arc (matching Skia's conic circle
+/// approximation) for exact, translation-invariant rasterization across bands.
 fn rounded_rect(r: Rect, radius: f32) -> Option<tiny_skia::Path> {
     let k = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
-    // Cubic Bézier control distance approximating a quarter circle.
-    let c = k * 0.552_284_8;
+    let m = k * std::f32::consts::FRAC_1_SQRT_2;
+    let t = k * (std::f32::consts::SQRT_2 - 1.0);
     let (x0, y0, x1, y1) = (r.x, r.y, r.right(), r.bottom());
+    let (lx, rx, ty, by) = (x0 + k, x1 - k, y0 + k, y1 - k);
     let mut pb = PathBuilder::new();
-    pb.move_to(x0 + k, y0);
-    pb.line_to(x1 - k, y0);
-    pb.cubic_to(x1 - k + c, y0, x1, y0 + k - c, x1, y0 + k);
-    pb.line_to(x1, y1 - k);
-    pb.cubic_to(x1, y1 - k + c, x1 - k + c, y1, x1 - k, y1);
-    pb.line_to(x0 + k, y1);
-    pb.cubic_to(x0 + k - c, y1, x0, y1 - k + c, x0, y1 - k);
-    pb.line_to(x0, y0 + k);
-    pb.cubic_to(x0, y0 + k - c, x0 + k - c, y0, x0 + k, y0);
+    pb.move_to(lx, y0);
+    pb.line_to(rx, y0);
+    pb.quad_to(rx + t, y0, rx + m, ty - m);
+    pb.quad_to(x1, ty - t, x1, ty);
+    pb.line_to(x1, by);
+    pb.quad_to(x1, by + t, rx + m, by + m);
+    pb.quad_to(rx + t, y1, rx, y1);
+    pb.line_to(lx, y1);
+    pb.quad_to(lx - t, y1, lx - m, by + m);
+    pb.quad_to(x0, by + t, x0, by);
+    pb.line_to(x0, ty);
+    pb.quad_to(x0, ty - t, lx - m, ty - m);
+    pb.quad_to(lx - t, y0, lx, y0);
     pb.close();
     pb.finish()
 }
@@ -945,16 +952,11 @@ fn convex_hull(mut points: Vec<Point>) -> Vec<Point> {
 /// A filled circle (or pill, for long labels) with the label centered on it.
 fn draw_counter(pixmap: &mut Pixmap, center: Point, label: &str, diameter: f32, color: Color, fonts: &FontSet, ts: Transform) {
     let r = counter_box(center, label, diameter, fonts);
-    // A round-capped line as wide as the marker: a circle when it has no length.
     let radius = diameter / 2.0;
-    let mut pb = PathBuilder::new();
-    pb.move_to(r.x + radius, center.y);
-    pb.line_to((r.right() - radius).max(r.x + radius + 0.01), center.y);
-    let Some(body) = pb.finish() else { return };
     // A faint dark edge keeps light markers visible on light backgrounds.
     let edge = Color { a: 64, ..Color::rgb(0x000000) };
-    pixmap.stroke_path(&body, &solid(edge), &stroke(diameter + 2.0, LineJoin::Round), ts, None);
-    pixmap.stroke_path(&body, &solid(color), &stroke(diameter, LineJoin::Round), ts, None);
+    fill_rounded(pixmap, r.inflate(1.0), radius + 1.0, edge, ts);
+    fill_rounded(pixmap, r, radius, color, ts);
 
     let size = counter_font_size(diameter);
     let Some(glyphs) = fonts.outline_path(&fonts.layout(label, size), Point::new(0.0, 0.0)) else { return };

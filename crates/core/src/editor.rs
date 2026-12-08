@@ -745,12 +745,56 @@ impl Editor {
         Rect::new(0.0, 0.0, w as f32, h as f32)
     }
 
-    /// Live canvas bounds (reflecting an in-progress edge drag before release).
+    /// Live canvas bounds: reflects an in-progress canvas edge drag, or live
+    /// auto-extension when moving/resizing an element outside the canvas in
+    /// `SelectionMode::Canvas`.
     pub fn active_canvas_rect(&self) -> Rect {
-        if let Some(Drag::CanvasResize { current, .. }) = &self.drag {
-            return *current;
+        match &self.drag {
+            Some(Drag::CanvasResize { current, .. }) => *current,
+            Some(Drag::ElementMove { idx, moved: true, .. } | Drag::ElementHandle { idx, .. })
+                if self.selection_mode() == SelectionMode::Canvas =>
+            {
+                self.auto_extended_canvas_rect(*idx)
+            }
+            _ => self.screen(),
         }
-        self.screen()
+    }
+
+    fn auto_extended_canvas_rect(&self, idx: usize) -> Rect {
+        let screen = self.screen();
+        let Some(el) = self.elements.get(idx) else { return screen };
+        let candidate = screen.union(&el.bounds(self.metrics()).round_out());
+        let w = candidate.w.round() as u32;
+        let h = candidate.h.round() as u32;
+        if crate::format::valid_canvas_size(w, h) { candidate } else { screen }
+    }
+
+    /// Commits a resized/extended canvas rectangle in `SelectionMode::Canvas`,
+    /// normalizing any negative `x`/`y` origin back to `(0, 0)` by translating
+    /// all elements and recording `pending_origin_shift`. Returns `true` if the
+    /// canvas dimensions or origin changed.
+    fn apply_canvas_rect(&mut self, r: Rect) -> bool {
+        let r = r.round();
+        let new_w = (r.w.round() as u32).max(1);
+        let new_h = (r.h.round() as u32).max(1);
+        if !crate::format::valid_canvas_size(new_w, new_h) || r == self.screen() {
+            return false;
+        }
+        let shift = Point::new(-r.x, -r.y);
+        if let Workspace::Canvas { width, height, backdrop, .. } = &mut self.workspace {
+            *width = new_w;
+            *height = new_h;
+            *backdrop.borrow_mut() = None;
+        } else {
+            return false;
+        }
+        if shift != Point::default() {
+            for el in &mut self.elements {
+                *el = el.translated(shift);
+            }
+            self.pending_origin_shift = self.pending_origin_shift + Point::new(r.x, r.y);
+        }
+        true
     }
 
     pub fn is_resizing_canvas(&self) -> bool {
@@ -1438,6 +1482,7 @@ impl Editor {
             return;
         }
         let screen = self.screen();
+        let canvas_before = self.active_canvas_rect();
         let scale = self.ui_scale;
         let content_scale = self.scale;
         let is_canvas = matches!(self.workspace, Workspace::Canvas { .. });
@@ -1537,6 +1582,7 @@ impl Editor {
         if text_select {
             self.set_caret_from_point(p, true);
         } else if let Some((idx, previous)) = moved_element {
+            let canvas_changed = self.active_canvas_rect() != canvas_before;
             if self.is_spotlight_at(idx) {
                 if had_spotlights != self.has_spotlights() {
                     self.touch_shapes();
@@ -1549,6 +1595,11 @@ impl Editor {
                     self.touch_shapes();
                 } else if self.elements[idx].as_shape().is_some() {
                     self.touch_active();
+                    if canvas_changed && had_spotlights {
+                        self.touch_spotlight();
+                    }
+                } else if canvas_changed && had_spotlights {
+                    self.touch_spotlight();
                 } else {
                     self.touch();
                 }
@@ -1621,21 +1672,7 @@ impl Editor {
                 }
             }
             Drag::CanvasResize { current, .. } => {
-                let r = current.round();
-                let new_w = (r.w.round() as u32).max(1);
-                let new_h = (r.h.round() as u32).max(1);
-                let shift = Point::new(-r.x, -r.y);
-                if let Workspace::Canvas { width, height, backdrop, .. } = &mut self.workspace {
-                    *width = new_w;
-                    *height = new_h;
-                    *backdrop.borrow_mut() = None;
-                }
-                if shift != Point::default() {
-                    for el in &mut self.elements {
-                        *el = el.translated(shift);
-                    }
-                    self.pending_origin_shift = self.pending_origin_shift + Point::new(r.x, r.y);
-                }
+                self.apply_canvas_rect(current);
                 self.end_change();
                 self.touch_shapes();
             }
@@ -1658,6 +1695,9 @@ impl Editor {
             }
             Drag::ElementMove { idx, moved, .. } => {
                 let is_spotlight = self.is_spotlight_at(idx);
+                let extended = moved
+                    && self.selection_mode() == SelectionMode::Canvas
+                    && self.apply_canvas_rect(self.auto_extended_canvas_rect(idx));
                 self.end_change();
                 if !moved {
                     if self
@@ -1670,6 +1710,8 @@ impl Editor {
                     } else {
                         self.touch();
                     }
+                } else if extended {
+                    self.touch_shapes();
                 } else if is_spotlight {
                     self.touch_spotlight();
                 } else {
@@ -1684,19 +1726,24 @@ impl Editor {
             Drag::ElementHandle { idx, orig, .. } => {
                 let is_spotlight = self.is_spotlight_at(idx);
                 let changed = self.elements[idx] != orig;
+                let extended = changed
+                    && self.selection_mode() == SelectionMode::Canvas
+                    && self.apply_canvas_rect(self.auto_extended_canvas_rect(idx));
                 if changed && !is_spotlight {
                     self.invalidate_backdrop_from(idx);
                 }
                 if self.text.is_none() {
                     self.end_change();
-                    if is_spotlight {
+                    if extended {
+                        self.touch_shapes();
+                    } else if is_spotlight {
                         self.touch_spotlight();
                     } else if matches!(self.elements[idx], Element::Shape(_)) || (changed && self.has_effect_redaction_above(idx)) {
                         self.touch_shapes();
                     } else {
                         self.touch();
                     }
-                } else if changed && self.has_effect_redaction_above(idx) {
+                } else if extended || (changed && self.has_effect_redaction_above(idx)) {
                     self.touch_shapes();
                 } else {
                     self.touch_active();
@@ -3340,11 +3387,13 @@ mod tests {
         assert_eq!(e.screen(), Rect::new(0.0, 0.0, 400.0, 3000.0));
         assert!(e.toolbar_visible());
 
-        // Dragging the interior moves the placed image.
+        // Dragging the interior moves the placed image and auto-extends the canvas to cover it.
         drag(&mut e, (200.0, 200.0), (250.0, 260.0));
         assert_eq!(e.elements()[0].as_image().unwrap().bounds, Rect::new(50.0, 60.0, 400.0, 3000.0));
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 450.0, 3060.0));
         assert!(e.undo());
         assert_eq!(e.elements()[0].as_image().unwrap().bounds, Rect::new(0.0, 0.0, 400.0, 3000.0));
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 400.0, 3000.0));
 
         // Dragging the left outer canvas edge (-6, 1500) outward by -100 expands the
         // canvas to 500 wide and shifts the image to x = +100 so it stays anchored.
@@ -3399,7 +3448,9 @@ mod tests {
         assert!(editor.paste_element(item, scale));
         assert_eq!(editor.selected_index(), Some(1));
         assert!(editor.undo());
-        drag(&mut editor, (30.0, 30.0), (10.0, 30.0));
+        // Crop the image by dragging the canvas's left edge inward past x = 20.
+        drag(&mut editor, (-6.0, 40.0), (14.0, 40.0));
+        click(&mut editor, 10.0, 30.0);
         let (cropped, editable) = editor.copy_canvas_item().unwrap();
         assert_eq!(cropped.width(), 30);
         assert!(editable.is_none());
@@ -3924,19 +3975,24 @@ mod tests {
         );
 
         // Select the 200x100 placed image and drag its Bottom dot down by +50 with Shift held.
+        // Auto-extension grows the 200x100 canvas to 300x150 and normalizes the image to (0, 0).
         click(&mut e, 100.0, 50.0);
         let bottom_dot = Point::new(100.0, 100.0);
         e.pointer_move(bottom_dot, true);
         assert_eq!(e.cursor(), CursorKind::ResizeNs);
         e.pointer_down(bottom_dot);
         e.pointer_move(Point::new(100.0, 150.0), true);
+        assert_eq!(e.active_canvas_rect(), Rect::new(-50.0, 0.0, 300.0, 150.0));
         e.pointer_up(Point::new(100.0, 150.0));
         let img_bounds = e.elements()[0].as_image().unwrap().bounds;
-        assert_eq!(img_bounds, Rect::new(-50.0, 0.0, 300.0, 150.0));
+        assert_eq!(img_bounds, Rect::new(0.0, 0.0, 300.0, 150.0));
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 300.0, 150.0));
+        assert_eq!(e.take_canvas_origin_shift(), Point::new(-50.0, 0.0));
 
-        // Deselect image, then Shift-drag the canvas's own Bottom dot down by +40:
+        // Undo restores the 200x100 canvas, then Shift-drag the canvas's own Bottom dot down by +40:
         // 200x100 (2:1) grows to 280x140!
-        e.clear_tool_or_selection();
+        assert!(e.undo());
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 200.0, 100.0));
         let canvas_bottom = outer.handle_point(Handle::Bottom);
         e.pointer_move(canvas_bottom, true);
         e.pointer_down(canvas_bottom);
@@ -4290,5 +4346,46 @@ mod tests {
         click(&mut e, 250.0, 100.0);
         assert!(e.delete_selected());
         assert!(!e.visual_bands().iter().any(|b| matches!(b, VisualBand::Spotlight { .. })));
+    }
+
+    #[test]
+    fn moving_or_resizing_element_past_editor_bounds_auto_extends_canvas_and_allows_manual_shrink() {
+        let img = crate::pixels::pixmap_from_rgba(200, 150, vec![255; 200 * 150 * 4]).unwrap();
+        let mut e = Editor::from_composition(Composition::from_slice(img, 1.0, Vec::new()).unwrap(), Arc::new(Fonts::empty()));
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 200.0, 150.0));
+
+        // 1. Live preview extends while dragging out of bounds, and snaps back if pulled back in before release.
+        e.pointer_down(Point::new(100.0, 75.0));
+        e.pointer_move(Point::new(180.0, 125.0), false);
+        assert_eq!(e.active_canvas_rect(), Rect::new(0.0, 0.0, 280.0, 200.0));
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 200.0, 150.0));
+        e.pointer_move(Point::new(100.0, 75.0), false);
+        assert_eq!(e.active_canvas_rect(), Rect::new(0.0, 0.0, 200.0, 150.0));
+        e.pointer_up(Point::new(100.0, 75.0));
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 200.0, 150.0));
+
+        // 2. Dragging past Left & Top edges extends negative origin and normalizes on release with origin shift.
+        drag(&mut e, (100.0, 75.0), (60.0, 45.0));
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 240.0, 180.0));
+        assert_eq!(e.elements()[0].as_image().unwrap().bounds, Rect::new(0.0, 0.0, 200.0, 150.0));
+        assert_eq!(e.take_canvas_origin_shift(), Point::new(-40.0, -30.0));
+
+        // 3. Single undo restores both image position and original canvas dimensions.
+        assert!(e.undo());
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 200.0, 150.0));
+        assert_eq!(e.elements()[0].as_image().unwrap().bounds, Rect::new(0.0, 0.0, 200.0, 150.0));
+
+        // 4. Moving a shape past the right edge also extends the canvas.
+        e.toggle_tool(Tool::Rect);
+        drag(&mut e, (20.0, 20.0), (80.0, 70.0));
+        e.toggle_tool(Tool::Rect);
+        drag(&mut e, (20.0, 40.0), (190.0, 40.0)); // moves rect to x = 190..250
+        assert!(e.screen().w >= 252.0, "expected canvas to extend past rect right edge, got {:?}", e.screen());
+
+        // 5. User can manually drag the right canvas handle back inward to shrink the canvas.
+        let right_handle = e.canvas_handles()[3]; // Handle::Right
+        let extended_w = e.screen().w;
+        drag(&mut e, (right_handle.x, right_handle.y), (right_handle.x - 60.0, right_handle.y));
+        assert!((e.screen().w - (extended_w - 60.0)).abs() <= 1.0, "manual shrink failed: {:?}", e.screen());
     }
 }
