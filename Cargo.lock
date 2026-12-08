@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "bluesnap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "bluesnap-ai"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bluesnap-core",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "bluesnap-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "criterion",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "bluesnap-ocr"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "bluesnap-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bluesnap-core",
