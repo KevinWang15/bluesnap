@@ -224,6 +224,7 @@ impl CanvasView {
                 })
                 .detach();
             }
+            // `new_editor` attaches window-scoped activation and release hooks.
             Surface::Editor { .. } => {}
         }
         cx.background_executor()
@@ -523,7 +524,6 @@ impl CanvasView {
                 cx.defer(move |cx| crate::editor_window::prompt_open_file(false, target, owner, cx));
             }
             Action::Pointer => self.editor.activate_pointer(),
-            Action::Marquee => self.editor.toggle_select_mode(),
             Action::Tool(tool) => self.editor.toggle_tool(tool),
             Action::Undo => {
                 self.editor.undo();
@@ -1562,9 +1562,6 @@ impl CanvasView {
             "x" if cmd && !editing && !self.is_capture() => self.cut_selection(window, cx),
             "v" if !cmd && !alt && !shift && !editing && !self.is_capture() => {
                 self.editor.activate_pointer();
-            }
-            "m" if !cmd && !alt && !shift && !editing && !self.is_capture() => {
-                self.editor.toggle_select_mode();
             }
             "n" if cmd && !self.is_capture() => {
                 cx.defer(crate::editor_window::open_new_empty);

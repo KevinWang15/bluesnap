@@ -15,7 +15,7 @@ macro_rules! icons {
 }
 
 icons![
-    "add-image", "open", "pointer", "marquee",
+    "add-image", "open", "pointer",
     "rect", "ellipse", "arrow", "pen", "highlighter", "counter", "mosaic", "spotlight", "text", "undo", "redo", "scroll", "ocr", "edit", "save", "cancel", "done",
     // The redact style bar.
     "brush", "area", "blur", "gray", "auto",

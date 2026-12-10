@@ -18,7 +18,7 @@ pub(super) enum HotkeyTarget {
 }
 
 impl HotkeyTarget {
-    fn config_spec<'a>(self, config: &'a Config) -> &'a str {
+    fn config_spec(self, config: &Config) -> &str {
         match self {
             Self::Capture => &config.hotkey,
             Self::Editor => &config.editor_hotkey,
@@ -268,20 +268,7 @@ impl Settings {
                     self.recording = Some(recording);
                     return;
                 }
-                let state = cx.global_mut::<AppState>();
-                if let Err(e) = recording.apply(Some(next), state) {
-                    let message: SharedString = match recording.restore(state) {
-                        Ok(()) => format!("{e:#}"),
-                        Err(restore) => format!("{e:#}. {restore:#}"),
-                    }
-                    .into();
-                    let previous = GlobalHotKey::parse(target.config_spec(&state.config)).ok();
-                    recorder.update(cx, |r, cx| {
-                        r.set_shortcut(previous, cx);
-                        r.set_error(Some(message), cx);
-                    });
-                }
-                cx.notify();
+                self.apply_recording(target, &recorder, recording, Some(next), cx);
             }
             ShortcutRecorderEvent::Change(None) => {
                 if target == HotkeyTarget::Editor {
@@ -296,32 +283,42 @@ impl Settings {
                         None => Recording::start(target, cx.global_mut::<AppState>()),
                     };
                     match recording {
-                        Ok(rec) => {
-                            let state = cx.global_mut::<AppState>();
-                            if let Err(e) = rec.apply(None, state) {
-                                let message: SharedString = match rec.restore(state) {
-                                    Ok(()) => format!("{e:#}"),
-                                    Err(restore) => format!("{e:#}. {restore:#}"),
-                                }
-                                .into();
-                                let previous = GlobalHotKey::parse(target.config_spec(&state.config)).ok();
-                                recorder.update(cx, |r, cx| {
-                                    r.set_shortcut(previous, cx);
-                                    r.set_error(Some(message), cx);
-                                });
-                            }
-                        }
+                        Ok(rec) => self.apply_recording(target, &recorder, rec, None, cx),
                         Err(e) => {
                             let msg: SharedString = format!("{e:#}").into();
                             recorder.update(cx, |r, cx| r.set_error(Some(msg), cx));
+                            cx.notify();
                         }
                     }
-                    cx.notify();
                 } else {
                     self.restore_recording(Some(&recorder), cx);
                 }
             }
         }
+    }
+
+    fn apply_recording(
+        &mut self,
+        target: HotkeyTarget,
+        recorder: &Entity<ShortcutRecorderState>,
+        recording: Recording,
+        next: Option<&GlobalHotKey>,
+        cx: &mut Context<Self>,
+    ) {
+        let state = cx.global_mut::<AppState>();
+        if let Err(e) = recording.apply(next, state) {
+            let message: SharedString = match recording.restore(state) {
+                Ok(()) => format!("{e:#}"),
+                Err(restore) => format!("{e:#}. {restore:#}"),
+            }
+            .into();
+            let previous = GlobalHotKey::parse(target.config_spec(&state.config)).ok();
+            recorder.update(cx, |r, cx| {
+                r.set_shortcut(previous, cx);
+                r.set_error(Some(message), cx);
+            });
+        }
+        cx.notify();
     }
 }
 

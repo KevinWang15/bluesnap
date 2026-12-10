@@ -126,8 +126,9 @@ enum Drag {
     ElementHandle { idx: usize, handle: EditHandle, orig: Element, start: Point },
     TextSelect,
     /// Rubber-band selection: elements entirely inside the rectangle get
-    /// selected (added to `base` when the press was additive).
-    Marquee { start: Point, moved: bool, additive: bool, base: Vec<usize> },
+    /// selected (added to `base` when the press was additive). When an additive
+    /// press doesn't move, `clicked` toggles in/out of the selection.
+    Marquee { start: Point, moved: bool, additive: bool, base: Vec<usize>, clicked: Option<usize> },
     /// Moves every selected element together. `clicked` is the element under
     /// the press: a click that doesn't move narrows the selection to it.
     GroupMove { origs: Vec<(usize, Element)>, start: Point, moved: bool, clicked: Option<usize> },
@@ -297,8 +298,6 @@ pub struct Editor {
     /// A multi-selection of two or more element indices, sorted bottom to top.
     /// Empty whenever `selected` is set.
     multi: Vec<usize>,
-    /// The Select tool (Canvas mode): dragging anywhere draws a selection box.
-    select_mode: bool,
     tool: Option<Tool>,
     styles: [Style; Tool::ALL.len()],
     redaction: Redaction,
@@ -401,7 +400,6 @@ impl Editor {
             redo_history: VecDeque::new(),
             selected: None,
             multi: Vec::new(),
-            select_mode: false,
             tool: None,
             styles: Tool::ALL.map(Tool::default_style),
             redaction: Redaction::default(),
@@ -917,7 +915,7 @@ impl Editor {
 
     /// Outer resize handle positions of the canvas in `SelectionMode::Canvas`.
     pub fn canvas_handles(&self) -> Vec<Point> {
-        if self.selection_mode() != SelectionMode::Canvas || self.select_mode {
+        if self.selection_mode() != SelectionMode::Canvas {
             return Vec::new();
         }
         let r = self.active_canvas_rect().inflate(CANVAS_HANDLE_OFFSET * self.ui_scale);
@@ -1069,30 +1067,14 @@ impl Editor {
         }
     }
 
-    /// Switches to the default Move / Pointer tool (`V`), exiting Marquee mode
-    /// and any active drawing tool.
+    /// Switches back to the default Select & Move pointer tool (`V`), exiting
+    /// any active drawing tool.
     pub fn activate_pointer(&mut self) {
         self.finish_text();
-        if self.tool.take().is_some() || std::mem::take(&mut self.select_mode) {
+        if self.tool.take().is_some() {
+            self.select_only(None);
             self.touch();
         }
-    }
-
-    /// Whether the Marquee Select tool (`M`) is active.
-    pub fn select_mode(&self) -> bool {
-        self.select_mode
-    }
-
-    /// Turns the Marquee Select tool (`M`) on or off (Canvas mode). Turning it
-    /// off returns to the default Pointer tool (`V`).
-    pub fn toggle_select_mode(&mut self) {
-        if self.selection_mode() != SelectionMode::Canvas {
-            return;
-        }
-        self.finish_text();
-        self.tool = None;
-        self.select_mode = !self.select_mode;
-        self.touch();
     }
 
     /// Selects every element. Returns `false` when there's nothing to select.
@@ -1169,7 +1151,6 @@ impl Editor {
         if self.redaction.area != area && self.selected.is_some() {
             self.finish_text();
             self.select_only(None);
-            self.select_mode = false;
             self.tool = Some(Tool::Redact);
             return self.touch();
         }
@@ -1482,12 +1463,6 @@ impl Editor {
         if let Some(h) = self.canvas_handle_at(p) {
             return h.cursor();
         }
-        if self.select_mode {
-            return match self.element_at(p, true) {
-                Some(idx) if self.is_selected(idx) => CursorKind::Move,
-                _ => CursorKind::Crosshair,
-            };
-        }
         if self.element_at(p, self.tool.is_none()).is_some() {
             return CursorKind::Move;
         }
@@ -1534,10 +1509,9 @@ impl Editor {
     }
 
     /// Hit-tests the 8 outer canvas resize handles and the canvas edge perimeter
-    /// in `SelectionMode::Canvas`. Disabled while the Select tool is active so
-    /// marquee drags can start right beside a full-bleed screenshot.
+    /// in `SelectionMode::Canvas`.
     fn canvas_handle_at(&self, p: Point) -> Option<Handle> {
-        if self.selection_mode() != SelectionMode::Canvas || self.select_mode {
+        if self.selection_mode() != SelectionMode::Canvas {
             return None;
         }
         let c = self.active_canvas_rect();
@@ -1623,12 +1597,12 @@ impl Editor {
         self.pointer_down_canvas(p, true, toggle);
     }
 
-    fn start_marquee(&mut self, p: Point, additive: bool) {
+    fn start_marquee(&mut self, p: Point, additive: bool, clicked: Option<usize>) {
         let base = if additive { self.selected_indices() } else { Vec::new() };
         if !additive {
             self.select_only(None);
         }
-        self.drag = Some(Drag::Marquee { start: p, moved: false, additive, base });
+        self.drag = Some(Drag::Marquee { start: p, moved: false, additive, base, clicked });
     }
 
     fn start_group_move(&mut self, p: Point, clicked: Option<usize>) {
@@ -1668,18 +1642,11 @@ impl Editor {
             self.drag = Some(Drag::CanvasResize { handle, orig, current: orig, start: p });
             return;
         }
-        if self.select_mode {
-            match self.element_at(p, true) {
-                Some(idx) if toggle => {
-                    self.toggle_selected(idx);
-                    self.touch();
-                }
-                Some(idx) if self.is_selected(idx) => self.start_group_move(p, Some(idx)),
-                // Anything else, even over a screenshot, starts a selection box;
-                // releasing without dragging selects the element under the pointer.
-                _ => self.start_marquee(p, toggle),
-            }
-            return;
+        if self.tool.is_none() && toggle && self.selection_mode() == SelectionMode::Canvas {
+            // Shift/Ctrl+click toggles the hit element; Shift/Ctrl+drag anywhere
+            // (even on top of a screenshot) draws an additive marquee box.
+            let clicked = self.element_at(p, true);
+            return self.start_marquee(p, true, clicked);
         }
         if let Some(idx) = self.element_at(p, self.tool.is_none()) {
             if self.tool.is_none() {
@@ -1698,7 +1665,7 @@ impl Editor {
             return;
         }
         if self.tool.is_none() && self.selection_mode() == SelectionMode::Canvas {
-            return self.start_marquee(p, toggle);
+            return self.start_marquee(p, false, None);
         }
         self.select_only(None);
         if !sel.contains(p) {
@@ -2067,15 +2034,17 @@ impl Editor {
                 }
             }
             Drag::TextSelect => {}
-            Drag::Marquee { start, moved, additive, base } => {
+            Drag::Marquee { start, moved, additive, base, clicked } => {
                 if moved {
                     let mut picked = if additive { base } else { Vec::new() };
                     picked.extend(self.elements_in_rect(Rect::from_points(start, p)));
                     self.select_many(picked);
-                } else if !additive {
-                    // A click: select what's under it (Select tool), or nothing.
-                    let hit = self.element_at(start, true);
-                    self.select_only(hit);
+                } else if additive {
+                    if let Some(idx) = clicked {
+                        self.toggle_selected(idx);
+                    }
+                } else {
+                    self.select_only(None);
                 }
                 self.touch();
             }
@@ -2134,12 +2103,9 @@ impl Editor {
             return RightClick::Handled;
         }
         if self.selection_mode() == SelectionMode::Canvas {
-            // In the Editor, right-click exits an active drawing tool or Select tool first.
+            // In the Editor, right-click exits an active drawing tool first.
             if self.tool.take().is_some() {
                 self.select_only(None);
-                return RightClick::Handled;
-            }
-            if std::mem::take(&mut self.select_mode) {
                 return RightClick::Handled;
             }
             // Right-clicking exposed background space (not hitting any placed image
@@ -2198,14 +2164,12 @@ impl Editor {
     pub fn toggle_tool(&mut self, tool: Tool) {
         self.finish_text();
         self.tool = if self.tool == Some(tool) { None } else { Some(tool) };
-        self.select_mode = false;
         self.select_only(None);
         self.touch();
     }
 
-    /// Clears the active tool, then the selection, then the Select tool, in
-    /// Canvas mode (used by `Escape` so switching from drawing back to
-    /// moving/resizing images is instant).
+    /// Clears the active drawing tool, then any selection, in Canvas mode
+    /// (used by `Escape` to return cleanly to the default Pointer tool).
     pub fn clear_tool_or_selection(&mut self) -> bool {
         if self.tool.take().is_some() {
             self.touch();
@@ -2213,10 +2177,6 @@ impl Editor {
         }
         if self.selected.is_some() || !self.multi.is_empty() {
             self.select_only(None);
-            self.touch();
-            return true;
-        }
-        if std::mem::take(&mut self.select_mode) {
             self.touch();
             return true;
         }
@@ -4772,7 +4732,7 @@ mod tests {
     }
 
     #[test]
-    fn select_tool_marquee_multi_select_group_move_bulk_delete_cut_and_undo_redo() {
+    fn pointer_shift_drag_marquee_multi_select_group_move_bulk_delete_cut_and_undo_redo() {
         let img = crate::pixels::pixmap_from_rgba(300, 200, vec![255; 300 * 200 * 4]).unwrap();
         let mut e = Editor::from_composition(Composition::from_slice(img, 1.0, Vec::new()).unwrap(), Arc::new(Fonts::empty()));
         // Draw two rects and two counters on top of the full-bleed screenshot.
@@ -4784,27 +4744,35 @@ mod tests {
         click(&mut e, 240.0, 100.0); // idx 4 (#2)
         assert_eq!(e.elements().len(), 5);
 
-        // Dedicated Select tool allows marquee dragging right on top of the screenshot without moving it.
-        e.toggle_select_mode();
-        assert!(e.select_mode());
+        // Switching back to Pointer (V) exits the drawing tool cleanly and keeps canvas handles active.
+        e.activate_pointer();
         assert_eq!(e.tool(), None);
-        assert!(e.canvas_handles().is_empty());
+        assert!(!e.canvas_handles().is_empty());
 
-        // Drag a box enclosing the two rects (idxs 1 & 2) but NOT the full screenshot (idx 0).
-        drag(&mut e, (10.0, 10.0), (155.0, 75.0));
+        // Shift+drag starts a marquee box directly on top of the full screenshot without moving it,
+        // selecting only the two enclosed rects (idxs 1 & 2) and leaving the screenshot untouched.
+        e.pointer_down_with(Point::new(10.0, 10.0), true);
+        e.pointer_move(Point::new(80.0, 45.0), true);
+        assert!(e.marquee().is_some());
+        e.pointer_move(Point::new(155.0, 75.0), true);
+        e.pointer_up(Point::new(155.0, 75.0));
         assert_eq!(e.selected_indices(), vec![1, 2]);
         assert_eq!(e.selection_count(), 2);
         assert_eq!(e.multi_selection_frames().len(), 2);
+        assert_eq!(e.elements()[0].as_image().unwrap().bounds, Rect::new(0.0, 0.0, 300.0, 200.0));
 
-        // Shift/Ctrl-click toggles idx 3 into the selection, then toggles idx 2 out.
-        e.pointer_down_with(Point::new(200.0, 100.0), true);
-        e.pointer_up(Point::new(200.0, 100.0));
+        // A second Shift+drag adds counter #1 (idx 3) to the existing [1, 2] selection.
+        e.pointer_down_with(Point::new(170.0, 70.0), true);
+        e.pointer_move(Point::new(225.0, 130.0), true);
+        e.pointer_up(Point::new(225.0, 130.0));
         assert_eq!(e.selected_indices(), vec![1, 2, 3]);
+
+        // Shift/Ctrl-click toggles idx 2 out of the selection.
         e.pointer_down_with(Point::new(90.0, 40.0), true);
         e.pointer_up(Point::new(90.0, 40.0));
         assert_eq!(e.selected_indices(), vec![1, 3]);
 
-        // Dragging one selected element moves the entire selection together and auto-extends canvas if needed.
+        // Dragging one selected element moves the entire selection together.
         let r1_before = e.elements()[1].bounds(e.metrics());
         let c1_before = e.elements()[3].bounds(e.metrics());
         drag(&mut e, (20.0, 40.0), (120.0, 90.0)); // delta = (+100, +50)
@@ -4833,8 +4801,7 @@ mod tests {
         assert_eq!(e.elements().len(), 5);
 
         // Cut copies multi-selected items and removes them as one undoable step; paste brings them back live.
-        e.pointer_down_with(Point::new(90.0, 40.0), false); // click idx 2 (in select_mode: starts marquee, release selects idx 2)
-        e.pointer_up(Point::new(90.0, 40.0));
+        click(&mut e, 90.0, 40.0); // select idx 2
         e.pointer_down_with(Point::new(240.0, 100.0), true); // add idx 4 (counter #2)
         e.pointer_up(Point::new(240.0, 100.0));
         assert_eq!(e.selected_indices(), vec![2, 4]);
@@ -4855,22 +4822,14 @@ mod tests {
         assert!(e.undo());
         assert_eq!(e.elements().len(), 3);
 
-        // Escape clears selection first, then exits marquee mode back to Pointer.
+        // Escape clears the selection cleanly; activate_pointer() returns from any drawing tool.
         assert!(e.select_all());
         assert!(e.clear_tool_or_selection());
         assert_eq!(e.selection_count(), 0);
-        assert!(e.select_mode());
-        assert_eq!(e.cursor(), CursorKind::Crosshair);
-        e.activate_pointer();
-        assert!(!e.select_mode());
-        assert_eq!(e.tool(), None);
-        assert!(!e.canvas_handles().is_empty());
-
-        // Switching from a drawing tool via activate_pointer() also returns to Pointer cleanly.
+        assert!(!e.clear_tool_or_selection());
         e.toggle_tool(Tool::Rect);
         assert_eq!(e.tool(), Some(Tool::Rect));
         e.activate_pointer();
         assert_eq!(e.tool(), None);
-        assert!(!e.select_mode());
     }
 }

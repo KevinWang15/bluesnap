@@ -54,10 +54,8 @@ pub enum Action {
     AddImage,
     /// Opens an existing `.bs` composition or raster image file in the Editor.
     OpenFile,
-    /// Default Move / Pointer tool (`V`) in the Editor: click/drag items & canvas edges.
+    /// Default Select & Move pointer tool (`V`) in the Editor.
     Pointer,
-    /// Dedicated Marquee Select tool (`M`) in the Editor: always box-selects, even over images.
-    Marquee,
     Tool(Tool),
     Undo,
     Redo,
@@ -76,7 +74,6 @@ impl Action {
             Action::AddImage => "icons/add-image.svg",
             Action::OpenFile => "icons/open.svg",
             Action::Pointer => "icons/pointer.svg",
-            Action::Marquee => "icons/marquee.svg",
             Action::Tool(Tool::Rect) => "icons/rect.svg",
             Action::Tool(Tool::Ellipse) => "icons/ellipse.svg",
             Action::Tool(Tool::Arrow) => "icons/arrow.svg",
@@ -107,8 +104,7 @@ impl Action {
                     "Open .bs or image file (Ctrl+O)"
                 }
             }
-            Action::Pointer => "Move / Pointer (V)",
-            Action::Marquee => "Marquee Select: drag a box to multi-select (M)",
+            Action::Pointer => "Select & Move (V) · Shift+drag to box-select",
             Action::Tool(Tool::Rect) => "Rectangle",
             Action::Tool(Tool::Ellipse) => "Ellipse",
             Action::Tool(Tool::Arrow) => "Arrow",
@@ -199,12 +195,23 @@ pub const CAPTURE_TOOLBAR: &[&[Action]] = &[
 pub const CAPTURE_FOR_EDITOR_TOOLBAR: &[&[Action]] =
     &[&TOOLS, &[Action::Undo, Action::Redo], &[Action::Scrolling, Action::ToText, FINISH[0], FINISH[1], FINISH[2]]];
 
-/// Composition Editor toolbar: `AddImage` & `OpenFile` | `Pointer (V)` & `Marquee (M)` |
-/// all annotation tools | `Undo` & `Redo` | `ToText`, `Save`, `Cancel`, and `Done` (Copy).
+const EDITOR_TOOLS: [Action; Tool::ALL.len() + 1] = [
+    Action::Pointer,
+    Action::Tool(Tool::Rect),
+    Action::Tool(Tool::Ellipse),
+    Action::Tool(Tool::Arrow),
+    Action::Tool(Tool::Pen),
+    Action::Tool(Tool::Highlighter),
+    Action::Tool(Tool::Counter),
+    Action::Tool(Tool::Redact),
+    Action::Tool(Tool::Spotlight),
+    Action::Tool(Tool::Text),
+];
+/// Composition Editor toolbar: `AddImage` & `OpenFile` | `Pointer (V)` + all annotation tools |
+/// `Undo` & `Redo` | `ToText`, `Save`, `Cancel`, and `Done` (Copy).
 pub const EDITOR_TOOLBAR: &[&[Action]] = &[
     &[Action::AddImage, Action::OpenFile],
-    &[Action::Pointer, Action::Marquee],
-    &TOOLS,
+    &EDITOR_TOOLS,
     &[Action::Undo, Action::Redo],
     &[Action::ToText, FINISH[0], FINISH[1], FINISH[2]],
 ];
@@ -494,8 +501,7 @@ pub fn toolbar(
         }
         for &action in *group {
             let (active, enabled) = match action {
-                Action::Pointer => (editor.tool().is_none() && !editor.select_mode(), true),
-                Action::Marquee => (editor.select_mode(), true),
+                Action::Pointer => (editor.tool().is_none(), true),
                 Action::Tool(tool) => (editor.tool() == Some(tool), true),
                 Action::Undo => (false, editor.can_undo()),
                 Action::Redo => (false, editor.can_redo()),
@@ -552,6 +558,15 @@ fn icon_op_button(
         .child(svg().path(icon).size(px(STYLE_ICON)).text_color(color))
 }
 
+fn cut_tooltip(multi: bool) -> &'static str {
+    match (multi, cfg!(target_os = "macos")) {
+        (true, true) => "Cut selected (⌘X)",
+        (true, false) => "Cut selected (Ctrl+X)",
+        (false, true) => "Cut (⌘X)",
+        (false, false) => "Cut (Ctrl+X)",
+    }
+}
+
 fn append_layer_ops(mut bar: Div, (can_back, can_fwd): (bool, bool), with_leading_sep: bool, cx: &mut Context<CanvasView>) -> Div {
     if with_leading_sep {
         bar = bar.child(separator());
@@ -585,9 +600,8 @@ fn append_layer_ops(mut bar: Div, (can_back, can_fwd): (bool, bool), with_leadin
     if !with_leading_sep {
         bar = bar.child(separator());
     }
-    let cut_tip = if cfg!(target_os = "macos") { "Cut (⌘X)" } else { "Cut (Ctrl+X)" };
     bar = bar.child(
-        icon_op_button("layer:cut", cut_tip, "icons/cut.svg", true, false).on_mouse_down(
+        icon_op_button("layer:cut", cut_tooltip(false), "icons/cut.svg", true, false).on_mouse_down(
             MouseButton::Left,
             on_press(cx, |this, window, cx| {
                 this.cut_selection(window, cx);
@@ -612,7 +626,6 @@ pub fn image_bar((can_back, can_fwd): (bool, bool), x: f32, y: f32, cx: &mut Con
 
 /// Action bar shown when two or more elements are selected in the Composition Editor.
 pub fn selection_bar(count: usize, x: f32, y: f32, cx: &mut Context<CanvasView>) -> AnyElement {
-    let cut_tip = if cfg!(target_os = "macos") { "Cut selected (⌘X)" } else { "Cut selected (Ctrl+X)" };
     floating_panel(selection_bar_size(), x, y)
         .child(
             div()
@@ -629,7 +642,7 @@ pub fn selection_bar(count: usize, x: f32, y: f32, cx: &mut Context<CanvasView>)
         )
         .child(separator())
         .child(
-            icon_op_button("selection:cut", cut_tip, "icons/cut.svg", true, false).on_mouse_down(
+            icon_op_button("selection:cut", cut_tooltip(true), "icons/cut.svg", true, false).on_mouse_down(
                 MouseButton::Left,
                 on_press(cx, |this, window, cx| {
                     this.cut_selection(window, cx);

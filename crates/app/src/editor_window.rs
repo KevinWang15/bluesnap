@@ -24,7 +24,7 @@ use crate::toast::{self, Toast};
 
 /// Extra window chrome around the initial canvas (toolbar + workspace margins).
 const CHROME: (f32, f32) = (96.0, 148.0);
-const MIN_WIN: (f32, f32) = (736.0, 460.0);
+const MIN_WIN: (f32, f32) = (680.0, 460.0);
 const DEFAULT_EMPTY_CANVAS: (u32, u32) = (1200, 800);
 const CASCADE_STEP: f32 = 28.0;
 
@@ -47,12 +47,7 @@ pub fn add_slice(slice: CapturedSlice, cx: &mut App) {
             }
         });
         if updated.is_ok() {
-            if was_hidden {
-                restore_if_hidden(cx);
-            } else {
-                mark_active(existing.into(), cx);
-                cx.activate(true);
-            }
+            reveal_or_activate(existing, was_hidden, cx);
             return;
         }
     }
@@ -118,8 +113,8 @@ pub fn open_file(path: &Path, target: Option<WindowHandle<CanvasView>>, cx: &mut
 
     let dest = target.filter(|h| is_live(*h, cx)).or_else(|| active_editor(cx));
     let is_hidden_dest = dest.is_some() && dest == cx.global::<AppState>().hidden_editor;
+    let mut pending = Some(pixmap);
     if let Some(existing) = dest {
-        let mut pending = Some(pixmap);
         let ok = existing
             .update(cx, |view, window, cx| {
                 let scale = view.editor().scale();
@@ -133,19 +128,11 @@ pub fn open_file(path: &Path, target: Option<WindowHandle<CanvasView>>, cx: &mut
             })
             .is_ok();
         if ok {
-            if is_hidden_dest {
-                restore_if_hidden(cx);
-            } else {
-                mark_active(existing.into(), cx);
-                cx.activate(true);
-            }
+            reveal_or_activate(existing, is_hidden_dest, cx);
             return Ok(());
         }
-        if let Some(pixmap) = pending {
-            let comp = Composition::from_slice(pixmap, 1.0, Vec::new())?;
-            return open_window_with(comp, None, &title, cx);
-        }
-    } else {
+    }
+    if let Some(pixmap) = pending {
         let comp = Composition::from_slice(pixmap, 1.0, Vec::new())?;
         return open_window_with(comp, None, &title, cx);
     }
@@ -310,6 +297,15 @@ pub fn unregister(handle: AnyWindowHandle, cx: &mut App) {
     }
 }
 
+fn reveal_or_activate(handle: WindowHandle<CanvasView>, was_hidden: bool, cx: &mut App) {
+    if was_hidden {
+        restore_if_hidden(cx);
+    } else {
+        mark_active(handle.into(), cx);
+        cx.activate(true);
+    }
+}
+
 fn show_composition(
     comp: Composition,
     title: &str,
@@ -337,12 +333,7 @@ fn show_composition(
                 })
                 .is_ok()
             {
-                if is_hidden {
-                    restore_if_hidden(cx);
-                } else {
-                    mark_active(existing.into(), cx);
-                    cx.activate(true);
-                }
+                reveal_or_activate(existing, is_hidden, cx);
                 return Ok(());
             }
             if let Some(comp) = pending {
