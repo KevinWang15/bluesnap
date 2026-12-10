@@ -563,7 +563,7 @@ impl ScrollingCapture {
                 let scale = self.display.scale_factor;
                 let shapes = std::mem::take(&mut self.shapes);
                 cx.defer(move |cx| {
-                    let owner = if for_editor { cx.global::<AppState>().editor_ref } else { None };
+                    let owner = if for_editor { crate::editor_window::hidden_editor_ref(cx) } else { None };
                     output::save_with_dialog(move || {
                         let doc = Document::from_pixmap(stitcher.into_pixmap()?);
                         Some(SaveSnapshot::Capture { region: doc.bounds(), doc, outline: None, shapes, scale })

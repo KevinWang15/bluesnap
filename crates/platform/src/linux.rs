@@ -115,6 +115,7 @@ impl Demo {
 
 impl Platform for Native {
     const DEFAULT_HOTKEY: &'static str = "Ctrl+Alt+A";
+    const DEFAULT_EDITOR_HOTKEY: &'static str = "Ctrl+Alt+E";
     const TRAY_LOCATION: &'static str = "system tray";
     const OVERLAY_FULLSCREEN: bool = false;
 
@@ -159,7 +160,12 @@ impl Platform for Native {
         Ok(())
     }
 
-    fn create_tray(&self, _hotkey: &str, _on_command: Box<dyn Fn(TrayCommand) + Send + Sync>) -> anyhow::Result<Tray> {
+    fn create_tray(
+        &self,
+        _hotkey: &str,
+        _editor_hotkey: &str,
+        _on_command: Box<dyn Fn(TrayCommand) + Send + Sync>,
+    ) -> anyhow::Result<Tray> {
         bail!("tray icon is not implemented on Linux yet")
     }
 

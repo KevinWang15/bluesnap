@@ -14,7 +14,7 @@ use gpui::{
     PathPromptOptions, SharedString, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
     actions, div, px, size,
 };
-use shortcut::Recording;
+use shortcut::{HotkeyTarget, Recording};
 
 use crate::{AppState, config::Config, text_field::truncate_chars};
 
@@ -91,7 +91,7 @@ pub fn open(page: Page, above_overlay: bool, cx: &mut App) {
         return;
     }
     let height = match page {
-        Page::General => 440.,
+        Page::General => 530.,
         Page::Ai => 720.,
     };
     let options = WindowOptions {
@@ -168,6 +168,7 @@ impl Service {
 enum Draft {
     General {
         recorder: Entity<ShortcutRecorderState>,
+        editor_recorder: Entity<ShortcutRecorderState>,
         folder: Entity<PathInputState>,
     },
     Ai([Service; 2]),
@@ -203,19 +204,21 @@ impl Settings {
             Page::General => {
                 let config = &cx.global::<AppState>().config;
                 let hotkey = config.hotkey.clone();
+                let editor_hotkey = config.editor_hotkey.clone();
                 let folder_value = config
                     .save_dir
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
-                let recorder = shortcut::new_recorder(&hotkey, cx);
+                let recorder = shortcut::new_recorder(&hotkey, false, cx);
+                let editor_recorder = shortcut::new_recorder(&editor_hotkey, true, cx);
                 let folder = cx.new(|cx| {
                     PathInputState::new(PathSource::local_directories(), cx)
                         .default_value(folder_value, cx)
                         .placeholder("Pictures folder")
                         .clearable(true)
                 });
-                Draft::General { recorder, folder }
+                Draft::General { recorder, editor_recorder, folder }
             }
             Page::Ai => {
                 let ai = cx.global::<AppState>().ai.clone();
@@ -226,9 +229,16 @@ impl Settings {
             }
         };
         match &draft {
-            Draft::General { recorder, folder } => {
+            Draft::General { recorder, editor_recorder, folder } => {
                 window.focus(&recorder.read(cx).focus_handle(cx), cx);
-                cx.subscribe(recorder, Self::handle_recorder_event).detach();
+                cx.subscribe(recorder, |this, rec, ev, cx| {
+                    this.handle_recorder_event(HotkeyTarget::Capture, rec, ev, cx);
+                })
+                .detach();
+                cx.subscribe(editor_recorder, |this, rec, ev, cx| {
+                    this.handle_recorder_event(HotkeyTarget::Editor, rec, ev, cx);
+                })
+                .detach();
                 cx.subscribe_in(folder, window, |this, _, event, window, cx| match event {
                     PathInputEvent::Submit(_) => this.save(window, cx),
                     PathInputEvent::Change(_) => {
@@ -292,8 +302,10 @@ impl Settings {
         match &self.draft {
             Draft::General { folder, .. } => {
                 let dir = folder.read(cx).value(cx).trim();
+                let current = &cx.global::<AppState>().config;
                 let config = Config {
-                    hotkey: cx.global::<AppState>().config.hotkey.clone(),
+                    hotkey: current.hotkey.clone(),
+                    editor_hotkey: current.editor_hotkey.clone(),
                     save_dir: (!dir.is_empty()).then(|| dir.into()),
                 };
                 config.save()?;
@@ -491,10 +503,17 @@ impl Render for Settings {
             .padding(px(22.))
             .spacing(px(16.));
         let body = match &self.draft {
-            Draft::General { recorder, folder } => {
+            Draft::General { recorder, editor_recorder, folder } => {
                 let shortcut = setting_row("Global shortcut")
                     .description("Click to record. Changes apply immediately. Esc cancels recording.")
                     .control(shortcut_recorder(recorder).w(px(230.)));
+                let editor_shortcut = setting_row("New editor window")
+                    .description(if cfg!(target_os = "macos") {
+                        "Opens a clean editor window from anywhere (⌘N inside an editor). Clear to disable."
+                    } else {
+                        "Opens a clean editor window from anywhere (Ctrl+N inside an editor). Clear to disable."
+                    })
+                    .control(shortcut_recorder(editor_recorder).w(px(230.)));
                 let browse = button("browse")
                     .outline()
                     .label("Browse…")
@@ -510,6 +529,7 @@ impl Render for Settings {
                             .child(browse),
                     );
                 body.child(section("Capture").child(card().child(shortcut)))
+                    .child(section("Editor").child(card().child(editor_shortcut)))
                     .child(section("Saving").child(card().p(px(16.)).child(directory)))
             }
             Draft::Ai(services) => body

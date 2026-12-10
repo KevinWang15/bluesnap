@@ -54,6 +54,8 @@ pub enum Action {
     AddImage,
     /// Opens an existing `.bs` composition or raster image file in the Editor.
     OpenFile,
+    /// Dedicated marquee / multi-selection tool in the Editor.
+    Select,
     Tool(Tool),
     Undo,
     Redo,
@@ -71,6 +73,7 @@ impl Action {
         match self {
             Action::AddImage => "icons/add-image.svg",
             Action::OpenFile => "icons/open.svg",
+            Action::Select => "icons/select.svg",
             Action::Tool(Tool::Rect) => "icons/rect.svg",
             Action::Tool(Tool::Ellipse) => "icons/ellipse.svg",
             Action::Tool(Tool::Arrow) => "icons/arrow.svg",
@@ -101,6 +104,7 @@ impl Action {
                     "Open .bs or image file (Ctrl+O)"
                 }
             }
+            Action::Select => "Select: drag to multi-select (V)",
             Action::Tool(Tool::Rect) => "Rectangle",
             Action::Tool(Tool::Ellipse) => "Ellipse",
             Action::Tool(Tool::Arrow) => "Arrow",
@@ -191,11 +195,23 @@ pub const CAPTURE_TOOLBAR: &[&[Action]] = &[
 pub const CAPTURE_FOR_EDITOR_TOOLBAR: &[&[Action]] =
     &[&TOOLS, &[Action::Undo, Action::Redo], &[Action::Scrolling, Action::ToText, FINISH[0], FINISH[1], FINISH[2]]];
 
+const EDITOR_TOOLS: [Action; Tool::ALL.len() + 1] = [
+    Action::Select,
+    Action::Tool(Tool::Rect),
+    Action::Tool(Tool::Ellipse),
+    Action::Tool(Tool::Arrow),
+    Action::Tool(Tool::Pen),
+    Action::Tool(Tool::Highlighter),
+    Action::Tool(Tool::Counter),
+    Action::Tool(Tool::Redact),
+    Action::Tool(Tool::Spotlight),
+    Action::Tool(Tool::Text),
+];
 /// Composition Editor toolbar: `AddImage` at the far left, followed by `OpenFile`,
-/// then all annotation tools, Undo, Redo, ToText, Save, Cancel, and Done (Copy).
+/// then the dedicated Select tool and all annotation tools, Undo, Redo, ToText, Save, Cancel, and Done (Copy).
 pub const EDITOR_TOOLBAR: &[&[Action]] = &[
     &[Action::AddImage, Action::OpenFile],
-    &TOOLS,
+    &EDITOR_TOOLS,
     &[Action::Undo, Action::Redo],
     &[Action::ToText, FINISH[0], FINISH[1], FINISH[2]],
 ];
@@ -305,6 +321,7 @@ pub fn style_slots_ex(tool: Tool, with_layer_ops: bool) -> Vec<Slot> {
             Slot::Sep,
             item("layer:forward".into(), STYLE_BUTTON),
             item("layer:backward".into(), STYLE_BUTTON),
+            item("layer:cut".into(), STYLE_BUTTON),
             item("layer:delete".into(), STYLE_BUTTON),
         ]);
     }
@@ -330,18 +347,36 @@ pub fn tallest_style_bar() -> f32 {
 }
 
 /// Slots & size of the standalone layer-actions bar shown when an `Element::Image`
-/// is selected in the Composition Editor (`Bring Forward | Send Backward | Delete`).
+/// is selected in the Composition Editor (`Bring Forward | Send Backward | Cut, Delete`).
 pub fn image_bar_slots() -> Vec<Slot> {
     vec![
         Slot::Item("layer:forward".into(), STYLE_BUTTON),
         Slot::Item("layer:backward".into(), STYLE_BUTTON),
         Slot::Sep,
+        Slot::Item("layer:cut".into(), STYLE_BUTTON),
         Slot::Item("layer:delete".into(), STYLE_BUTTON),
     ]
 }
 
 pub fn image_bar_size() -> (f32, f32) {
     row_size(&image_bar_slots(), STYLE_BUTTON)
+}
+
+const SELECTION_COUNT_W: f32 = 76.0;
+
+/// Slots & size of the floating action bar shown when two or more elements are
+/// selected in the Composition Editor (`N selected | Cut, Delete`).
+pub fn selection_bar_slots() -> Vec<Slot> {
+    vec![
+        Slot::Item("selection:count".into(), SELECTION_COUNT_W),
+        Slot::Sep,
+        Slot::Item("selection:cut".into(), STYLE_BUTTON),
+        Slot::Item("selection:delete".into(), STYLE_BUTTON),
+    ]
+}
+
+pub fn selection_bar_size() -> (f32, f32) {
+    row_size(&selection_bar_slots(), STYLE_BUTTON)
 }
 
 fn style_item(tool: Tool, name: &str, origin: (f32, f32)) -> (f32, f32, f32, f32) {
@@ -466,6 +501,7 @@ pub fn toolbar(
         }
         for &action in *group {
             let (active, enabled) = match action {
+                Action::Select => (editor.select_mode(), true),
                 Action::Tool(tool) => (editor.tool() == Some(tool), true),
                 Action::Undo => (false, editor.can_undo()),
                 Action::Redo => (false, editor.can_redo()),
@@ -555,6 +591,15 @@ fn append_layer_ops(mut bar: Div, (can_back, can_fwd): (bool, bool), with_leadin
     if !with_leading_sep {
         bar = bar.child(separator());
     }
+    let cut_tip = if cfg!(target_os = "macos") { "Cut (⌘X)" } else { "Cut (Ctrl+X)" };
+    bar = bar.child(
+        icon_op_button("layer:cut", cut_tip, "icons/cut.svg", true, false).on_mouse_down(
+            MouseButton::Left,
+            on_press(cx, |this, window, cx| {
+                this.cut_selection(window, cx);
+            }),
+        ),
+    );
     bar.child(
         icon_op_button("layer:delete", "Delete (Del)", "icons/trash.svg", true, true).on_mouse_down(
             MouseButton::Left,
@@ -569,6 +614,43 @@ fn append_layer_ops(mut bar: Div, (can_back, can_fwd): (bool, bool), with_leadin
 pub fn image_bar((can_back, can_fwd): (bool, bool), x: f32, y: f32, cx: &mut Context<CanvasView>) -> AnyElement {
     let bar = floating_panel(image_bar_size(), x, y);
     append_layer_ops(bar, (can_back, can_fwd), false, cx).into_any_element()
+}
+
+/// Action bar shown when two or more elements are selected in the Composition Editor.
+pub fn selection_bar(count: usize, x: f32, y: f32, cx: &mut Context<CanvasView>) -> AnyElement {
+    let cut_tip = if cfg!(target_os = "macos") { "Cut selected (⌘X)" } else { "Cut selected (Ctrl+X)" };
+    floating_panel(selection_bar_size(), x, y)
+        .child(
+            div()
+                .w(px(SELECTION_COUNT_W))
+                .h(px(STYLE_BUTTON))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0x444444))
+                .child(format!("{count} selected")),
+        )
+        .child(separator())
+        .child(
+            icon_op_button("selection:cut", cut_tip, "icons/cut.svg", true, false).on_mouse_down(
+                MouseButton::Left,
+                on_press(cx, |this, window, cx| {
+                    this.cut_selection(window, cx);
+                }),
+            ),
+        )
+        .child(
+            icon_op_button("selection:delete", "Delete selected (Del)", "icons/trash.svg", true, true).on_mouse_down(
+                MouseButton::Left,
+                on_press(cx, |this, _, _| {
+                    this.editor_mut().delete_selected();
+                }),
+            ),
+        )
+        .into_any_element()
 }
 
 fn size_dots(mut bar: Div, size: SizeLevel, enabled: bool, cx: &mut Context<CanvasView>) -> Div {
@@ -1186,6 +1268,7 @@ mod tests {
             check(style_slots_ex(tool, true), STYLE_BUTTON);
         }
         check(image_bar_slots(), STYLE_BUTTON);
+        check(selection_bar_slots(), STYLE_BUTTON);
         check(toolbar_slots(CAPTURE_TOOLBAR, 0.0), BUTTON);
         check(toolbar_slots(EDITOR_TOOLBAR, 0.0), BUTTON);
         check(toolbar_slots(SCROLLING_BAR, 200.0), BUTTON);

@@ -15,14 +15,14 @@ macro_rules! icons {
 }
 
 icons![
-    "add-image", "open",
+    "add-image", "open", "select",
     "rect", "ellipse", "arrow", "pen", "highlighter", "counter", "mosaic", "spotlight", "text", "undo", "redo", "scroll", "ocr", "edit", "save", "cancel", "done",
     // The redact style bar.
     "brush", "area", "blur", "gray", "auto",
     // The arrow style bar ("arrow" is the straight one).
     "arrow-elbow", "arrow-curved",
-    // Editor layer ordering & delete.
-    "bring-forward", "send-backward", "trash",
+    // Editor layer ordering, cut & delete.
+    "bring-forward", "send-backward", "cut", "trash",
     // Toasts.
     "app", "spinner", "warning", "info",
 ];

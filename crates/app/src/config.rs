@@ -5,18 +5,25 @@ use std::path::{Path, PathBuf};
 use bluesnap_platform::{Native, Platform};
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Global shortcut, e.g. "Ctrl+Alt+A" or "Ctrl+Cmd+A".
+    /// Global shortcut that starts a capture, e.g. "Ctrl+Alt+A" or "Ctrl+Cmd+A".
     pub hotkey: String,
+    /// Global shortcut that opens a new clean Editor window, e.g. "Ctrl+Alt+E" or "Ctrl+Cmd+E".
+    /// Empty string disables the global shortcut.
+    pub editor_hotkey: String,
     /// Folder the save dialog opens in. Defaults to the Pictures folder.
     pub save_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { hotkey: Native::DEFAULT_HOTKEY.to_string(), save_dir: None }
+        Self {
+            hotkey: Native::DEFAULT_HOTKEY.to_string(),
+            editor_hotkey: Native::DEFAULT_EDITOR_HOTKEY.to_string(),
+            save_dir: None,
+        }
     }
 }
 
@@ -69,6 +76,9 @@ impl Config {
         if doc.get("hotkey").and_then(toml_edit::Item::as_str) != Some(&self.hotkey) {
             doc["hotkey"] = toml_edit::value(&self.hotkey);
         }
+        if doc.get("editor_hotkey").and_then(toml_edit::Item::as_str) != Some(&self.editor_hotkey) {
+            doc["editor_hotkey"] = toml_edit::value(&self.editor_hotkey);
+        }
         if let Some(dir) = &self.save_dir {
             doc["save_dir"] = toml_edit::value(dir.to_str().ok_or_else(|| anyhow::anyhow!("Invalid folder path"))?);
         } else {
@@ -85,9 +95,13 @@ impl Config {
              # Cmd (Super/Win). Keys: A-Z, 0-9, F1-F24, PrintScreen, ...\n\
              hotkey = \"{}\"\n\
              \n\
+             # Global shortcut that opens a new clean editor window (set to \"\" to disable).\n\
+             editor_hotkey = \"{}\"\n\
+             \n\
              # Folder the save dialog starts in (defaults to your Pictures folder).\n\
              # save_dir = \"/path/to/folder\"\n",
-            Native::DEFAULT_HOTKEY
+            Native::DEFAULT_HOTKEY,
+            Native::DEFAULT_EDITOR_HOTKEY,
         )
     }
 
@@ -129,20 +143,29 @@ mod tests {
     fn default_file_parses_to_defaults() {
         let parsed: Config = toml::from_str(&Config::default_file()).unwrap();
         assert_eq!(parsed.hotkey, Native::DEFAULT_HOTKEY);
+        assert_eq!(parsed.editor_hotkey, Native::DEFAULT_EDITOR_HOTKEY);
         assert!(parsed.save_dir.is_none());
     }
 
     #[test]
     fn general_settings_round_trip_with_unrelated_keys_and_folder_reset() {
-        let mut config = Config { hotkey: "Alt+F9".into(), save_dir: Some("my pictures".into()) };
+        let mut config = Config {
+            hotkey: "Alt+F9".into(),
+            editor_hotkey: "Ctrl+Alt+N".into(),
+            save_dir: Some("my pictures".into()),
+        };
         let updated = config.update_document("# custom settings\nother = 42\n").unwrap();
         assert!(updated.contains("# custom settings\nother = 42"));
         let parsed: Config = toml::from_str(&updated).unwrap();
         assert_eq!(parsed.hotkey, config.hotkey);
+        assert_eq!(parsed.editor_hotkey, config.editor_hotkey);
         assert_eq!(parsed.save_dir, config.save_dir);
         config.save_dir = None;
+        config.editor_hotkey.clear();
         let updated = config.update_document(&updated).unwrap();
         assert!(!updated.contains("save_dir"));
+        let parsed2: Config = toml::from_str(&updated).unwrap();
+        assert_eq!(parsed2.editor_hotkey, "");
         assert!(config.update_document("invalid = [").is_err());
     }
 
@@ -160,5 +183,6 @@ mod tests {
     #[test]
     fn default_hotkey_is_valid() {
         assert!(Native::DEFAULT_HOTKEY.parse::<global_hotkey::hotkey::HotKey>().is_ok());
+        assert!(Native::DEFAULT_EDITOR_HOTKEY.parse::<global_hotkey::hotkey::HotKey>().is_ok());
     }
 }

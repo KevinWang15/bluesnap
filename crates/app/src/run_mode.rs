@@ -82,6 +82,15 @@ impl RunMode {
         }
     }
 
+    /// Global new-editor-window hotkey to register at startup, or `None` when
+    /// skipped (standalone `.bs` mode or disabled via an empty string).
+    pub fn editor_hotkey<'a>(&self, configured: &'a str) -> Option<&'a str> {
+        match self {
+            Self::Daemon { .. } if !configured.trim().is_empty() => Some(configured),
+            _ => None,
+        }
+    }
+
     /// Whether to create the system tray / menu bar icon.
     pub fn uses_tray(&self) -> bool {
         matches!(self, Self::Daemon { .. })
@@ -165,8 +174,8 @@ pub fn exit_if_idle(cx: &mut App) {
     if !state.mode.exits_when_idle() || state.pending_jobs > 0 {
         return;
     }
-    if state.editor.is_some()
-        || state.editor_hidden
+    if !state.editors.is_empty()
+        || state.hidden_editor.is_some()
         || state.overlay.is_some()
         || state.scrolling.is_some()
         || state.ai_window.is_some()

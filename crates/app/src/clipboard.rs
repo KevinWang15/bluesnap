@@ -4,7 +4,7 @@
 use std::sync::mpsc;
 
 use anyhow::{Context as _, Result};
-use bluesnap_core::format::{decode_clipboard_element, encode_clipboard_element};
+use bluesnap_core::format::{decode_clipboard_elements, encode_clipboard_elements};
 use bluesnap_core::pixels::pixmap_from_straight_rgba;
 use bluesnap_core::shape::{Geometry, Shape};
 use bluesnap_core::{Element, Pixmap};
@@ -14,12 +14,12 @@ use futures::channel::oneshot;
 const ELEMENT_FORMAT: &str = "application/x-bluesnap-element-v1";
 
 pub enum CopyContent {
-    Item { pixels: Pixmap, element: Option<Element>, scale: f32 },
+    Items { pixels: Pixmap, elements: Vec<Element>, scale: f32 },
     Text(String),
 }
 
 pub enum Paste {
-    Element(Element, f32),
+    Elements(Vec<Element>, f32),
     Image(Pixmap),
     Text(String),
 }
@@ -63,10 +63,12 @@ impl EditorClipboard {
     pub fn copy(&self, content: CopyContent) -> impl Future<Output = Result<()>> + use<> {
         self.run(move |clipboard| match content {
             CopyContent::Text(text) => clipboard.set_text(text).map_err(anyhow::Error::from_boxed),
-            CopyContent::Item { pixels, element, scale } => {
-                let encoded = element.as_ref().map(|item| encode_clipboard_element(item, scale)).transpose()?;
-                let text = match element {
-                    Some(Element::Shape(Shape { geometry: Geometry::Text { content, .. }, .. })) => Some(content),
+            CopyContent::Items { pixels, elements, scale } => {
+                let encoded = (!elements.is_empty())
+                    .then(|| encode_clipboard_elements(&elements, scale))
+                    .transpose()?;
+                let text = match elements.as_slice() {
+                    [Element::Shape(Shape { geometry: Geometry::Text { content, .. }, .. })] => Some(content.clone()),
                     _ => None,
                 };
                 write_formats(clipboard, pixels, encoded, text)
@@ -81,9 +83,9 @@ impl EditorClipboard {
             }
             if clipboard.has(ContentFormat::Other(ELEMENT_FORMAT.into()))
                 && let Ok(bytes) = clipboard.get_buffer(ELEMENT_FORMAT)
-                && let Ok((element, scale)) = decode_clipboard_element(&bytes)
+                && let Ok((elements, scale)) = decode_clipboard_elements(&bytes)
             {
-                return Ok(Some(Paste::Element(element, scale)));
+                return Ok(Some(Paste::Elements(elements, scale)));
             }
             let rgba = if clipboard.has(ContentFormat::Image) {
                 let image = clipboard.get_image().map_err(anyhow::Error::from_boxed)?;

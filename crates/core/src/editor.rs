@@ -125,6 +125,12 @@ enum Drag {
     ElementMove { idx: usize, orig: Element, start: Point, moved: bool },
     ElementHandle { idx: usize, handle: EditHandle, orig: Element, start: Point },
     TextSelect,
+    /// Rubber-band selection: elements entirely inside the rectangle get
+    /// selected (added to `base` when the press was additive).
+    Marquee { start: Point, moved: bool, additive: bool, base: Vec<usize> },
+    /// Moves every selected element together. `clicked` is the element under
+    /// the press: a click that doesn't move narrows the selection to it.
+    GroupMove { origs: Vec<(usize, Element)>, start: Point, moved: bool, clicked: Option<usize> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,7 +291,14 @@ pub struct Editor {
     history: VecDeque<Snapshot>,
     /// Snapshots undone by [`Editor::undo`] that can be reapplied by [`Editor::redo`].
     redo_history: VecDeque<Snapshot>,
+    /// The one selected element (handles, style bar). `None` when nothing or
+    /// several elements are selected.
     selected: Option<usize>,
+    /// A multi-selection of two or more element indices, sorted bottom to top.
+    /// Empty whenever `selected` is set.
+    multi: Vec<usize>,
+    /// The Select tool (Canvas mode): dragging anywhere draws a selection box.
+    select_mode: bool,
     tool: Option<Tool>,
     styles: [Style; Tool::ALL.len()],
     redaction: Redaction,
@@ -387,6 +400,8 @@ impl Editor {
             history: VecDeque::new(),
             redo_history: VecDeque::new(),
             selected: None,
+            multi: Vec::new(),
+            select_mode: false,
             tool: None,
             styles: Tool::ALL.map(Tool::default_style),
             redaction: Redaction::default(),
@@ -434,7 +449,7 @@ impl Editor {
         self.invalidate_backdrop();
         self.end_change();
         self.tool = None;
-        self.selected = Some(img_idx);
+        self.select_only(Some(img_idx));
         self.touch_shapes();
         Some(img_idx)
     }
@@ -477,20 +492,91 @@ impl Editor {
         }
     }
 
+    /// Copies the selection: the multi-selection's items rendered on a
+    /// transparent background, or what [`Editor::copy_canvas_item`] copies.
+    /// If an unselected redaction above any selected item covers it, falls back
+    /// to the flattened visible composite so unredacted pixels are never exposed.
+    pub fn copy_selection(&mut self) -> Option<(Pixmap, Vec<Element>)> {
+        if self.multi.len() < 2 {
+            return self.copy_canvas_item().map(|(pixels, item)| (pixels, item.into_iter().collect()));
+        }
+        if !matches!(self.workspace, Workspace::Canvas { .. }) || self.drag.is_some() {
+            return None;
+        }
+        let m = self.metrics();
+        let items: Vec<Element> = self.multi.iter().filter_map(|&i| self.elements.get(i).cloned()).collect();
+        let bounds = self.union_bounds(&items)?.round_out();
+        let covered_by_unselected_redaction = self.multi.iter().any(|&idx| {
+            let Some(item_bounds) = self.elements.get(idx).map(|e| e.bounds(m).round_out()) else { return false };
+            self.elements[idx + 1..].iter().enumerate().any(|(offset, el)| {
+                let above_idx = idx + 1 + offset;
+                !self.is_selected(above_idx)
+                    && el
+                        .as_shape()
+                        .is_some_and(|s| s.tool() == Tool::Redact && s.bounds(m).intersect(&item_bounds).is_some())
+            })
+        });
+        if covered_by_unselected_redaction {
+            let clipped = bounds.intersect(&self.screen())?;
+            let visible = self.export()?;
+            let cropped = crop(&visible, clipped.x as u32, clipped.y as u32, clipped.w as u32, clipped.h as u32)?;
+            return Some((cropped, Vec::new()));
+        }
+        let (w, h) = (bounds.w.max(1.0) as u32, bounds.h.max(1.0) as u32);
+        if !crate::format::valid_canvas_size(w, h) {
+            return None;
+        }
+        let to_origin = Point::new(-bounds.x, -bounds.y);
+        let comp = Composition {
+            width: w,
+            height: h,
+            scale: self.scale,
+            background: Color::TRANSPARENT,
+            elements: items.iter().map(|e| e.translated(to_origin)).collect(),
+        };
+        let pixels = render::render_composition(&comp, &self.fonts)?;
+        Some((pixels, items))
+    }
+
+    /// Cuts all currently selected elements (Canvas mode only), returning the
+    /// copied raster + editable elements and deleting them as one undoable step.
+    /// Returns `None` when nothing is selected or a drag/text edit is active.
+    pub fn cut_selection(&mut self) -> Option<(Pixmap, Vec<Element>)> {
+        if !matches!(self.workspace, Workspace::Canvas { .. })
+            || self.drag.is_some()
+            || self.text.is_some()
+            || self.selection_count() == 0
+        {
+            return None;
+        }
+        let copied = self.copy_selection()?;
+        self.delete_selected();
+        Some(copied)
+    }
+
     /// Places a copied item just past its original location, keeping it on
     /// the destination canvas when pasting between documents or display scales.
     pub fn paste_element(&mut self, element: Element, source_scale: f32) -> bool {
-        if !source_scale.is_finite() || source_scale <= 0.0 {
+        self.paste_elements(vec![element], source_scale)
+    }
+
+    /// Places copied items just past their original location as one undoable
+    /// step, keeping their arrangement and selecting all of them.
+    pub fn paste_elements(&mut self, elements: Vec<Element>, source_scale: f32) -> bool {
+        if !source_scale.is_finite() || source_scale <= 0.0 || elements.is_empty() {
             return false;
         }
         let k = self.scale / source_scale;
-        let element = match element {
-            Element::Shape(shape) => Element::Shape(shape.scaled(k)),
-            Element::Image(image) => Element::Image(image.scaled(k)),
-        };
-        let bounds = element.bounds(self.metrics());
+        let elements: Vec<Element> = elements
+            .into_iter()
+            .map(|element| match element {
+                Element::Shape(shape) => Element::Shape(shape.scaled(k)),
+                Element::Image(image) => Element::Image(image.scaled(k)),
+            })
+            .collect();
+        let Some(bounds) = self.union_bounds(&elements) else { return false };
         let step = 16.0 * self.scale;
-        self.paste_element_at(element, Point::new(bounds.x + step, bounds.y + step))
+        self.paste_group_at(elements, Point::new(bounds.x + step, bounds.y + step))
     }
 
     /// A clipboard bitmap is already in image pixels. Place it pixel-aligned in
@@ -503,16 +589,27 @@ impl Editor {
     }
 
     fn paste_element_at(&mut self, element: Element, position: Point) -> bool {
+        self.paste_group_at(vec![element], position)
+    }
+
+    fn union_bounds(&self, elements: &[Element]) -> Option<Rect> {
+        let m = self.metrics();
+        elements.iter().map(|e| e.bounds(m)).reduce(|a, b| a.union(&b))
+    }
+
+    /// Adds `elements` with their union's top-left at `position` (clamped onto
+    /// the canvas, which grows to fit them) and selects them.
+    fn paste_group_at(&mut self, elements: Vec<Element>, position: Point) -> bool {
         if !matches!(self.workspace, Workspace::Canvas { .. }) || self.drag.is_some() {
             return false;
         }
-        if let Element::Image(image) = &element
-            && !crate::format::valid_canvas_size(image.asset.width(), image.asset.height())
-        {
+        if elements.iter().any(|e| {
+            matches!(e, Element::Image(image) if !crate::format::valid_canvas_size(image.asset.width(), image.asset.height()))
+        }) {
             return false;
         }
-        let bounds = element.bounds(self.metrics());
-        let first_image = self.elements.is_empty() && matches!(element, Element::Image(_));
+        let Some(bounds) = self.union_bounds(&elements) else { return false };
+        let first_image = self.elements.is_empty() && elements.len() == 1 && matches!(elements[0], Element::Image(_));
         let (width, height) = if first_image { (0, 0) } else { self.canvas_dims() };
         let dimensions = (width.max(bounds.w.ceil() as u32), height.max(bounds.h.ceil() as u32));
         if !crate::format::valid_canvas_size(dimensions.0, dimensions.1) {
@@ -526,8 +623,10 @@ impl Editor {
             (*width, *height) = dimensions;
         }
         self.tool = None;
-        self.selected = Some(self.elements.len());
-        self.elements.push(element.translated(Point::new(x - bounds.x, y - bounds.y)));
+        let start = self.elements.len();
+        let offset = Point::new(x - bounds.x, y - bounds.y);
+        self.elements.extend(elements.iter().map(|e| e.translated(offset)));
+        self.select_many((start..self.elements.len()).collect());
         renumber_counters_in(&mut self.elements);
         self.invalidate_backdrop();
         self.end_change();
@@ -756,14 +855,25 @@ impl Editor {
             {
                 self.auto_extended_canvas_rect(*idx)
             }
+            Some(Drag::GroupMove { origs, moved: true, .. }) if self.selection_mode() == SelectionMode::Canvas => {
+                self.auto_extended_canvas_rect_for(origs.iter().map(|(i, _)| *i))
+            }
             _ => self.screen(),
         }
     }
 
     fn auto_extended_canvas_rect(&self, idx: usize) -> Rect {
+        self.auto_extended_canvas_rect_for(std::iter::once(idx))
+    }
+
+    /// The canvas grown to also cover the elements at `indices`, if that size is valid.
+    fn auto_extended_canvas_rect_for(&self, indices: impl IntoIterator<Item = usize>) -> Rect {
         let screen = self.screen();
-        let Some(el) = self.elements.get(idx) else { return screen };
-        let candidate = screen.union(&el.bounds(self.metrics()).round_out());
+        let m = self.metrics();
+        let candidate = indices
+            .into_iter()
+            .filter_map(|i| self.elements.get(i))
+            .fold(screen, |acc, el| acc.union(&el.bounds(m).round_out()));
         let w = candidate.w.round() as u32;
         let h = candidate.h.round() as u32;
         if crate::format::valid_canvas_size(w, h) { candidate } else { screen }
@@ -807,7 +917,7 @@ impl Editor {
 
     /// Outer resize handle positions of the canvas in `SelectionMode::Canvas`.
     pub fn canvas_handles(&self) -> Vec<Point> {
-        if self.selection_mode() != SelectionMode::Canvas {
+        if self.selection_mode() != SelectionMode::Canvas || self.select_mode {
             return Vec::new();
         }
         let r = self.active_canvas_rect().inflate(CANVAS_HANDLE_OFFSET * self.ui_scale);
@@ -877,6 +987,119 @@ impl Editor {
         self.selected.and_then(|i| self.elements.get(i)).is_some_and(|e| matches!(e, Element::Image(_)))
     }
 
+    /// Every selected element index, bottom to top.
+    pub fn selected_indices(&self) -> Vec<usize> {
+        match self.selected {
+            Some(i) => vec![i],
+            None => self.multi.clone(),
+        }
+    }
+
+    pub fn selection_count(&self) -> usize {
+        if self.selected.is_some() { 1 } else { self.multi.len() }
+    }
+
+    pub fn is_selected(&self, idx: usize) -> bool {
+        self.selected == Some(idx) || self.multi.binary_search(&idx).is_ok()
+    }
+
+    fn select_only(&mut self, idx: Option<usize>) {
+        self.selected = idx;
+        self.multi.clear();
+    }
+
+    /// One index keeps the single-element handles and style bar; more become
+    /// a multi-selection.
+    fn select_many(&mut self, mut indices: Vec<usize>) {
+        indices.retain(|&i| i < self.elements.len());
+        indices.sort_unstable();
+        indices.dedup();
+        if indices.len() <= 1 {
+            self.select_only(indices.first().copied());
+        } else {
+            self.selected = None;
+            self.multi = indices;
+        }
+    }
+
+    fn toggle_selected(&mut self, idx: usize) {
+        let mut all = self.selected_indices();
+        match all.iter().position(|&i| i == idx) {
+            Some(pos) => {
+                all.remove(pos);
+            }
+            None => all.push(idx),
+        }
+        self.select_many(all);
+    }
+
+    /// Elements whose bounds lie entirely inside `r`.
+    fn elements_in_rect(&self, r: Rect) -> Vec<usize> {
+        let m = self.metrics();
+        self.elements
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                let b = e.bounds(m);
+                b.x >= r.x && b.y >= r.y && b.right() <= r.right() && b.bottom() <= r.bottom()
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Bounds of every element of a multi-selection (and also any live-selected
+    /// element while a marquee drag is active).
+    pub fn multi_selection_frames(&self) -> Vec<Rect> {
+        if self.text.is_some() {
+            return Vec::new();
+        }
+        let m = self.metrics();
+        let frame_of = |el: &Element| el.as_shape().and_then(|s| s.text_frame_rect(m)).unwrap_or_else(|| el.bounds(m));
+        if matches!(self.drag, Some(Drag::Marquee { moved: true, .. })) {
+            return self.selected_indices().into_iter().filter_map(|i| self.elements.get(i)).map(frame_of).collect();
+        }
+        self.multi.iter().filter_map(|&i| self.elements.get(i)).map(frame_of).collect()
+    }
+
+    /// The rubber-band rectangle being dragged, if any.
+    pub fn marquee(&self) -> Option<Rect> {
+        match &self.drag {
+            Some(Drag::Marquee { start, moved: true, .. }) => Some(Rect::from_points(*start, self.pointer)),
+            _ => None,
+        }
+    }
+
+    /// Whether the Select tool is active.
+    pub fn select_mode(&self) -> bool {
+        self.select_mode
+    }
+
+    /// Turns the Select tool on or off (Canvas mode). It replaces any drawing tool.
+    pub fn toggle_select_mode(&mut self) {
+        if self.selection_mode() != SelectionMode::Canvas {
+            return;
+        }
+        self.finish_text();
+        self.tool = None;
+        self.select_mode = !self.select_mode;
+        self.touch();
+    }
+
+    /// Selects every element. Returns `false` when there's nothing to select.
+    pub fn select_all(&mut self) -> bool {
+        if self.drag.is_some() {
+            return false;
+        }
+        self.finish_text();
+        if self.elements.is_empty() {
+            return false;
+        }
+        self.tool = None;
+        self.select_many((0..self.elements.len()).collect());
+        self.touch();
+        true
+    }
+
     /// `(can_send_backward, can_bring_forward)` for the currently selected element.
     pub fn can_reorder_selected(&self) -> Option<(bool, bool)> {
         let idx = self.selected?;
@@ -898,7 +1121,7 @@ impl Editor {
             self.end_change();
             return false;
         };
-        self.selected = Some(new_idx);
+        self.select_only(Some(new_idx));
         renumber_counters_in(&mut self.elements);
         self.invalidate_backdrop();
         self.end_change();
@@ -935,7 +1158,8 @@ impl Editor {
         f(&mut self.redaction);
         if self.redaction.area != area && self.selected.is_some() {
             self.finish_text();
-            self.selected = None;
+            self.select_only(None);
+            self.select_mode = false;
             self.tool = Some(Tool::Redact);
             return self.touch();
         }
@@ -1137,7 +1361,7 @@ impl Editor {
             }
         }
         self.end_change();
-        self.selected = None;
+        self.select_only(None);
         self.touch_shapes();
         self.elements.len() - before
     }
@@ -1206,7 +1430,9 @@ impl Editor {
     /// Bounds and handle positions of the selected element (image or shape).
     pub fn selected_frame(&self) -> Option<(Rect, Vec<Point>)> {
         let el = self.elements.get(self.selected?)?;
-        if self.text.is_some() || matches!(self.drag, Some(Drag::Create { .. } | Drag::CanvasResize { .. })) {
+        if self.text.is_some()
+            || matches!(self.drag, Some(Drag::Create { .. } | Drag::CanvasResize { .. } | Drag::Marquee { moved: true, .. }))
+        {
             return None;
         }
         let m = self.metrics();
@@ -1217,9 +1443,9 @@ impl Editor {
 
     pub fn cursor(&self) -> CursorKind {
         match &self.drag {
-            Some(Drag::Pick { .. } | Drag::Create { .. }) => return CursorKind::Crosshair,
+            Some(Drag::Pick { .. } | Drag::Create { .. } | Drag::Marquee { .. }) => return CursorKind::Crosshair,
             Some(Drag::SelResize { handle, .. } | Drag::CanvasResize { handle, .. }) => return handle.cursor(),
-            Some(Drag::SelMove { .. } | Drag::ElementMove { .. }) => return CursorKind::Move,
+            Some(Drag::SelMove { .. } | Drag::ElementMove { .. } | Drag::GroupMove { .. }) => return CursorKind::Move,
             Some(Drag::ElementHandle { handle, .. }) => {
                 return match handle {
                     EditHandle::Bounds(h) => h.cursor(),
@@ -1245,6 +1471,12 @@ impl Editor {
         }
         if let Some(h) = self.canvas_handle_at(p) {
             return h.cursor();
+        }
+        if self.select_mode {
+            return match self.element_at(p, true) {
+                Some(idx) if self.is_selected(idx) => CursorKind::Move,
+                _ => CursorKind::Default,
+            };
         }
         if self.element_at(p, self.tool.is_none()).is_some() {
             return CursorKind::Move;
@@ -1292,9 +1524,10 @@ impl Editor {
     }
 
     /// Hit-tests the 8 outer canvas resize handles and the canvas edge perimeter
-    /// in `SelectionMode::Canvas`.
+    /// in `SelectionMode::Canvas`. Disabled while the Select tool is active so
+    /// marquee drags can start right beside a full-bleed screenshot.
     fn canvas_handle_at(&self, p: Point) -> Option<Handle> {
-        if self.selection_mode() != SelectionMode::Canvas {
+        if self.selection_mode() != SelectionMode::Canvas || self.select_mode {
             return None;
         }
         let c = self.active_canvas_rect();
@@ -1363,6 +1596,12 @@ impl Editor {
     // ----- pointer input --------------------------------------------------
 
     pub fn pointer_down(&mut self, p: Point) {
+        self.pointer_down_with(p, false);
+    }
+
+    /// A press; `toggle` (Shift or Ctrl/Cmd held) adds the element under the
+    /// pointer to the selection or removes it, and makes a selection box additive.
+    pub fn pointer_down_with(&mut self, p: Point, toggle: bool) {
         if self.text_pointer_down(p, false, 1) {
             return;
         }
@@ -1371,10 +1610,28 @@ impl Editor {
         }
         self.pointer = p;
         self.touch();
-        self.pointer_down_canvas(p, true);
+        self.pointer_down_canvas(p, true, toggle);
     }
 
-    fn pointer_down_canvas(&mut self, p: Point, allow_create: bool) {
+    fn start_marquee(&mut self, p: Point, additive: bool) {
+        let base = if additive { self.selected_indices() } else { Vec::new() };
+        if !additive {
+            self.select_only(None);
+        }
+        self.drag = Some(Drag::Marquee { start: p, moved: false, additive, base });
+    }
+
+    fn start_group_move(&mut self, p: Point, clicked: Option<usize>) {
+        let origs: Vec<(usize, Element)> =
+            self.selected_indices().into_iter().filter_map(|i| self.elements.get(i).map(|e| (i, e.clone()))).collect();
+        if origs.is_empty() {
+            return;
+        }
+        self.begin_change();
+        self.drag = Some(Drag::GroupMove { origs, start: p, moved: false, clicked });
+    }
+
+    fn pointer_down_canvas(&mut self, p: Point, allow_create: bool, toggle: bool) {
         let Some(sel) = self.selection() else {
             self.update_hover();
             self.drag = Some(Drag::Pick { start: p, moved: false });
@@ -1401,13 +1658,39 @@ impl Editor {
             self.drag = Some(Drag::CanvasResize { handle, orig, current: orig, start: p });
             return;
         }
+        if self.select_mode {
+            match self.element_at(p, true) {
+                Some(idx) if toggle => {
+                    self.toggle_selected(idx);
+                    self.touch();
+                }
+                Some(idx) if self.is_selected(idx) => self.start_group_move(p, Some(idx)),
+                // Anything else, even over a screenshot, starts a selection box;
+                // releasing without dragging selects the element under the pointer.
+                _ => self.start_marquee(p, toggle),
+            }
+            return;
+        }
         if let Some(idx) = self.element_at(p, self.tool.is_none()) {
-            self.selected = Some(idx);
+            if self.tool.is_none() {
+                if toggle {
+                    self.toggle_selected(idx);
+                    self.touch();
+                    return;
+                }
+                if self.multi.binary_search(&idx).is_ok() {
+                    return self.start_group_move(p, Some(idx));
+                }
+            }
+            self.select_only(Some(idx));
             self.begin_change();
             self.drag = Some(Drag::ElementMove { idx, orig: self.elements[idx].clone(), start: p, moved: false });
             return;
         }
-        self.selected = None;
+        if self.tool.is_none() && self.selection_mode() == SelectionMode::Canvas {
+            return self.start_marquee(p, toggle);
+        }
+        self.select_only(None);
         if !sel.contains(p) {
             return;
         }
@@ -1458,7 +1741,7 @@ impl Editor {
         self.begin_change();
         self.elements.push(Element::Shape(Shape { geometry, style }));
         let idx = self.elements.len() - 1;
-        self.selected = Some(idx);
+        self.select_only(Some(idx));
         if tool == Tool::Text {
             self.text = Some(TextEdit::new(idx));
         } else {
@@ -1492,6 +1775,8 @@ impl Editor {
         let mut moved_element = None;
         let mut text_select = false;
         let mut target_rect_changed = false;
+        let mut marquee_moved = false;
+        let mut group_moved = false;
 
         let metrics = Metrics { scale: content_scale, fonts: &self.fonts };
         match self.drag.as_mut().expect("checked") {
@@ -1578,8 +1863,30 @@ impl Editor {
             Drag::TextSelect => {
                 text_select = true;
             }
+            Drag::Marquee { start, moved, .. } => {
+                *moved |= start.distance(p) > DRAG_THRESHOLD * scale;
+                marquee_moved = *moved;
+            }
+            Drag::GroupMove { origs, start, moved, .. } => {
+                *moved |= start.distance(p) > DRAG_THRESHOLD * scale;
+                if *moved {
+                    let delta = p - *start;
+                    for (i, orig) in origs.iter() {
+                        if let Some(el) = self.elements.get_mut(*i) {
+                            *el = orig.translated(delta);
+                        }
+                    }
+                    group_moved = true;
+                }
+            }
         }
-        if text_select {
+        if marquee_moved {
+            self.update_marquee_selection();
+            self.touch();
+        } else if group_moved {
+            self.invalidate_backdrop();
+            self.touch_shapes();
+        } else if text_select {
             self.set_caret_from_point(p, true);
         } else if let Some((idx, previous)) = moved_element {
             let canvas_changed = self.active_canvas_rect() != canvas_before;
@@ -1682,7 +1989,7 @@ impl Editor {
                 if degenerate {
                     self.elements.remove(idx);
                     self.invalidate_backdrop_from(idx);
-                    self.selected = None;
+                    self.select_only(None);
                 }
                 self.end_change();
                 if is_spotlight {
@@ -1750,7 +2057,46 @@ impl Editor {
                 }
             }
             Drag::TextSelect => {}
+            Drag::Marquee { start, moved, additive, base } => {
+                if moved {
+                    let mut picked = if additive { base } else { Vec::new() };
+                    picked.extend(self.elements_in_rect(Rect::from_points(start, p)));
+                    self.select_many(picked);
+                } else if !additive {
+                    // A click: select what's under it (Select tool), or nothing.
+                    let hit = self.element_at(start, true);
+                    self.select_only(hit);
+                }
+                self.touch();
+            }
+            Drag::GroupMove { origs, moved, clicked, .. } => {
+                if moved && self.selection_mode() == SelectionMode::Canvas {
+                    self.apply_canvas_rect(self.auto_extended_canvas_rect_for(origs.iter().map(|(i, _)| *i)));
+                }
+                self.end_change();
+                if moved {
+                    self.invalidate_backdrop();
+                    self.touch_shapes();
+                } else {
+                    if let Some(idx) = clicked
+                        && self.multi.len() > 1
+                    {
+                        self.select_only(Some(idx));
+                    }
+                    self.touch();
+                }
+            }
         }
+    }
+
+    /// Selects what the rubber band currently covers (plus the prior
+    /// selection when additive) so the frames follow the drag live.
+    fn update_marquee_selection(&mut self) {
+        let Some(Drag::Marquee { start, additive, base, .. }) = &self.drag else { return };
+        let r = Rect::from_points(*start, self.pointer);
+        let mut picked = if *additive { base.clone() } else { Vec::new() };
+        picked.extend(self.elements_in_rect(r));
+        self.select_many(picked);
     }
 
     /// Returns true when the double click should copy the capture (Capture mode only).
@@ -1778,15 +2124,18 @@ impl Editor {
             return RightClick::Handled;
         }
         if self.selection_mode() == SelectionMode::Canvas {
-            // In the Editor, right-click exits an active drawing tool first.
+            // In the Editor, right-click exits an active drawing tool or Select tool first.
             if self.tool.take().is_some() {
-                self.selected = None;
+                self.select_only(None);
+                return RightClick::Handled;
+            }
+            if std::mem::take(&mut self.select_mode) {
                 return RightClick::Handled;
             }
             // Right-clicking exposed background space (not hitting any placed image
             // or annotation) opens the background color context menu.
             if self.element_at(p, true).is_none() {
-                self.selected = None;
+                self.select_only(None);
                 return RightClick::BackgroundMenu;
             }
             return RightClick::Handled;
@@ -1806,7 +2155,7 @@ impl Editor {
         self.history.clear();
         self.redo_history.clear();
         self.tool = None;
-        self.selected = None;
+        self.select_only(None);
         self.update_hover();
         RightClick::Handled
     }
@@ -1839,18 +2188,25 @@ impl Editor {
     pub fn toggle_tool(&mut self, tool: Tool) {
         self.finish_text();
         self.tool = if self.tool == Some(tool) { None } else { Some(tool) };
-        self.selected = None;
+        self.select_mode = false;
+        self.select_only(None);
         self.touch();
     }
 
-    /// Clears the active tool or selection in Canvas mode (used by `Escape` so
-    /// switching from drawing back to moving/resizing images is instant).
+    /// Clears the active tool, then the selection, then the Select tool, in
+    /// Canvas mode (used by `Escape` so switching from drawing back to
+    /// moving/resizing images is instant).
     pub fn clear_tool_or_selection(&mut self) -> bool {
         if self.tool.take().is_some() {
             self.touch();
             return true;
         }
-        if self.selected.take().is_some() {
+        if self.selected.is_some() || !self.multi.is_empty() {
+            self.select_only(None);
+            self.touch();
+            return true;
+        }
+        if std::mem::take(&mut self.select_mode) {
             self.touch();
             return true;
         }
@@ -1926,7 +2282,7 @@ impl Editor {
         self.elements = snap.elements;
         self.content_revision += 1;
         self.invalidate_backdrop();
-        self.selected = None;
+        self.select_only(None);
         self.touch_shapes();
     }
 
@@ -1960,17 +2316,33 @@ impl Editor {
         true
     }
 
+    /// Deletes every selected element as one undoable step.
     pub fn delete_selected(&mut self) -> bool {
         let active_drag = matches!(
             self.drag,
-            Some(Drag::Create { .. } | Drag::ElementMove { .. } | Drag::ElementHandle { .. } | Drag::CanvasResize { .. })
+            Some(
+                Drag::Create { .. }
+                    | Drag::ElementMove { .. }
+                    | Drag::ElementHandle { .. }
+                    | Drag::CanvasResize { .. }
+                    | Drag::GroupMove { .. }
+                    | Drag::Marquee { .. }
+            )
         );
         if self.text.is_some() || active_drag {
             return false;
         }
-        let Some(idx) = self.selected.take() else { return false };
+        let indices = self.selected_indices();
+        if indices.is_empty() {
+            return false;
+        }
+        self.select_only(None);
         self.begin_change();
-        self.elements.remove(idx);
+        for idx in indices.into_iter().rev() {
+            if idx < self.elements.len() {
+                self.elements.remove(idx);
+            }
+        }
         self.invalidate_backdrop();
         renumber_counters_in(&mut self.elements);
         self.end_change();
@@ -2020,7 +2392,7 @@ impl Editor {
 
     fn edit_text(&mut self, idx: usize, p: Point) {
         self.begin_change();
-        self.selected = Some(idx);
+        self.select_only(Some(idx));
         self.text = Some(TextEdit::new(idx));
         self.set_caret_from_point(p, false);
         self.touch_shapes();
@@ -2101,7 +2473,7 @@ impl Editor {
             // stops cleanly instead of spawning another empty box.
             let was_empty = self.text_content().is_none_or(str::is_empty);
             self.finish_text();
-            self.pointer_down_canvas(p, !was_empty);
+            self.pointer_down_canvas(p, !was_empty, false);
             return true;
         }
         if click_count >= 3 {
@@ -2134,7 +2506,7 @@ impl Editor {
         let removed_tail = if self.elements.get(edit.idx).is_some_and(Element::is_degenerate) {
             self.elements.remove(edit.idx);
             self.invalidate_backdrop_from(edit.idx);
-            self.selected = None;
+            self.select_only(None);
             edit.idx == self.elements.len()
         } else {
             false
@@ -4387,5 +4759,99 @@ mod tests {
         let extended_w = e.screen().w;
         drag(&mut e, (right_handle.x, right_handle.y), (right_handle.x - 60.0, right_handle.y));
         assert!((e.screen().w - (extended_w - 60.0)).abs() <= 1.0, "manual shrink failed: {:?}", e.screen());
+    }
+
+    #[test]
+    fn select_tool_marquee_multi_select_group_move_bulk_delete_cut_and_undo_redo() {
+        let img = crate::pixels::pixmap_from_rgba(300, 200, vec![255; 300 * 200 * 4]).unwrap();
+        let mut e = Editor::from_composition(Composition::from_slice(img, 1.0, Vec::new()).unwrap(), Arc::new(Fonts::empty()));
+        // Draw two rects and two counters on top of the full-bleed screenshot.
+        e.toggle_tool(Tool::Rect);
+        drag(&mut e, (20.0, 20.0), (70.0, 60.0)); // idx 1
+        drag(&mut e, (90.0, 20.0), (140.0, 60.0)); // idx 2
+        e.toggle_tool(Tool::Counter);
+        click(&mut e, 200.0, 100.0); // idx 3 (#1)
+        click(&mut e, 240.0, 100.0); // idx 4 (#2)
+        assert_eq!(e.elements().len(), 5);
+
+        // Dedicated Select tool allows marquee dragging right on top of the screenshot without moving it.
+        e.toggle_select_mode();
+        assert!(e.select_mode());
+        assert_eq!(e.tool(), None);
+        assert!(e.canvas_handles().is_empty());
+
+        // Drag a box enclosing the two rects (idxs 1 & 2) but NOT the full screenshot (idx 0).
+        drag(&mut e, (10.0, 10.0), (155.0, 75.0));
+        assert_eq!(e.selected_indices(), vec![1, 2]);
+        assert_eq!(e.selection_count(), 2);
+        assert_eq!(e.multi_selection_frames().len(), 2);
+
+        // Shift/Ctrl-click toggles idx 3 into the selection, then toggles idx 2 out.
+        e.pointer_down_with(Point::new(200.0, 100.0), true);
+        e.pointer_up(Point::new(200.0, 100.0));
+        assert_eq!(e.selected_indices(), vec![1, 2, 3]);
+        e.pointer_down_with(Point::new(90.0, 40.0), true);
+        e.pointer_up(Point::new(90.0, 40.0));
+        assert_eq!(e.selected_indices(), vec![1, 3]);
+
+        // Dragging one selected element moves the entire selection together and auto-extends canvas if needed.
+        let r1_before = e.elements()[1].bounds(e.metrics());
+        let c1_before = e.elements()[3].bounds(e.metrics());
+        drag(&mut e, (20.0, 40.0), (120.0, 90.0)); // delta = (+100, +50)
+        assert!((e.elements()[1].bounds(e.metrics()).x - (r1_before.x + 100.0)).abs() < 0.5);
+        assert!((e.elements()[3].bounds(e.metrics()).y - (c1_before.y + 50.0)).abs() < 0.5);
+        // Single undo reverts both moved elements; redo reapplies.
+        assert!(e.undo());
+        assert!((e.elements()[1].bounds(e.metrics()).x - r1_before.x).abs() < 0.5);
+        assert!((e.elements()[3].bounds(e.metrics()).y - c1_before.y).abs() < 0.5);
+        assert!(e.redo());
+        assert!((e.elements()[1].bounds(e.metrics()).x - (r1_before.x + 100.0)).abs() < 0.5);
+
+        // Select All selects every element on the canvas.
+        assert!(e.select_all());
+        assert_eq!(e.selected_indices(), vec![0, 1, 2, 3, 4]);
+
+        // Bulk delete removes every selected element in one undoable step, and undo restores all of them.
+        assert!(e.delete_selected());
+        assert!(e.elements().is_empty());
+        assert_eq!(e.selection_count(), 0);
+        assert!(e.undo());
+        assert_eq!(e.elements().len(), 5);
+        assert!(e.redo());
+        assert!(e.elements().is_empty());
+        assert!(e.undo());
+        assert_eq!(e.elements().len(), 5);
+
+        // Cut copies multi-selected items and removes them as one undoable step; paste brings them back live.
+        e.pointer_down_with(Point::new(90.0, 40.0), false); // click idx 2 (in select_mode: starts marquee, release selects idx 2)
+        e.pointer_up(Point::new(90.0, 40.0));
+        e.pointer_down_with(Point::new(240.0, 100.0), true); // add idx 4 (counter #2)
+        e.pointer_up(Point::new(240.0, 100.0));
+        assert_eq!(e.selected_indices(), vec![2, 4]);
+        let (cut_px, cut_items) = e.cut_selection().expect("cut multi-selection");
+        assert!(cut_px.width() > 0 && cut_px.height() > 0);
+        assert_eq!(cut_items.len(), 2);
+        assert_eq!(e.elements().len(), 3);
+        // Undo restores cut items, redo cuts them again.
+        assert!(e.undo());
+        assert_eq!(e.elements().len(), 5);
+        assert!(e.redo());
+        assert_eq!(e.elements().len(), 3);
+
+        // Paste restores both items in one undoable step and selects them.
+        assert!(e.paste_elements(cut_items, 1.0));
+        assert_eq!(e.elements().len(), 5);
+        assert_eq!(e.selected_indices(), vec![3, 4]);
+        assert!(e.undo());
+        assert_eq!(e.elements().len(), 3);
+
+        // Escape clears selection first, then exits select mode.
+        assert!(e.select_all());
+        assert!(e.clear_tool_or_selection());
+        assert_eq!(e.selection_count(), 0);
+        assert!(e.select_mode());
+        assert!(e.clear_tool_or_selection());
+        assert!(!e.select_mode());
+        assert!(!e.canvas_handles().is_empty());
     }
 }

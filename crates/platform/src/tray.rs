@@ -31,9 +31,22 @@ fn decode_png(data: &[u8]) -> anyhow::Result<Icon> {
     Ok(Icon::from_rgba(rgba, info.width, info.height)?)
 }
 
-pub(crate) fn create(style: Style, hotkey: &str, on_command: Box<dyn Fn(TrayCommand) + Send + Sync>) -> anyhow::Result<Tray> {
+fn editor_menu_label(spec: &str) -> String {
+    if spec.trim().is_empty() {
+        "New Editor Window".to_string()
+    } else {
+        format!("New Editor Window ({spec})")
+    }
+}
+
+pub(crate) fn create(
+    style: Style,
+    hotkey: &str,
+    editor_hotkey: &str,
+    on_command: Box<dyn Fn(TrayCommand) + Send + Sync>,
+) -> anyhow::Result<Tray> {
     let capture = MenuItem::with_id("capture", format!("Take Screenshot ({hotkey})"), true, None);
-    let open_editor = MenuItem::with_id("open_editor", "Open Editor", true, None);
+    let open_editor = MenuItem::with_id("open_editor", editor_menu_label(editor_hotkey), true, None);
     let open_bs = MenuItem::with_id("open_bs", "Open .bs File…", true, None);
     let settings = MenuItem::with_id("settings", "Edit Settings…", true, None);
     let ai = MenuItem::with_id("ai", "AI Settings…", true, None);
@@ -93,6 +106,9 @@ pub(crate) fn create(style: Style, hotkey: &str, on_command: Box<dyn Fn(TrayComm
             if let Err(e) = tray.set_tooltip(Some(format!("bluesnap ({spec})"))) {
                 log::warn!("could not update the tray tooltip: {e}");
             }
+        }),
+        update_editor_hotkey: Box::new(move |spec| {
+            open_editor.set_text(editor_menu_label(spec));
         }),
         show_start_at_login: Box::new(move |on| login.set_checked(on)),
     })

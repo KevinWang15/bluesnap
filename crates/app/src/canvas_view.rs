@@ -224,16 +224,7 @@ impl CanvasView {
                 })
                 .detach();
             }
-            Surface::Editor { .. } => {
-                cx.on_release(|_, cx| {
-                    log::debug!("editor window released");
-                    let state = cx.global_mut::<AppState>();
-                    state.editor = None;
-                    state.editor_ref = None;
-                    state.editor_hidden = false;
-                })
-                .detach();
-            }
+            Surface::Editor { .. } => {}
         }
         cx.background_executor()
             .spawn(async {
@@ -275,7 +266,19 @@ impl CanvasView {
         }
     }
 
-    pub fn new_editor(editor: Editor, cx: &mut Context<Self>) -> Self {
+    pub fn new_editor(editor: Editor, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let handle = window.window_handle();
+        cx.observe_window_activation(window, move |_, window, cx| {
+            if window.is_window_active() {
+                crate::editor_window::mark_active(handle, cx);
+            }
+        })
+        .detach();
+        cx.on_release(move |_, cx| {
+            log::debug!("editor window released");
+            crate::editor_window::unregister(handle, cx);
+        })
+        .detach();
         Self::new(
             editor,
             Surface::Editor { images: ImageAtlasCache::default(), pan: Point { x: 0.0, y: 0.0 }, zoom_override: None },
@@ -509,11 +512,17 @@ impl CanvasView {
         self.bg_menu = None;
         self.text_menu = false;
         match action {
-            Action::AddImage => cx.defer(crate::editor_window::request_add_image),
-            Action::OpenFile => {
-                let owner = bluesnap_platform::window_ref(window).ok();
-                cx.defer(move |cx| crate::editor_window::prompt_open_file(false, owner, cx));
+            Action::AddImage => {
+                if let Some(target) = window.window_handle().downcast::<CanvasView>() {
+                    cx.defer(move |cx| crate::editor_window::request_add_image(target, cx));
+                }
             }
+            Action::OpenFile => {
+                let target = window.window_handle().downcast::<CanvasView>();
+                let owner = bluesnap_platform::window_ref(window).ok();
+                cx.defer(move |cx| crate::editor_window::prompt_open_file(false, target, owner, cx));
+            }
+            Action::Select => self.editor.toggle_select_mode(),
             Action::Tool(tool) => self.editor.toggle_tool(tool),
             Action::Undo => {
                 self.editor.undo();
@@ -658,7 +667,7 @@ impl CanvasView {
                     // modal `GetSaveFileNameW` task on Windows.
                     cx.defer(move |cx| {
                         let owner = (mode == Some(CaptureMode::ForEditor))
-                            .then(|| cx.global::<AppState>().editor_ref)
+                            .then(|| crate::editor_window::hidden_editor_ref(cx))
                             .flatten();
                         output::save_with_dialog(
                             move || Some(snapshot),
@@ -867,6 +876,9 @@ impl CanvasView {
                         items.push((format!("menu:{style:?}"), (x + row.0, y + row.1, w - 2.0 * row.0, row.3)));
                     }
                 }
+            } else if !self.is_capture() && self.editor.selection_count() >= 2 {
+                let bar = toolbar::row_items(&toolbar::selection_bar_slots(), 24.0, (at.x, at.y));
+                items.extend(bar.into_iter().map(|(name, r)| (format!("style:{name}"), r)));
             } else if self.editor.selected_is_image() {
                 let bar = toolbar::row_items(&toolbar::image_bar_slots(), 24.0, (at.x, at.y));
                 items.extend(bar.into_iter().map(|(name, r)| (format!("style:{name}"), r)));
@@ -1280,7 +1292,8 @@ impl CanvasView {
                     if ev.click_count >= 2 && self.editor.double_click(p) {
                         return self.finish(Finish::Copy, window, cx);
                     }
-                    self.editor.pointer_down(p);
+                    let toggle = ev.modifiers.shift || ev.modifiers.secondary(cx);
+                    self.editor.pointer_down_with(p, toggle);
                 }
             }
             MouseButton::Right => match self.editor.right_click_at(p) {
@@ -1363,29 +1376,57 @@ impl CanvasView {
         }
     }
 
-    fn copy_canvas_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let content = if let Some(text) = self.editor.text_content() {
-            if text.is_empty() {
-                return;
-            }
-            CopyContent::Text(text.to_owned())
-        } else {
-            let Some((pixels, element)) = self.editor.copy_canvas_item() else { return };
-            CopyContent::Item { pixels, element, scale: self.editor.scale() }
-        };
+    fn write_clipboard(&mut self, content: CopyContent, done_msg: String, fail_title: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let copy = cx.default_global::<EditorClipboard>().copy(content);
         crate::run_mode::begin_job(cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = copy.await;
             this.update_in(cx, |this, window, cx| {
                 let toast = match result {
-                    Ok(()) => Toast::new(toast::Kind::Done, "Copied to clipboard"),
-                    Err(e) => Toast::new(toast::Kind::Error, "Copy failed").detail(short_error(&e)),
+                    Ok(()) => Toast::new(toast::Kind::Done, done_msg),
+                    Err(e) => Toast::new(toast::Kind::Error, fail_title).detail(short_error(&e)),
                 };
                 this.show_toast(toast, window, cx);
             }).ok();
             gpui::AsyncApp::update(cx, crate::run_mode::end_job);
         }).detach();
+    }
+
+    fn copy_canvas_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (content, count) = if let Some(text) = self.editor.text_content() {
+            if text.is_empty() {
+                return;
+            }
+            (CopyContent::Text(text.to_owned()), 1)
+        } else {
+            let count = self.editor.selection_count();
+            let Some((pixels, elements)) = self.editor.copy_selection() else { return };
+            (CopyContent::Items { pixels, elements, scale: self.editor.scale() }, count)
+        };
+        let done_msg = if count >= 2 {
+            format!("Copied {} to clipboard", plural(count, "item"))
+        } else {
+            "Copied to clipboard".into()
+        };
+        self.write_clipboard(content, done_msg, "Copy failed", window, cx);
+    }
+
+    /// Cuts the selected element(s) in the Composition Editor (copying them to
+    /// the clipboard and removing them as one undoable step).
+    pub fn cut_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_capture() {
+            return;
+        }
+        let count = self.editor.selection_count();
+        let Some((pixels, elements)) = self.editor.cut_selection() else { return };
+        let content = CopyContent::Items { pixels, elements, scale: self.editor.scale() };
+        let done_msg = if count >= 2 {
+            format!("Cut {} to clipboard", plural(count, "item"))
+        } else {
+            "Cut to clipboard".into()
+        };
+        self.write_clipboard(content, done_msg, "Cut failed", window, cx);
+        cx.notify();
     }
 
     fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1409,7 +1450,7 @@ impl CanvasView {
                         let canvas = this.editor.screen();
                         let visible = this.viewport.visible_image_rect(window.viewport_size()).intersect(&canvas).unwrap_or(canvas);
                         let placed = match item {
-                            Paste::Element(element, scale) => this.editor.paste_element(element, scale),
+                            Paste::Elements(elements, scale) => this.editor.paste_elements(elements, scale),
                             Paste::Image(image) => this.editor.paste_image(image, visible.center()),
                             Paste::Text(text) => this.editor.paste_text(text, visible.center()),
                         };
@@ -1508,11 +1549,21 @@ impl CanvasView {
                 (false, false) => TextKey::End,
             }),
             "a" if cmd && editing => self.editor.text_key(TextKey::SelectAll),
+            "a" if cmd && !editing => {
+                self.editor.select_all();
+            }
             "x" if cmd && editing => {
                 if let Some(selected) = self.editor.text_selected().map(str::to_owned) {
                     cx.write_to_clipboard(ClipboardItem::new_string(selected));
                     self.editor.text_key(TextKey::Backspace);
                 }
+            }
+            "x" if cmd && !editing && !self.is_capture() => self.cut_selection(window, cx),
+            "v" if !cmd && !alt && !shift && !editing && !self.is_capture() => {
+                self.editor.toggle_select_mode();
+            }
+            "n" if cmd && !self.is_capture() => {
+                cx.defer(crate::editor_window::open_new_empty);
             }
             "c" if cmd && editing => {
                 if let Some(selected) = self.editor.text_selected().map(str::to_owned) {
@@ -1549,8 +1600,9 @@ impl CanvasView {
                 self.editor.redo();
             }
             "o" if cmd && !self.is_capture() => {
+                let target = window.window_handle().downcast::<CanvasView>();
                 let owner = bluesnap_platform::window_ref(window).ok();
-                cx.defer(move |cx| crate::editor_window::prompt_open_file(false, owner, cx));
+                cx.defer(move |cx| crate::editor_window::prompt_open_file(false, target, owner, cx));
             }
             "0" if cmd && !self.is_capture() => {
                 if let Surface::Editor { pan, zoom_override, .. } = &mut self.surface {
@@ -1593,6 +1645,8 @@ impl CanvasView {
         let layer_ops = self.layer_ops();
         if let Some((tool, _)) = self.editor.current_style() {
             Some(toolbar::style_bar_size_ex(tool, layer_ops.is_some()))
+        } else if !self.is_capture() && self.editor.selection_count() >= 2 {
+            Some(toolbar::selection_bar_size())
         } else if !self.is_capture() && self.editor.selected_is_image() && layer_ops.is_some() {
             Some(toolbar::image_bar_size())
         } else {
@@ -1671,6 +1725,8 @@ impl CanvasView {
             shape_frame: e
                 .selected_frame()
                 .map(|(r, hs)| (v.to_window(r), hs.into_iter().map(|p| v.point_to_window(p)).collect())),
+            multi_frames: e.multi_selection_frames().into_iter().map(|r| v.to_window(r)).collect(),
+            marquee: e.marquee().map(|r| v.to_window(r)),
             text_frame: e
                 .text_frame()
                 .map(|(r, hs)| (v.to_window(r), hs.into_iter().map(|p| v.point_to_window(p)).collect())),
@@ -1807,6 +1863,12 @@ impl Render for CanvasView {
                 } else {
                     self.text_menu = false;
                 }
+            } else if let (false, Some(at)) = (self.is_capture(), style_at) && self.editor.selection_count() >= 2 {
+                self.text_menu = false;
+                root = root.child(overlay(
+                    OverlayLayer::Toolbar,
+                    toolbar::selection_bar(self.editor.selection_count(), at.x, at.y, cx),
+                ));
             } else if let (true, Some(ops), Some(at)) = (self.editor.selected_is_image(), layer_ops, style_at) {
                 self.text_menu = false;
                 root = root.child(overlay(OverlayLayer::Toolbar, toolbar::image_bar(ops, at.x, at.y, cx)));
@@ -1902,6 +1964,8 @@ struct Scene {
     dim: Option<Option<Bounds<Pixels>>>,
     selection_frame: Option<(Bounds<Pixels>, Vec<Point<Pixels>>)>,
     shape_frame: Option<(Bounds<Pixels>, Vec<Point<Pixels>>)>,
+    multi_frames: Vec<Bounds<Pixels>>,
+    marquee: Option<Bounds<Pixels>>,
     text_frame: Option<(Bounds<Pixels>, Vec<Point<Pixels>>)>,
     text_selection: Vec<Bounds<Pixels>>,
     text_selection_color: Hsla,
@@ -2013,6 +2077,19 @@ impl Scene {
                 let b = Bounds::centered_at(*p, size(px(7.), px(7.)));
                 window.paint_quad(quad(b, px(1.), white(), px(1.5), blue, BorderStyle::Solid));
             }
+        }
+        if !self.multi_frames.is_empty() {
+            let mut union = self.multi_frames[0];
+            for frame in &self.multi_frames {
+                window.paint_quad(quad(*frame, px(0.), rgba(0x1677_FF0F), px(1.5), blue, BorderStyle::Dashed));
+                union = union.union(frame);
+            }
+            if self.multi_frames.len() >= 2 {
+                window.paint_quad(quad(union.dilate(px(2.)), px(0.), transparent_black(), px(1.0), rgba(0x1677_FF80), BorderStyle::Solid));
+            }
+        }
+        if let Some(marquee) = self.marquee {
+            window.paint_quad(quad(marquee, px(0.), rgba(0x1677_FF1F), px(1.5), blue, BorderStyle::Solid));
         }
         if let Some((frame, handles)) = &self.text_frame {
             window.paint_quad(quad(*frame, px(0.), transparent_black(), px(1.5), blue, BorderStyle::Dashed));

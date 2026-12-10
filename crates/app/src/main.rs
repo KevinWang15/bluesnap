@@ -40,6 +40,13 @@ use gpui::{
 use crate::config::Config;
 use crate::run_mode::RunMode;
 
+/// One open Composition Editor window tracked in [`AppState::editors`].
+#[derive(Clone, Copy)]
+pub(crate) struct EditorEntry {
+    pub handle: gpui::WindowHandle<canvas_view::CanvasView>,
+    pub win_ref: Option<bluesnap_platform::WindowRef>,
+}
+
 pub struct AppState {
     pub(crate) mode: RunMode,
     pub config: Config,
@@ -57,13 +64,10 @@ pub struct AppState {
     pub(crate) pending_jobs: usize,
     /// The open capture overlay, if any. Cleared when its view is released.
     pub overlay: Option<AnyWindowHandle>,
-    /// The open multi-image Composition Editor window, if any.
-    pub(crate) editor: Option<gpui::WindowHandle<canvas_view::CanvasView>>,
-    /// OS window handle of `editor`, cached so visibility/dialog calls never
-    /// need to borrow `Window` re-entrantly.
-    pub(crate) editor_ref: Option<bluesnap_platform::WindowRef>,
-    /// True while the Editor window is temporarily hidden during an `"Add image"` capture.
-    pub(crate) editor_hidden: bool,
+    /// All open multi-image Composition Editor windows, most recently focused last.
+    pub(crate) editors: Vec<EditorEntry>,
+    /// Editor window temporarily hidden during an `"Add image"` capture.
+    pub(crate) hidden_editor: Option<gpui::WindowHandle<canvas_view::CanvasView>>,
     /// The running scrolling capture, if any.
     pub scrolling: Option<gpui::WeakEntity<scrolling::ScrollingCapture>>,
     /// The 3-second launch corner toast, if still visible.
@@ -73,6 +77,8 @@ pub struct AppState {
     pub(crate) hotkeys: Option<Rc<GlobalHotKeyManager>>,
     /// Currently registered capture shortcut. Empty while recording a replacement.
     capture_hotkey: Option<HotKey>,
+    /// Currently registered shortcut that opens a new clean Editor window.
+    editor_hotkey: Option<HotKey>,
     /// Removes the tray / menu bar icon when dropped.
     tray: Option<Tray>,
 }
@@ -104,10 +110,14 @@ fn main() {
         }
         let keepalive = open_keepalive_window(cx);
 
-        // In daemon mode, registers the global capture shortcut (warning on conflict);
+        // In daemon mode, registers the global capture & new-editor shortcuts;
         // in standalone `.bs` editor mode, skips global shortcut registration while
         // still wiring the manager for session-scoped `Esc` during scrolling capture.
-        let (hotkeys, capture_hotkey) = init_hotkeys(mode.capture_hotkey(&config.hotkey), cx);
+        let (hotkeys, capture_hotkey, editor_hotkey) = init_hotkeys(
+            mode.capture_hotkey(&config.hotkey),
+            mode.editor_hotkey(&config.editor_hotkey),
+            cx,
+        );
         if mode.refreshes_login_item()
             && platform.start_at_login()
             && let Err(e) = platform.set_start_at_login(true)
@@ -115,7 +125,7 @@ fn main() {
             log::warn!("could not update the login item: {e:#}");
         }
         let tray = if mode.uses_tray() {
-            match create_tray(&platform, &config.hotkey, cx) {
+            match create_tray(&platform, &config.hotkey, &config.editor_hotkey, cx) {
                 Ok(tray) => Some(tray),
                 Err(e) => {
                     log::warn!("no tray icon: {e:#}");
@@ -147,19 +157,19 @@ fn main() {
             keepalive,
             pending_jobs: 0,
             overlay: None,
-            editor: None,
-            editor_ref: None,
-            editor_hidden: false,
+            editors: Vec::new(),
+            hidden_editor: None,
             scrolling: None,
             startup_toast: None,
             hotkeys,
             capture_hotkey,
+            editor_hotkey,
             tray,
         });
         run_mode::install_lifecycle(cx);
 
         for path in mode.initial_files() {
-            if let Err(e) = editor_window::open_file(path, cx) {
+            if let Err(e) = editor_window::open_file(path, None, cx) {
                 show_error(format!("Could not open {}:\n\n{e:#}", path.display()), cx);
             }
         }
@@ -171,7 +181,7 @@ fn main() {
                 cx.update(|cx| {
                     for url in urls {
                         if let Some(path) = url_to_path(&url)
-                            && let Err(e) = editor_window::open_file(&path, cx)
+                            && let Err(e) = editor_window::open_file(&path, None, cx)
                         {
                             show_error(format!("Could not open {}:\n\n{e:#}", path.display()), cx);
                         }
@@ -285,7 +295,11 @@ fn open_keepalive_window(cx: &mut App) -> Option<AnyWindowHandle> {
     }
 }
 
-fn init_hotkeys(capture_spec: Option<&str>, cx: &mut App) -> (Option<Rc<GlobalHotKeyManager>>, Option<HotKey>) {
+fn init_hotkeys(
+    capture_spec: Option<&str>,
+    editor_spec: Option<&str>,
+    cx: &mut App,
+) -> (Option<Rc<GlobalHotKeyManager>>, Option<HotKey>, Option<HotKey>) {
     let report = |e: anyhow::Error, cx: &mut App| {
         show_error(format!("{e:#}\n\nOpen Edit Settings… to record a capture shortcut."), cx);
     };
@@ -297,7 +311,7 @@ fn init_hotkeys(capture_spec: Option<&str>, cx: &mut App) -> (Option<Rc<GlobalHo
             } else {
                 log::debug!("session hotkeys unavailable in standalone mode: {e:#}");
             }
-            return (None, None);
+            return (None, None, None);
         }
     };
     let capture_key = capture_spec.and_then(|spec| {
@@ -320,6 +334,26 @@ fn init_hotkeys(capture_spec: Option<&str>, cx: &mut App) -> (Option<Rc<GlobalHo
             }
         }
     });
+    let editor_key = editor_spec.and_then(|spec| {
+        match spec
+            .parse::<HotKey>()
+            .with_context(|| format!("invalid editor hotkey {spec:?}"))
+            .and_then(|hotkey| {
+                manager
+                    .register(hotkey)
+                    .with_context(|| format!("could not register {spec:?}; another app may be using it"))?;
+                Ok(hotkey)
+            }) {
+            Ok(key) => {
+                log::info!("ready: press {spec} to open a new editor window");
+                Some(key)
+            }
+            Err(e) => {
+                log::warn!("could not register new-editor shortcut: {e:#}");
+                None
+            }
+        }
+    });
 
     // The handler runs inside the OS event dispatch; hop onto a gpui task.
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
@@ -333,8 +367,11 @@ fn init_hotkeys(capture_spec: Option<&str>, cx: &mut App) -> (Option<Rc<GlobalHo
                 continue;
             }
             cx.update(|cx| {
-                if cx.global::<AppState>().capture_hotkey.is_some_and(|key| key.id() == event.id) {
+                let state = cx.global::<AppState>();
+                if state.capture_hotkey.is_some_and(|key| key.id() == event.id) {
                     capture::start_capture(cx);
+                } else if state.editor_hotkey.is_some_and(|key| key.id() == event.id) {
+                    editor_window::open_new_empty(cx);
                 } else if event.id == escape_id {
                     scrolling::cancel_active(cx);
                 }
@@ -342,13 +379,13 @@ fn init_hotkeys(capture_spec: Option<&str>, cx: &mut App) -> (Option<Rc<GlobalHo
         }
     })
     .detach();
-    (Some(manager), capture_key)
+    (Some(manager), capture_key, editor_key)
 }
 
-fn create_tray(platform: &Native, hotkey: &str, cx: &mut App) -> anyhow::Result<Tray> {
+fn create_tray(platform: &Native, hotkey: &str, editor_hotkey: &str, cx: &mut App) -> anyhow::Result<Tray> {
     // Like the hotkey handler, menu events arrive inside OS event dispatch.
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
-    let tray = platform.create_tray(hotkey, Box::new(move |command| {
+    let tray = platform.create_tray(hotkey, editor_hotkey, Box::new(move |command| {
         tx.unbounded_send(command).ok();
     }))?;
     cx.spawn(async move |cx| {
@@ -360,12 +397,12 @@ fn create_tray(platform: &Native, hotkey: &str, cx: &mut App) -> anyhow::Result<
                     cx.update(capture::start_capture);
                 }
                 TrayCommand::OpenEditor => {
-                    cx.update(editor_window::open_or_focus);
+                    cx.update(editor_window::open_new_empty);
                 }
                 TrayCommand::OpenBsFile => {
                     cx.update(|cx| {
-                        let owner = cx.global::<AppState>().editor_ref;
-                        editor_window::prompt_open_file(true, owner, cx);
+                        let owner = editor_window::active_editor_ref(cx);
+                        editor_window::prompt_open_file(true, None, owner, cx);
                     });
                 }
                 TrayCommand::EditSettings => {

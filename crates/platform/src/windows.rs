@@ -234,6 +234,7 @@ fn set_topmost_and_focus(window: &dyn HasWindowHandle) -> anyhow::Result<()> {
 
 impl Platform for Native {
     const DEFAULT_HOTKEY: &'static str = "Ctrl+Alt+A";
+    const DEFAULT_EDITOR_HOTKEY: &'static str = "Ctrl+Alt+E";
     const TRAY_LOCATION: &'static str = "system tray";
     const OVERLAY_FULLSCREEN: bool = true;
     const HAS_COLOR_DIALOG: bool = true;
@@ -571,14 +572,19 @@ impl Platform for Native {
         })
     }
 
-    fn create_tray(&self, hotkey: &str, on_command: Box<dyn Fn(TrayCommand) + Send + Sync>) -> anyhow::Result<Tray> {
+    fn create_tray(
+        &self,
+        hotkey: &str,
+        editor_hotkey: &str,
+        on_command: Box<dyn Fn(TrayCommand) + Send + Sync>,
+    ) -> anyhow::Result<Tray> {
         let style = crate::tray::Style {
             icon_png: include_bytes!("../assets/tray-windows-32.png"),
             template: false,
             left_click_captures: true,
             start_at_login: ("Start with Windows", self.start_at_login()),
         };
-        crate::tray::create(style, hotkey, on_command)
+        crate::tray::create(style, hotkey, editor_hotkey, on_command)
     }
 
     /// A value in the user's Run key, the same list Task Manager's Startup apps shows.

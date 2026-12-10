@@ -451,31 +451,75 @@ fn encode_shape(d: &mut Doc, shape: &Shape) {
     d.push("size", Value::String(encode_size(shape.style.size).into()));
 }
 
-/// Encodes one editable item independently of its source document.
-pub fn encode_clipboard_element(element: &Element, scale: f32) -> Result<Vec<u8>, FormatError> {
+fn encode_clipboard_item(element: &Element) -> Result<Doc, FormatError> {
     let mut doc = encode_element(element);
     if let Element::Image(image) = element {
         doc.push("asset", Value::Document(encode_image_asset(&image.asset)?));
     }
+    Ok(doc)
+}
+
+/// Encodes one editable item independently of its source document.
+pub fn encode_clipboard_element(element: &Element, scale: f32) -> Result<Vec<u8>, FormatError> {
+    let mut doc = encode_clipboard_item(element)?;
     doc.push("scale", Value::Double(scale as f64));
     Ok(bson::encode(&doc)?)
 }
 
-pub fn decode_clipboard_element(bytes: &[u8]) -> Result<(Element, f32), FormatError> {
-    let doc = bson::decode(bytes)?;
+/// Encodes several editable items (bottom to top). A single item uses the
+/// one-element layout so older builds can still paste it.
+pub fn encode_clipboard_elements(elements: &[Element], scale: f32) -> Result<Vec<u8>, FormatError> {
+    if let [element] = elements {
+        return encode_clipboard_element(element, scale);
+    }
+    let items = elements.iter().map(|e| encode_clipboard_item(e).map(Value::Document)).collect::<Result<Vec<_>, _>>()?;
+    let mut doc = Doc::new();
+    doc.push("items", Value::Array(items));
+    doc.push("scale", Value::Double(scale as f64));
+    Ok(bson::encode(&doc)?)
+}
+
+fn decode_clipboard_item(doc: &Doc) -> Result<Element, FormatError> {
+    let kind = doc.req_str("kind")?;
+    if kind == "image" {
+        // Independent documents may have assigned the same asset ID.
+        let asset = decode_image_pixels(doc.req_doc("asset")?, ImageId::next())?;
+        decode_placed_image(doc, asset)
+    } else {
+        Ok(Element::Shape(decode_shape(doc, kind)?))
+    }
+}
+
+fn clipboard_scale(doc: &Doc) -> Result<f32, FormatError> {
     let scale = doc.req_f32("scale")?;
     if !(0.1..=16.0).contains(&scale) {
         return Err(bad("invalid clipboard scale"));
     }
-    let kind = doc.req_str("kind")?;
-    let element = if kind == "image" {
-        // Independent documents may have assigned the same asset ID.
-        let asset = decode_image_pixels(doc.req_doc("asset")?, ImageId::next())?;
-        decode_placed_image(&doc, asset)?
-    } else {
-        Element::Shape(decode_shape(&doc, kind)?)
+    Ok(scale)
+}
+
+pub fn decode_clipboard_element(bytes: &[u8]) -> Result<(Element, f32), FormatError> {
+    let doc = bson::decode(bytes)?;
+    let scale = clipboard_scale(&doc)?;
+    Ok((decode_clipboard_item(&doc)?, scale))
+}
+
+/// Decodes what [`encode_clipboard_elements`] (or [`encode_clipboard_element`]) wrote.
+pub fn decode_clipboard_elements(bytes: &[u8]) -> Result<(Vec<Element>, f32), FormatError> {
+    let doc = bson::decode(bytes)?;
+    let scale = clipboard_scale(&doc)?;
+    let Some(items) = doc.get("items") else {
+        return Ok((vec![decode_clipboard_item(&doc)?], scale));
     };
-    Ok((element, scale))
+    let items = items.as_array().ok_or_else(|| bad("clipboard items must be an array"))?;
+    let elements = items
+        .iter()
+        .map(|v| v.as_doc().ok_or_else(|| bad("clipboard item must be a document")).and_then(decode_clipboard_item))
+        .collect::<Result<Vec<_>, _>>()?;
+    if elements.is_empty() {
+        return Err(bad("no clipboard items"));
+    }
+    Ok((elements, scale))
 }
 
 fn decode_element(d: &Doc, assets: &HashMap<ImageId, ImageAsset>) -> Result<Element, FormatError> {
@@ -723,5 +767,32 @@ mod tests {
         reopened.pointer_up(Point::new(40.0, 10.0));
         assert!(reopened.delete_selected());
         assert_eq!(reopened.elements().len(), count_before_delete - 1);
+    }
+
+    #[test]
+    fn clipboard_elements_round_trip_single_and_multi() {
+        let img = pixmap_from_rgba(12, 8, [10, 20, 30, 255].repeat(12 * 8)).unwrap();
+        let el_img = Element::Image(PlacedImage::new(ImageAsset::new(img), Rect::new(5.0, 6.0, 12.0, 8.0)));
+        let el_shape = Element::Shape(Shape {
+            geometry: Geometry::Rect(Rect::new(20.0, 30.0, 40.0, 25.0)),
+            style: Style::default(),
+        });
+
+        // Single element stays compatible with decode_clipboard_element & decode_clipboard_elements.
+        let one_bytes = encode_clipboard_elements(&[el_shape.clone()], 2.0).unwrap();
+        let (decoded_one, s1) = decode_clipboard_element(&one_bytes).unwrap();
+        assert_eq!(s1, 2.0);
+        assert_eq!(decoded_one, el_shape);
+        let (decoded_vec, s1b) = decode_clipboard_elements(&one_bytes).unwrap();
+        assert_eq!(s1b, 2.0);
+        assert_eq!(decoded_vec, vec![el_shape.clone()]);
+
+        // Multiple mixed elements (image + shape) round-trip cleanly.
+        let multi_bytes = encode_clipboard_elements(&[el_img, el_shape.clone()], 1.5).unwrap();
+        let (decoded_multi, s2) = decode_clipboard_elements(&multi_bytes).unwrap();
+        assert_eq!(s2, 1.5);
+        assert_eq!(decoded_multi.len(), 2);
+        assert!(matches!(decoded_multi[0], Element::Image(_)));
+        assert_eq!(decoded_multi[1], el_shape);
     }
 }

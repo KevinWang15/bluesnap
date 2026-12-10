@@ -163,6 +163,7 @@ pub enum AppRole {
 /// Keeps the tray / menu bar icon alive; dropping it removes the icon.
 pub struct Tray {
     update_hotkey: Box<dyn Fn(&str)>,
+    update_editor_hotkey: Box<dyn Fn(&str)>,
     show_start_at_login: Box<dyn Fn(bool)>,
 }
 
@@ -170,6 +171,11 @@ impl Tray {
     /// Updates the capture menu label and tray tooltip after recording a shortcut.
     pub fn show_hotkey(&self, spec: &str) {
         (self.update_hotkey)(spec);
+    }
+
+    /// Updates the `"New Editor Window"` menu label after recording or clearing its shortcut.
+    pub fn show_editor_hotkey(&self, spec: &str) {
+        (self.update_editor_hotkey)(spec);
     }
 
     /// Sets the check mark of the start-at-login item.
@@ -181,6 +187,9 @@ impl Tray {
 pub trait Platform {
     /// Hotkey used when the config file doesn't set one, in `global-hotkey` syntax.
     const DEFAULT_HOTKEY: &'static str;
+
+    /// Global hotkey to open a new clean Composition Editor window, in `global-hotkey` syntax.
+    const DEFAULT_EDITOR_HOTKEY: &'static str;
 
     /// Human-readable name of the OS area where the background icon lives
     /// (`"system tray"` on Windows, `"menu bar"` on macOS).
@@ -314,8 +323,13 @@ pub trait Platform {
     /// and docks, in `DisplayInfo`-local image pixels) for corner notifications.
     fn notification_area(&self) -> anyhow::Result<(DisplayInfo, PixelRect)>;
 
-    /// Adds the tray (Windows) or menu bar (macOS) icon. `hotkey` is shown in its menu.
-    fn create_tray(&self, hotkey: &str, on_command: Box<dyn Fn(TrayCommand) + Send + Sync>) -> anyhow::Result<Tray>;
+    /// Adds the tray (Windows) or menu bar (macOS) icon. Hotkeys are shown in its menu.
+    fn create_tray(
+        &self,
+        hotkey: &str,
+        editor_hotkey: &str,
+        on_command: Box<dyn Fn(TrayCommand) + Send + Sync>,
+    ) -> anyhow::Result<Tray>;
 
     /// Whether bluesnap is set to start when the user logs in.
     fn start_at_login(&self) -> bool {
