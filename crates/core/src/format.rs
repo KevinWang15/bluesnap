@@ -6,7 +6,10 @@ use std::fmt;
 use std::path::Path;
 
 use crate::bson::{self, Doc, Value};
-use crate::composition::{Composition, Element, ImageAsset, ImageId, MAX_IMAGE_PIXELS, PlacedImage, check_canvas_size};
+use crate::composition::{
+    BackdropImage, BackgroundStyle, Composition, Element, ImageAsset, ImageId, MAX_BACKDROP_PADDING, MAX_CARD_RADIUS,
+    MAX_IMAGE_PIXELS, PlacedImage, check_canvas_size,
+};
 use crate::geom::{Point, Rect};
 use crate::pixels::{par_map, pixmap_from_rgba, pixmap_from_straight_rgba, to_rgba_straight};
 use crate::shape::{Geometry, RedactShape, Shape};
@@ -67,6 +70,11 @@ pub fn encode_bs(comp: &Composition) -> Result<Vec<u8>, FormatError> {
     }
     let mut seen: HashMap<ImageId, ()> = HashMap::new();
     let mut unique_assets: Vec<&ImageAsset> = Vec::new();
+    if let Some(bg_img) = &comp.background_style.image
+        && seen.insert(bg_img.asset.id, ()).is_none()
+    {
+        unique_assets.push(&bg_img.asset);
+    }
     for el in &comp.elements {
         if let Element::Image(placed) = el
             && seen.insert(placed.asset.id, ()).is_none()
@@ -81,13 +89,16 @@ pub fn encode_bs(comp: &Composition) -> Result<Vec<u8>, FormatError> {
 
     let elements: Vec<Value> = comp.elements.iter().map(|el| Value::Document(encode_element(el))).collect();
 
-    let mut root = Doc::with_capacity(8);
+    let mut root = Doc::with_capacity(9);
     root.push("format", Value::String(FORMAT_MAGIC.into()));
     root.push("version", Value::Int32(FORMAT_VERSION));
     root.push("width", Value::Int32(comp.width as i32));
     root.push("height", Value::Int32(comp.height as i32));
     root.push("scale", Value::Double(comp.scale as f64));
     root.push("background", Value::Document(encode_color(comp.background)));
+    if !comp.background_style.is_plain() {
+        root.push("background_style", Value::Document(encode_background_style(&comp.background_style)));
+    }
     root.push("images", Value::Array(images));
     root.push("elements", Value::Array(elements));
     Ok(bson::encode(&root)?)
@@ -124,6 +135,14 @@ pub fn decode_bs(bytes: &[u8]) -> Result<Composition, FormatError> {
         assets.insert(asset.id, asset);
     }
 
+    let background_style = match root.get("background_style") {
+        Some(val) => {
+            let doc = val.as_doc().ok_or_else(|| bad("`background_style` is not a BSON document"))?;
+            decode_background_style(doc, &assets)?
+        }
+        None => BackgroundStyle::default(),
+    };
+
     let elem_vals = root.req_array("elements")?;
     let mut elements = Vec::with_capacity(elem_vals.len());
     for val in elem_vals {
@@ -131,7 +150,7 @@ pub fn decode_bs(bytes: &[u8]) -> Result<Composition, FormatError> {
         elements.push(decode_element(doc, &assets)?);
     }
 
-    Ok(Composition { width, height, scale, background, elements })
+    Ok(Composition { width, height, scale, background, background_style, elements })
 }
 
 /// Atomically writes `comp` to `path` in `.bs` BSON format.
@@ -233,6 +252,47 @@ fn decode_png_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) -> Result<Vec
         png::ColorType::Grayscale => Ok(buf.into_iter().flat_map(|g| [g, g, g, 255]).collect()),
         other => Err(bad(format!("unsupported PNG color type {other:?}"))),
     }
+}
+
+fn encode_background_style(style: &BackgroundStyle) -> Doc {
+    let mut d = Doc::with_capacity(5);
+    if let Some(bg_img) = &style.image {
+        d.push("image_id", Value::Int64(bg_img.asset.id.0 as i64));
+        if let Some(preset_id) = &bg_img.preset_id {
+            d.push("preset_id", Value::String(preset_id.clone()));
+        }
+    }
+    d.push("padding", Value::Double(style.padding as f64));
+    d.push("corner_radius", Value::Double(style.corner_radius as f64));
+    d.push("shadow", Value::Double(style.shadow as f64));
+    d
+}
+
+fn decode_background_style(d: &Doc, assets: &HashMap<ImageId, ImageAsset>) -> Result<BackgroundStyle, FormatError> {
+    let image = if d.get("image_id").is_some() {
+        let id = ImageId(u64::try_from(d.req_i64("image_id")?).map_err(|_| bad("invalid backdrop image_id"))?);
+        let asset = assets.get(&id).ok_or_else(|| bad(format!("missing backdrop image asset {}", id.0)))?.clone();
+        let preset_id = match d.get("preset_id") {
+            Some(_) => Some(d.req_str("preset_id")?.to_owned()),
+            None => None,
+        };
+        Some(BackdropImage { asset, preset_id })
+    } else {
+        None
+    };
+    let padding = match d.get("padding") {
+        Some(_) => d.req_f32("padding")?.clamp(0.0, MAX_BACKDROP_PADDING),
+        None => 0.0,
+    };
+    let corner_radius = match d.get("corner_radius") {
+        Some(_) => d.req_f32("corner_radius")?.clamp(0.0, MAX_CARD_RADIUS),
+        None => 0.0,
+    };
+    let shadow = match d.get("shadow") {
+        Some(_) => d.req_f32("shadow")?.clamp(0.0, 1.0),
+        None => 0.0,
+    };
+    Ok(BackgroundStyle { image, padding, corner_radius, shadow })
 }
 
 fn encode_color(c: Color) -> Doc {
@@ -794,5 +854,31 @@ mod tests {
         assert_eq!(decoded_multi.len(), 2);
         assert!(matches!(decoded_multi[0], Element::Image(_)));
         assert_eq!(decoded_multi[1], el_shape);
+    }
+
+    #[test]
+    fn bs_format_round_trips_background_style_and_renders_identically() {
+        let shot = pixmap_from_rgba(64, 48, [245, 245, 245, 255].repeat(64 * 48)).unwrap();
+        let bg = ImageAsset::new(pixmap_from_rgba(32, 18, [24, 144, 255, 255].repeat(32 * 18)).unwrap());
+        let mut comp = Composition::from_slice(shot, 1.0, Vec::new()).unwrap();
+        comp.width = 160;
+        comp.height = 120;
+        comp.elements[0] = comp.elements[0].translated(Point::new(48.0, 36.0));
+        comp.background_style = BackgroundStyle {
+            image: Some(BackdropImage { asset: bg, preset_id: Some("grad_01_azure_lavender".into()) }),
+            padding: 48.0,
+            corner_radius: 16.0,
+            shadow: 0.65,
+        };
+
+        let encoded = encode_bs(&comp).unwrap();
+        let decoded = decode_bs(&encoded).unwrap();
+        assert_eq!(decoded, comp);
+        assert_eq!(decoded.background_style.preset_id(), Some("grad_01_azure_lavender"));
+
+        let fonts = crate::Fonts::empty();
+        let before = crate::render::render_composition(&comp, &fonts).unwrap();
+        let after = crate::render::render_composition(&decoded, &fonts).unwrap();
+        assert_eq!(before.data(), after.data());
     }
 }

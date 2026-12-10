@@ -312,6 +312,63 @@ impl SlicePlacement {
     }
 }
 
+/// Optional image filling the canvas background (built-in gradient, wallpaper,
+/// blurred preset, or custom user-selected photo).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackdropImage {
+    pub asset: ImageAsset,
+    /// Optional built-in preset identifier (e.g. `"grad_01_azure_lavender"`)
+    /// so the Editor sidebar can highlight the active preset swatch.
+    pub preset_id: Option<String>,
+}
+
+/// Default framing applied the first time a styled backdrop (gradient,
+/// wallpaper, blurred preset, or framed solid color) is picked on an unframed
+/// composition.
+pub const DEFAULT_BACKDROP_PADDING: f32 = 64.0;
+pub const DEFAULT_CARD_RADIUS: f32 = 14.0;
+pub const DEFAULT_CARD_SHADOW: f32 = 0.55;
+pub const MAX_BACKDROP_PADDING: f32 = 160.0;
+pub const MAX_CARD_RADIUS: f32 = 48.0;
+
+/// Optional wallpaper/gradient backdrop and screenshot card framing for a
+/// Composition Editor canvas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackgroundStyle {
+    /// Image painted across the canvas with centered aspect-fill ("cover")
+    /// scaling. When `None`, the canvas uses [`Composition::background`].
+    pub image: Option<BackdropImage>,
+    /// Logical-pixel outer margin managed by the Background tool's Padding
+    /// slider (so adjusting Padding or clicking `None` grows/shrinks margins
+    /// around existing content smoothly).
+    pub padding: f32,
+    /// Corner radius (logical px, `0.0..=MAX_CARD_RADIUS`) clipped onto placed
+    /// images (`Element::Image`) so screenshots float as rounded cards.
+    pub corner_radius: f32,
+    /// Drop-shadow strength (`0.0..=1.0`) painted beneath placed images.
+    pub shadow: f32,
+}
+
+impl Default for BackgroundStyle {
+    fn default() -> Self {
+        Self { image: None, padding: 0.0, corner_radius: 0.0, shadow: 0.0 }
+    }
+}
+
+impl BackgroundStyle {
+    pub fn is_plain(&self) -> bool {
+        self.image.is_none() && self.padding == 0.0 && self.corner_radius == 0.0 && self.shadow == 0.0
+    }
+
+    pub fn has_card_style(&self) -> bool {
+        self.corner_radius > 0.0 || self.shadow > 0.0
+    }
+
+    pub fn preset_id(&self) -> Option<&str> {
+        self.image.as_ref()?.preset_id.as_deref()
+    }
+}
+
 /// An editable multi-image composition (saved/loaded as `.bs` BSON).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Composition {
@@ -319,6 +376,7 @@ pub struct Composition {
     pub height: u32,
     pub scale: f32,
     pub background: Color,
+    pub background_style: BackgroundStyle,
     pub elements: Vec<Element>,
 }
 
@@ -331,6 +389,7 @@ impl Composition {
             height,
             scale: if scale > 0.0 && scale.is_finite() { scale } else { 1.0 },
             background: Color::rgb(0xFFFFFF),
+            background_style: BackgroundStyle::default(),
             elements: Vec::new(),
         })
     }

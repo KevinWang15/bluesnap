@@ -24,7 +24,7 @@ use crate::toast::{self, Toast};
 
 /// Extra window chrome around the initial canvas (toolbar + workspace margins).
 const CHROME: (f32, f32) = (96.0, 148.0);
-const MIN_WIN: (f32, f32) = (680.0, 460.0);
+const MIN_WIN: (f32, f32) = (740.0, 460.0);
 const DEFAULT_EMPTY_CANVAS: (u32, u32) = (1200, 800);
 const CASCADE_STEP: f32 = 28.0;
 
@@ -196,6 +196,72 @@ pub fn prompt_open_file(
                         crate::show_error(format!("Could not open {}:\n\n{e:#}", path.display()), cx);
                     }
                 }
+            });
+        }
+        .await;
+        cx.update(run_mode::end_job);
+    })
+    .detach();
+}
+
+/// Prompts the user to pick a custom local image file to use as the Editor's
+/// canvas wallpaper backdrop.
+pub fn prompt_custom_wallpaper(
+    target: WindowHandle<CanvasView>,
+    owner: Option<WindowRef>,
+    cx: &mut App,
+) {
+    let dir = cx.global::<AppState>().config.save_dir();
+    cx.activate(true);
+    run_mode::begin_job(cx);
+    let platform = bluesnap_platform::native();
+    cx.spawn(async move |cx| {
+        async {
+            let native_choice = platform.open_dialog(owner, &dir, false);
+            let picked = match native_choice {
+                Ok(Some(res)) => res,
+                Ok(None) => {
+                    let rx = cx.update(|cx| {
+                        cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("Choose Wallpaper Image".into()),
+                        })
+                    });
+                    match rx.await {
+                        Ok(Ok(Some(mut paths))) => paths.pop(),
+                        _ => None,
+                    }
+                }
+                Err(e) => {
+                    log::error!("wallpaper dialog failed: {e:#}");
+                    None
+                }
+            };
+            let Some(path) = picked else { return };
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { crate::background_panel::load_custom_wallpaper(&path) })
+                .await;
+            cx.update(|cx| {
+                if !is_live(target, cx) {
+                    return;
+                }
+                let _ = target.update(cx, |view, window, cx| match loaded {
+                    Ok(asset) => {
+                        view.editor_mut().set_backdrop_image(asset, None);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        log::error!("could not load custom wallpaper: {e:#}");
+                        view.show_toast(
+                            Toast::new(toast::Kind::Error, "Could not load wallpaper").detail(format!("{e:#}")),
+                            window,
+                            cx,
+                        );
+                    }
+                });
             });
         }
         .await;

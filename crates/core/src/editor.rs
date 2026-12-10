@@ -13,7 +13,9 @@ use std::sync::Arc;
 use tiny_skia::Pixmap;
 
 use crate::composition::{
-    Composition, Element, ImageAsset, LayerOrder, PlacedImage, renumber_counters_in, reorder_element,
+    BackdropImage, BackgroundStyle, Composition, DEFAULT_BACKDROP_PADDING, DEFAULT_CARD_RADIUS, DEFAULT_CARD_SHADOW,
+    Element, ImageAsset, LayerOrder, MAX_BACKDROP_PADDING, MAX_CARD_RADIUS, PlacedImage, renumber_counters_in,
+    reorder_element,
 };
 use crate::geom::{CursorKind, Handle, Point, Rect, resize_rect_with_handle};
 use crate::outline::{PickableWindow, WindowOutline};
@@ -204,6 +206,7 @@ impl TextEdit {
 struct Snapshot {
     canvas: (u32, u32),
     background: Option<Color>,
+    background_style: Option<BackgroundStyle>,
     elements: Vec<Element>,
 }
 
@@ -271,6 +274,7 @@ enum Workspace {
         width: u32,
         height: u32,
         background: Color,
+        background_style: BackgroundStyle,
         /// Region-clipped Z-order backdrop + tile cache for Mosaic/Blur redactions.
         backdrop: RefCell<Option<CanvasBackdrop>>,
     },
@@ -351,6 +355,7 @@ impl Editor {
                 width: comp.width.max(1),
                 height: comp.height.max(1),
                 background: comp.background,
+                background_style: comp.background_style,
                 backdrop: RefCell::new(None),
             },
             comp.elements,
@@ -437,6 +442,7 @@ impl Editor {
             &self.elements
         };
         let placement = crate::composition::SlicePlacement::new(self.canvas_dims(), self.scale, layers, &image, slice_scale).ok()?;
+        let was_empty = self.elements.is_empty();
         self.finish_text();
         self.drag = None;
         self.begin_change();
@@ -444,6 +450,9 @@ impl Editor {
             (*width, *height) = placement.canvas;
         }
         let img_idx = placement.insert(&mut self.elements, image, shapes);
+        if was_empty {
+            self.maybe_pad_initial_backdrop();
+        }
         self.invalidate_backdrop();
         self.end_change();
         self.tool = None;
@@ -530,6 +539,7 @@ impl Editor {
             height: h,
             scale: self.scale,
             background: Color::TRANSPARENT,
+            background_style: BackgroundStyle::default(),
             elements: items.iter().map(|e| e.translated(to_origin)).collect(),
         };
         let pixels = render::render_composition(&comp, &self.fonts)?;
@@ -624,6 +634,9 @@ impl Editor {
         let start = self.elements.len();
         let offset = Point::new(x - bounds.x, y - bounds.y);
         self.elements.extend(elements.iter().map(|e| e.translated(offset)));
+        if first_image {
+            self.maybe_pad_initial_backdrop();
+        }
         self.select_many((start..self.elements.len()).collect());
         renumber_counters_in(&mut self.elements);
         self.invalidate_backdrop();
@@ -686,11 +699,12 @@ impl Editor {
                 shapes: self.elements.iter().filter_map(Element::as_shape).cloned().collect(),
                 scale: self.scale,
             }),
-            Workspace::Canvas { width, height, background, .. } => Some(SaveSnapshot::Canvas(Composition {
+            Workspace::Canvas { width, height, background, background_style, .. } => Some(SaveSnapshot::Canvas(Composition {
                 width: *width,
                 height: *height,
                 scale: self.scale,
                 background: *background,
+                background_style: background_style.clone(),
                 elements: self.elements.clone(),
             })),
         }
@@ -834,6 +848,13 @@ impl Editor {
         match &self.workspace {
             Workspace::Capture { .. } => None,
             Workspace::Canvas { background, .. } => Some(*background),
+        }
+    }
+
+    pub fn background_style(&self) -> Option<&BackgroundStyle> {
+        match &self.workspace {
+            Workspace::Capture { .. } => None,
+            Workspace::Canvas { background_style, .. } => Some(background_style),
         }
     }
 
@@ -2138,27 +2159,289 @@ impl Editor {
 
     // ----- commands -------------------------------------------------------
 
-    /// Sets the canvas background color in Canvas mode as one undoable step.
-    pub fn set_background_color(&mut self, color: Color) -> bool {
-        if !matches!(self.workspace, Workspace::Canvas { .. }) {
-            return false;
+    fn begin_continuous_or_discrete(&mut self) {
+        let record = match self.continuous {
+            Some(true) => false,
+            Some(false) => {
+                self.continuous = Some(true);
+                true
+            }
+            None => true,
+        };
+        if record {
+            self.begin_change();
         }
-        self.finish_text();
-        if self.background_color() == Some(color) {
-            return false;
-        }
-        self.begin_change();
-        if let Workspace::Canvas { background, backdrop, .. } = &mut self.workspace {
-            *background = color;
+    }
+
+    fn finish_background_mutation(&mut self) {
+        if let Workspace::Canvas { backdrop, .. } = &self.workspace {
             *backdrop.borrow_mut() = None;
         }
-        self.end_change();
         if self.has_any_effect_redaction() {
             self.touch_shapes();
         } else {
             self.touch();
         }
+    }
+
+    /// When a user already chose a backdrop image on an empty canvas and then
+    /// drops or captures their first image, adds default outer padding so the
+    /// backdrop stays visible around the screenshot.
+    fn maybe_pad_initial_backdrop(&mut self) {
+        let needs_pad = matches!(
+            &self.workspace,
+            Workspace::Canvas { background_style, .. }
+                if background_style.image.is_some() && background_style.padding == 0.0
+        );
+        if needs_pad
+            && self.adjust_padding_margins(0.0, DEFAULT_BACKDROP_PADDING)
+            && let Workspace::Canvas { background_style, .. } = &mut self.workspace
+        {
+            background_style.padding = DEFAULT_BACKDROP_PADDING;
+        }
+    }
+
+    /// Expands or contracts canvas margins around existing elements when the
+    /// Background tool's Padding value changes from `old_pad` to `new_pad`
+    /// (logical pixels). Shrinking is clamped per-side so elements currently
+    /// inside the canvas are never clipped.
+    fn adjust_padding_margins(&mut self, old_pad: f32, new_pad: f32) -> bool {
+        let Workspace::Canvas { width, height, .. } = &self.workspace else {
+            return false;
+        };
+        let (w, h) = (*width, *height);
+        let old_px = (old_pad.max(0.0) * self.scale).round();
+        let new_px = (new_pad.max(0.0) * self.scale).round();
+        let delta = new_px - old_px;
+        if delta == 0.0 {
+            return true;
+        }
+        let min_px = (MIN_CANVAS_LOGICAL * self.scale).ceil().max(1.0);
+        if delta > 0.0 {
+            let add = delta as u32;
+            let Some(new_w) = w.checked_add(add.saturating_mul(2)) else { return false };
+            let Some(new_h) = h.checked_add(add.saturating_mul(2)) else { return false };
+            if !crate::format::valid_canvas_size(new_w, new_h) {
+                return false;
+            }
+            if let Workspace::Canvas { width, height, .. } = &mut self.workspace {
+                *width = new_w;
+                *height = new_h;
+            }
+            let shift = Point::new(delta, delta);
+            for el in &mut self.elements {
+                *el = el.translated(shift);
+            }
+            return true;
+        }
+        let want = -delta;
+        let (mut sl, mut st, mut sr, mut sb) = if let Some(union) = self.union_bounds(&self.elements) {
+            let left_avail = union.x.floor().max(0.0);
+            let top_avail = union.y.floor().max(0.0);
+            let right_avail = (w as f32 - union.right().ceil()).max(0.0);
+            let bottom_avail = (h as f32 - union.bottom().ceil()).max(0.0);
+            (want.min(left_avail), want.min(top_avail), want.min(right_avail), want.min(bottom_avail))
+        } else {
+            (want, want, want, want)
+        };
+        let max_x = (w as f32 - min_px).max(0.0);
+        if sl + sr > max_x && sl + sr > 0.0 {
+            let k = max_x / (sl + sr);
+            sl = (sl * k).floor();
+            sr = (max_x - sl).max(0.0).floor();
+        }
+        let max_y = (h as f32 - min_px).max(0.0);
+        if st + sb > max_y && st + sb > 0.0 {
+            let k = max_y / (st + sb);
+            st = (st * k).floor();
+            sb = (max_y - st).max(0.0).floor();
+        }
+        let new_w = ((w as f32 - sl - sr).round() as u32).max(1);
+        let new_h = ((h as f32 - st - sb).round() as u32).max(1);
+        if !crate::format::valid_canvas_size(new_w, new_h) {
+            return false;
+        }
+        if let Workspace::Canvas { width, height, .. } = &mut self.workspace {
+            *width = new_w;
+            *height = new_h;
+        }
+        let shift = Point::new(-sl, -st);
+        if shift != Point::default() {
+            for el in &mut self.elements {
+                *el = el.translated(shift);
+            }
+        }
         true
+    }
+
+    /// Sets the canvas background color in Canvas mode as one undoable step,
+    /// clearing any backdrop image.
+    pub fn set_background_color(&mut self, color: Color) -> bool {
+        self.set_plain_background(color, false)
+    }
+
+    /// Sets a plain solid/transparent canvas background in Canvas mode,
+    /// clearing any backdrop image. When `frame_if_plain` is `true` (picking
+    /// a color swatch in the Editor's Background sidebar on an unframed canvas
+    /// that already contains content), applies default padding, rounded corners,
+    /// and drop shadow so the chosen background color frames the screenshot.
+    pub fn set_plain_background(&mut self, color: Color, frame_if_plain: bool) -> bool {
+        let Workspace::Canvas { background, background_style, .. } = &self.workspace else {
+            return false;
+        };
+        let cur_bg = *background;
+        let is_plain = background_style.is_plain();
+        let has_image = background_style.image.is_some();
+        let should_frame = frame_if_plain && is_plain && !color.is_transparent() && !self.elements.is_empty();
+        if cur_bg == color && !has_image && !should_frame {
+            return false;
+        }
+        self.finish_text();
+        self.begin_change();
+        if should_frame {
+            let padded = self.adjust_padding_margins(0.0, DEFAULT_BACKDROP_PADDING);
+            if let Workspace::Canvas { background_style, .. } = &mut self.workspace {
+                if padded {
+                    background_style.padding = DEFAULT_BACKDROP_PADDING;
+                }
+                background_style.corner_radius = DEFAULT_CARD_RADIUS;
+                background_style.shadow = DEFAULT_CARD_SHADOW;
+            }
+        }
+        if let Workspace::Canvas { background, background_style, .. } = &mut self.workspace {
+            *background = color;
+            background_style.image = None;
+        }
+        self.end_change();
+        self.finish_background_mutation();
+        true
+    }
+
+    /// Applies a gradient, wallpaper, blurred preset, or custom backdrop image
+    /// in Canvas mode as one undoable step. On an unframed composition, applies
+    /// default padding (when content exists), rounded corners, and drop shadow;
+    /// when switching between presets, preserves the user's current framing.
+    pub fn set_backdrop_image(&mut self, asset: ImageAsset, preset_id: Option<String>) -> bool {
+        let Workspace::Canvas { background_style, .. } = &self.workspace else {
+            return false;
+        };
+        let same = background_style.image.as_ref().is_some_and(|cur| {
+            (preset_id.is_some() && cur.preset_id == preset_id) || cur.asset.id == asset.id
+        });
+        if same {
+            return false;
+        }
+        let is_plain = background_style.is_plain();
+        self.finish_text();
+        self.begin_change();
+        if is_plain {
+            let padded = !self.elements.is_empty() && self.adjust_padding_margins(0.0, DEFAULT_BACKDROP_PADDING);
+            if let Workspace::Canvas { background_style, .. } = &mut self.workspace {
+                if padded {
+                    background_style.padding = DEFAULT_BACKDROP_PADDING;
+                }
+                background_style.corner_radius = DEFAULT_CARD_RADIUS;
+                background_style.shadow = DEFAULT_CARD_SHADOW;
+            }
+        }
+        if let Workspace::Canvas { background_style, .. } = &mut self.workspace {
+            background_style.image = Some(BackdropImage { asset, preset_id });
+        }
+        self.end_change();
+        self.finish_background_mutation();
+        true
+    }
+
+    /// Clears the Background tool's styled backdrop, padding, rounded corners,
+    /// and drop shadow (returning to an unframed plain white canvas) as one
+    /// undoable step.
+    pub fn clear_background_style(&mut self) -> bool {
+        let Workspace::Canvas { background, background_style, .. } = &self.workspace else {
+            return false;
+        };
+        let default_bg = Color::rgb(0xFFFFFF);
+        if background_style.is_plain() && *background == default_bg {
+            return false;
+        }
+        let old_pad = background_style.padding;
+        self.finish_text();
+        self.begin_change();
+        if old_pad > 0.0 {
+            let _ = self.adjust_padding_margins(old_pad, 0.0);
+        }
+        if let Workspace::Canvas { background, background_style, .. } = &mut self.workspace {
+            *background = default_bg;
+            *background_style = BackgroundStyle::default();
+        }
+        self.end_change();
+        self.finish_background_mutation();
+        true
+    }
+
+    /// Updates the Background tool's outer framing padding (`0..=MAX_BACKDROP_PADDING`
+    /// logical px), coalescing continuous slider drags into one undo step.
+    pub fn set_backdrop_padding(&mut self, padding: f32) {
+        let Workspace::Canvas { background_style, .. } = &self.workspace else {
+            return;
+        };
+        let padding = padding.clamp(0.0, MAX_BACKDROP_PADDING).round();
+        let old_pad = background_style.padding;
+        if (old_pad - padding).abs() < 1e-4 {
+            return;
+        }
+        self.finish_text();
+        self.begin_continuous_or_discrete();
+        if self.adjust_padding_margins(old_pad, padding)
+            && let Workspace::Canvas { background_style, .. } = &mut self.workspace
+        {
+            background_style.padding = padding;
+        }
+        if self.continuous.is_none() {
+            self.end_change();
+        }
+        self.finish_background_mutation();
+    }
+
+    /// Updates the screenshot card corner radius (`0..=MAX_CARD_RADIUS` logical px),
+    /// coalescing continuous slider drags into one undo step.
+    pub fn set_card_corner_radius(&mut self, radius: f32) {
+        let Workspace::Canvas { background_style, .. } = &self.workspace else {
+            return;
+        };
+        let radius = radius.clamp(0.0, MAX_CARD_RADIUS).round();
+        if (background_style.corner_radius - radius).abs() < 1e-4 {
+            return;
+        }
+        self.finish_text();
+        self.begin_continuous_or_discrete();
+        if let Workspace::Canvas { background_style, .. } = &mut self.workspace {
+            background_style.corner_radius = radius;
+        }
+        if self.continuous.is_none() {
+            self.end_change();
+        }
+        self.finish_background_mutation();
+    }
+
+    /// Updates the screenshot card drop-shadow strength (`0.0..=1.0`),
+    /// coalescing continuous slider drags into one undo step.
+    pub fn set_card_shadow(&mut self, shadow: f32) {
+        let Workspace::Canvas { background_style, .. } = &self.workspace else {
+            return;
+        };
+        let shadow = (shadow.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        if (background_style.shadow - shadow).abs() < 1e-4 {
+            return;
+        }
+        self.finish_text();
+        self.begin_continuous_or_discrete();
+        if let Workspace::Canvas { background_style, .. } = &mut self.workspace {
+            background_style.shadow = shadow;
+        }
+        if self.continuous.is_none() {
+            self.end_change();
+        }
+        self.finish_background_mutation();
     }
 
     pub fn toggle_tool(&mut self, tool: Tool) {
@@ -2239,13 +2522,18 @@ impl Editor {
     }
 
     fn apply_snapshot(&mut self, snap: Snapshot) {
-        if let Workspace::Canvas { width, height, background, backdrop } = &mut self.workspace {
-            let old_state = (*width, *height, *background);
+        if let Workspace::Canvas { width, height, background, background_style, backdrop } = &mut self.workspace {
+            let changed = (*width, *height) != snap.canvas
+                || snap.background.is_some_and(|bg| bg != *background)
+                || snap.background_style.as_ref().is_some_and(|bs| bs != background_style);
             (*width, *height) = snap.canvas;
             if let Some(bg) = snap.background {
                 *background = bg;
             }
-            if old_state != (*width, *height, *background) {
+            if let Some(bs) = snap.background_style {
+                *background_style = bs;
+            }
+            if changed {
                 *backdrop.borrow_mut() = None;
             }
         }
@@ -2321,7 +2609,12 @@ impl Editor {
     }
 
     fn current_snapshot(&self) -> Snapshot {
-        Snapshot { canvas: self.canvas_dims(), background: self.background_color(), elements: self.elements.clone() }
+        Snapshot {
+            canvas: self.canvas_dims(),
+            background: self.background_color(),
+            background_style: self.background_style().cloned(),
+            elements: self.elements.clone(),
+        }
     }
 
     fn push_snapshot(&mut self, snap: Snapshot) {
@@ -2341,6 +2634,7 @@ impl Editor {
         let unchanged = self.history.back().is_some_and(|last| {
             last.canvas == self.canvas_dims()
                 && last.background == self.background_color()
+                && last.background_style.as_ref() == self.background_style()
                 && last.elements == self.elements
         });
         if unchanged {
@@ -3094,10 +3388,11 @@ impl Editor {
                 let pixmap = render::render_layer(doc, region, &plain, m, underline)?;
                 Some((region, pixmap))
             }
-            Workspace::Canvas { width, height, background, backdrop } => {
+            Workspace::Canvas { width, height, background, background_style, backdrop } => {
                 let pixmap = render::render_canvas_layer(
                     (*width, *height),
                     *background,
+                    background_style,
                     &self.elements,
                     backdrop,
                     region,
@@ -4831,5 +5126,79 @@ mod tests {
         assert_eq!(e.tool(), Some(Tool::Rect));
         e.activate_pointer();
         assert_eq!(e.tool(), None);
+    }
+
+    #[test]
+    fn backdrop_image_framing_sliders_none_reset_and_undo_redo() {
+        let shot = crate::pixels::pixmap_from_rgba(200, 120, [250, 250, 250, 255].repeat(200 * 120)).unwrap();
+        let comp = Composition::from_slice(shot, 1.0, Vec::new()).unwrap();
+        let mut e = Editor::from_composition(comp, Arc::new(Fonts::empty()));
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 200.0, 120.0));
+        assert!(e.background_style().unwrap().is_plain());
+
+        // Solid blue backdrop image (40x20) stretched/covered across canvas.
+        let blue_bg = ImageAsset::new(
+            crate::pixels::pixmap_from_rgba(40, 20, [30, 120, 240, 255].repeat(40 * 20)).unwrap(),
+        );
+        let warm_bg = ImageAsset::new(
+            crate::pixels::pixmap_from_rgba(40, 20, [240, 120, 40, 255].repeat(40 * 20)).unwrap(),
+        );
+
+        // Picking the first backdrop auto-applies padding, rounded corners, and drop shadow.
+        assert!(e.set_backdrop_image(blue_bg.clone(), Some("grad_01".into())));
+        assert!(!e.set_backdrop_image(blue_bg, Some("grad_01".into())), "identical preset is a no-op");
+        let pad = DEFAULT_BACKDROP_PADDING;
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 200.0 + 2.0 * pad, 120.0 + 2.0 * pad));
+        assert_eq!(e.elements()[0].as_image().unwrap().bounds, Rect::new(pad, pad, 200.0, 120.0));
+        assert_eq!(e.background_style().unwrap().corner_radius, DEFAULT_CARD_RADIUS);
+        assert_eq!(e.background_style().unwrap().shadow, DEFAULT_CARD_SHADOW);
+
+        // Export shows blue backdrop in padding, clipped corner at card corner, and shadow below card.
+        let rendered = e.export().unwrap();
+        let outer = rendered.pixel(4, 4).unwrap();
+        assert_eq!((outer.red(), outer.green(), outer.blue()), (30, 120, 240));
+        let card_corner = rendered.pixel(pad as u32, pad as u32).unwrap();
+        assert!(card_corner.blue() > 150 && card_corner.red() < 120, "rounded corner should reveal backdrop");
+        let card_center = rendered.pixel(pad as u32 + 100, pad as u32 + 60).unwrap();
+        assert_eq!((card_center.red(), card_center.green(), card_center.blue()), (250, 250, 250));
+        let below_card = rendered.pixel(pad as u32 + 100, pad as u32 + 120 + 6).unwrap();
+        assert!(below_card.blue() < 235, "drop shadow should darken backdrop just below card");
+
+        // Continuous slider drags coalesce into a single undo step with no rounding drift.
+        let depth_before = e.undo_depth();
+        e.begin_continuous_edit();
+        e.set_backdrop_padding(96.0);
+        e.set_backdrop_padding(40.0);
+        e.set_backdrop_padding(80.0);
+        e.end_continuous_edit();
+        assert_eq!(e.undo_depth(), depth_before + 1);
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 360.0, 280.0));
+        assert_eq!(e.elements()[0].as_image().unwrap().bounds, Rect::new(80.0, 80.0, 200.0, 120.0));
+
+        // Switching to a second backdrop keeps the user's custom 80px padding.
+        assert!(e.set_backdrop_image(warm_bg, Some("grad_02".into())));
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 360.0, 280.0));
+        assert_eq!(e.background_style().unwrap().preset_id(), Some("grad_02"));
+
+        // Clicking `None` reverses padding and clears backdrop/corners/shadow back to 200x120.
+        assert!(e.clear_background_style());
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 200.0, 120.0));
+        assert_eq!(e.elements()[0].as_image().unwrap().bounds, Rect::new(0.0, 0.0, 200.0, 120.0));
+        assert!(e.background_style().unwrap().is_plain());
+
+        // Undo restores the warm framed state; redo returns to None.
+        assert!(e.undo());
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 360.0, 280.0));
+        assert_eq!(e.background_style().unwrap().preset_id(), Some("grad_02"));
+        assert!(e.redo());
+        assert_eq!(e.screen(), Rect::new(0.0, 0.0, 200.0, 120.0));
+        assert!(e.background_style().unwrap().is_plain());
+
+        // Picking a plain color from the sidebar frames an unframed screenshot cleanly.
+        assert!(e.set_plain_background(Color::rgb(0xDBEAFE), true));
+        assert_eq!(e.background_color(), Some(Color::rgb(0xDBEAFE)));
+        assert_eq!(e.background_style().unwrap().padding, DEFAULT_BACKDROP_PADDING);
+        assert_eq!(e.background_style().unwrap().corner_radius, DEFAULT_CARD_RADIUS);
+        assert!(e.background_style().unwrap().image.is_none());
     }
 }

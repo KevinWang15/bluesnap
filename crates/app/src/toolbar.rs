@@ -54,6 +54,8 @@ pub enum Action {
     AddImage,
     /// Opens an existing `.bs` composition or raster image file in the Editor.
     OpenFile,
+    /// Toggles the Editor's Background & Wallpaper sidebar (`B`).
+    Background,
     /// Default Select & Move pointer tool (`V`) in the Editor.
     Pointer,
     Tool(Tool),
@@ -73,6 +75,7 @@ impl Action {
         match self {
             Action::AddImage => "icons/add-image.svg",
             Action::OpenFile => "icons/open.svg",
+            Action::Background => "icons/background.svg",
             Action::Pointer => "icons/pointer.svg",
             Action::Tool(Tool::Rect) => "icons/rect.svg",
             Action::Tool(Tool::Ellipse) => "icons/ellipse.svg",
@@ -104,6 +107,7 @@ impl Action {
                     "Open .bs or image file (Ctrl+O)"
                 }
             }
+            Action::Background => "Background & Wallpaper (B)",
             Action::Pointer => "Select & Move (V) · Shift+drag to box-select",
             Action::Tool(Tool::Rect) => "Rectangle",
             Action::Tool(Tool::Ellipse) => "Ellipse",
@@ -207,10 +211,11 @@ const EDITOR_TOOLS: [Action; Tool::ALL.len() + 1] = [
     Action::Tool(Tool::Spotlight),
     Action::Tool(Tool::Text),
 ];
-/// Composition Editor toolbar: `AddImage` & `OpenFile` | `Pointer (V)` + all annotation tools |
-/// `Undo` & `Redo` | `ToText`, `Save`, `Cancel`, and `Done` (Copy).
+/// Composition Editor toolbar: `AddImage`, `OpenFile`, `Background` |
+/// `Pointer (V)` + all annotation tools | `Undo` & `Redo` | `ToText`, `Save`,
+/// `Cancel`, and `Done` (Copy).
 pub const EDITOR_TOOLBAR: &[&[Action]] = &[
-    &[Action::AddImage, Action::OpenFile],
+    &[Action::AddImage, Action::OpenFile, Action::Background],
     &EDITOR_TOOLS,
     &[Action::Undo, Action::Redo],
     &[Action::ToText, FINISH[0], FINISH[1], FINISH[2]],
@@ -501,6 +506,7 @@ pub fn toolbar(
         }
         for &action in *group {
             let (active, enabled) = match action {
+                Action::Background => (view.is_background_panel_open(), true),
                 Action::Pointer => (editor.tool().is_none(), true),
                 Action::Tool(tool) => (editor.tool() == Some(tool), true),
                 Action::Undo => (false, editor.can_undo()),
@@ -1255,8 +1261,11 @@ mod tests {
         assert_eq!(panel_size(CAPTURE_TOOLBAR, 0.0), (frame + 17.0 * BUTTON + 2.0 * SEP + 18.0 * GAP, 42.0));
         // CAPTURE_FOR_EDITOR_TOOLBAR hides AddToEditor: one button + gap narrower.
         assert_eq!(panel_size(CAPTURE_TOOLBAR, 0.0).0 - panel_size(CAPTURE_FOR_EDITOR_TOOLBAR, 0.0).0, BUTTON + GAP);
-        // EDITOR_TOOLBAR starts with AddImage on the far left.
+        // EDITOR_TOOLBAR starts with AddImage and includes Background (editor-only).
         assert_eq!(EDITOR_TOOLBAR[0][0], Action::AddImage);
+        assert!(EDITOR_TOOLBAR.iter().flat_map(|g| g.iter()).any(|&a| a == Action::Background));
+        assert!(!CAPTURE_TOOLBAR.iter().flat_map(|g| g.iter()).any(|&a| a == Action::Background));
+        assert!(!CAPTURE_FOR_EDITOR_TOOLBAR.iter().flat_map(|g| g.iter()).any(|&a| a == Action::Background));
         assert_eq!(panel_size(SCROLLING_BAR, 200.0).0, frame + 4.0 * BUTTON + SEP + 200.0 + 5.0 * GAP);
         assert_eq!(panel_size(SCROLLING_FOR_EDITOR_BAR, 200.0).0, frame + 3.0 * BUTTON + SEP + 200.0 + 4.0 * GAP);
     }

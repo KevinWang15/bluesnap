@@ -43,7 +43,7 @@ pub(super) struct Recording {
 }
 
 impl Recording {
-    fn start(target: HotkeyTarget, state: &mut AppState) -> Result<Self> {
+    pub(super) fn start(target: HotkeyTarget, state: &mut AppState) -> Result<Self> {
         let manager = state
             .hotkeys
             .clone()
@@ -96,7 +96,7 @@ impl Recording {
         }
     }
 
-    fn apply(&self, hotkey: Option<&GlobalHotKey>, state: &mut AppState) -> Result<()> {
+    pub(super) fn apply(&self, hotkey: Option<&GlobalHotKey>, state: &mut AppState) -> Result<()> {
         let other_prev = match self.target {
             HotkeyTarget::Capture => self.prev_editor,
             HotkeyTarget::Editor => self.prev_capture,
@@ -166,6 +166,12 @@ impl Recording {
         state.config = config;
         Ok(())
     }
+}
+
+/// Formats a config shortcut spec (e.g. `"Ctrl+Alt+A"`) for display on the
+/// current OS (`"⌘⌥A"` on macOS, `"Ctrl+Alt+A"` on Windows/Linux).
+pub(super) fn display_spec(spec: &str) -> String {
+    GlobalHotKey::parse(spec).map_or_else(|_| spec.to_string(), |hk| hk.display_platform())
 }
 
 pub(super) fn new_recorder(hotkey: &str, clearable: bool, cx: &mut App) -> Entity<ShortcutRecorderState> {

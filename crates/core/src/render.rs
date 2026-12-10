@@ -12,7 +12,7 @@ use tiny_skia::{
     Stroke, Transform,
 };
 
-use crate::composition::{Composition, Element, PlacedImage};
+use crate::composition::{BackgroundStyle, Composition, Element, PlacedImage};
 use crate::geom::{Point, Rect};
 use crate::outline::WindowOutline;
 pub use crate::pixels::{swap_red_blue, to_bgra_straight, to_rgba_straight};
@@ -298,6 +298,187 @@ pub fn export_within(
     Some(pixmap)
 }
 
+/// One drop-shadow layer in canvas pixels, shared between the CPU rasterizer
+/// and the GPUI live canvas so preview and export match.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowSpec {
+    pub offset_y: f32,
+    pub sigma: f32,
+    pub spread: f32,
+    pub alpha: f32,
+}
+
+/// Two stacked drop-shadow layers (deep soft elevation + subtle ambient contact)
+/// in canvas pixels for a screenshot card at `shadow` strength (`0.0..=1.0`).
+pub fn card_shadow_specs(shadow: f32, scale: f32) -> Option<[ShadowSpec; 2]> {
+    let s = shadow.clamp(0.0, 1.0);
+    if s <= 0.001 {
+        return None;
+    }
+    Some([
+        ShadowSpec {
+            offset_y: (8.0 + 16.0 * s) * scale,
+            sigma: (10.0 + 18.0 * s) * scale,
+            spread: (-2.0 - 4.0 * s) * scale,
+            alpha: 0.10 + 0.30 * s,
+        },
+        ShadowSpec {
+            offset_y: (2.0 + 4.0 * s) * scale,
+            sigma: (3.0 + 5.0 * s) * scale,
+            spread: 0.0,
+            alpha: 0.06 + 0.14 * s,
+        },
+    ])
+}
+
+/// Aspect-fill ("cover") placement of a `(src_w, src_h)` backdrop image
+/// centered inside `canvas` so it fills the canvas with no stretching.
+pub fn backdrop_cover_rect(canvas: Rect, src_w: u32, src_h: u32) -> Rect {
+    let (sw, sh) = (src_w.max(1) as f32, src_h.max(1) as f32);
+    let scale = (canvas.w / sw).max(canvas.h / sh);
+    let w = sw * scale;
+    let h = sh * scale;
+    Rect::new(canvas.x + (canvas.w - w) * 0.5, canvas.y + (canvas.h - h) * 0.5, w, h)
+}
+
+fn card_shadow_extent(style: &BackgroundStyle, scale: f32) -> f32 {
+    let Some(specs) = card_shadow_specs(style.shadow, scale) else {
+        return 0.0;
+    };
+    specs
+        .iter()
+        .map(|sp| (sp.sigma * 3.0 + sp.offset_y.abs() + sp.spread.max(0.0)).ceil())
+        .fold(0.0, f32::max)
+}
+
+/// Fills `pixmap` (whose top-left sits at canvas `origin`) with the canvas
+/// background color and optional aspect-fill backdrop image.
+fn draw_canvas_backdrop(
+    pixmap: &mut Pixmap,
+    canvas_size: (u32, u32),
+    background: Color,
+    style: &BackgroundStyle,
+    origin: Point,
+) {
+    pixmap.fill(tiny_skia::Color::from_rgba8(background.r, background.g, background.b, background.a));
+    let Some(bg_img) = &style.image else {
+        return;
+    };
+    let src = bg_img.asset.pixmap();
+    let (sw, sh) = (src.width() as f32, src.height() as f32);
+    if sw <= 0.0 || sh <= 0.0 {
+        return;
+    }
+    let canvas = Rect::new(0.0, 0.0, canvas_size.0 as f32, canvas_size.1 as f32);
+    let cover = backdrop_cover_rect(canvas, src.width(), src.height());
+    let Some(dst_rect) = tiny_skia::Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32) else {
+        return;
+    };
+    let (sx, sy) = (cover.w / sw, cover.h / sh);
+    let shader_ts = Transform::from_scale(sx, sy).post_translate(cover.x - origin.x, cover.y - origin.y);
+    let paint = Paint {
+        shader: Pattern::new(src.as_ref(), SpreadMode::Pad, FilterQuality::Bilinear, 1.0, shader_ts),
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pixmap.fill_rect(dst_rect, &paint, Transform::identity(), None);
+}
+
+fn draw_card_shadows(pixmap: &mut Pixmap, bounds: Rect, radius_px: f32, shadow: f32, scale: f32, origin: Point) {
+    let Some(specs) = card_shadow_specs(shadow, scale) else {
+        return;
+    };
+    let dst_rect = Rect::new(origin.x, origin.y, pixmap.width() as f32, pixmap.height() as f32);
+    for spec in specs {
+        let shape = bounds.translate(Point::new(0.0, spec.offset_y)).inflate(spec.spread);
+        if shape.w <= 0.5 || shape.h <= 0.5 {
+            continue;
+        }
+        let pad = (spec.sigma * 3.0).ceil().max(2.0);
+        let shadow_box = shape.inflate(pad).round_out();
+        let Some(work) = shadow_box.intersect(&dst_rect.inflate(pad).round_out()) else {
+            continue;
+        };
+        let ds = (spec.sigma / 6.0).floor().clamp(1.0, 4.0);
+        let bw = (work.w / ds).ceil().max(1.0) as u32;
+        let bh = (work.h / ds).ceil().max(1.0) as u32;
+        let Some(mut buf) = Pixmap::new(bw, bh) else {
+            continue;
+        };
+        let (sx, sy) = (work.w / bw as f32, work.h / bh as f32);
+        let local_shape = Rect::new(
+            (shape.x - work.x) / sx,
+            (shape.y - work.y) / sy,
+            shape.w / sx,
+            shape.h / sy,
+        );
+        let local_r = (radius_px + spec.spread).max(0.0) / sx.min(sy);
+        let alpha_u8 = (spec.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let paint = solid(Color { r: 0, g: 0, b: 0, a: alpha_u8 });
+        if local_r > 0.25 {
+            if let Some(path) = rounded_rect(local_shape, local_r) {
+                buf.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        } else if let Some(rect) = tiny_skia::Rect::from_xywh(local_shape.x, local_shape.y, local_shape.w, local_shape.h) {
+            buf.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+        let sigma_buf = spec.sigma / sx.max(sy);
+        let blurred = if sigma_buf >= 0.4 { gaussian_blur(&buf, sigma_buf) } else { buf };
+        let Some(fill_rect) = tiny_skia::Rect::from_xywh(work.x - origin.x, work.y - origin.y, work.w, work.h) else {
+            continue;
+        };
+        let shader_ts = Transform::from_scale(sx, sy).post_translate(work.x - origin.x, work.y - origin.y);
+        let out_paint = Paint {
+            shader: Pattern::new(blurred.as_ref(), SpreadMode::Pad, FilterQuality::Bilinear, 1.0, shader_ts),
+            anti_alias: true,
+            ..Paint::default()
+        };
+        pixmap.fill_rect(fill_rect, &out_paint, Transform::identity(), None);
+    }
+}
+
+/// Draws a placed image onto `pixmap` (whose top-left is at canvas `origin`),
+/// applying optional card rounded corners and drop shadow from `style`.
+pub fn draw_placed_image_styled(
+    pixmap: &mut Pixmap,
+    placed: &PlacedImage,
+    style: &BackgroundStyle,
+    scale: f32,
+    origin: Point,
+) {
+    if !style.has_card_style() {
+        return draw_placed_image(pixmap, placed, origin);
+    }
+    let src = placed.asset.pixmap();
+    let (sw, sh) = (src.width() as f32, src.height() as f32);
+    if sw <= 0.0 || sh <= 0.0 || placed.bounds.w <= 0.0 || placed.bounds.h <= 0.0 {
+        return;
+    }
+    let radius_px = (style.corner_radius * scale).clamp(0.0, placed.bounds.w.min(placed.bounds.h) * 0.5);
+    if style.shadow > 0.0 {
+        draw_card_shadows(pixmap, placed.bounds, radius_px, style.shadow, scale, origin);
+    }
+    if radius_px <= 0.25 {
+        return draw_placed_image(pixmap, placed, origin);
+    }
+    let Some(path) = rounded_rect(placed.bounds, radius_px) else {
+        return;
+    };
+    let (sx, sy) = (placed.bounds.w / sw, placed.bounds.h / sh);
+    let quality = if (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4 {
+        FilterQuality::Nearest
+    } else {
+        FilterQuality::Bilinear
+    };
+    let shader_ts = Transform::from_scale(sx, sy).post_translate(placed.bounds.x, placed.bounds.y);
+    let paint = Paint {
+        shader: Pattern::new(src.as_ref(), SpreadMode::Pad, quality, 1.0, shader_ts),
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::from_translate(-origin.x, -origin.y), None);
+}
+
 const BACKDROP_PAD: u32 = 256;
 
 /// Region-clipped, Z-order-aware backdrop + tile cache for live Mosaic/Blur
@@ -320,6 +501,7 @@ impl CanvasBackdrop {
         slot: &mut Option<Self>,
         canvas_size: (u32, u32),
         background: Color,
+        background_style: &BackgroundStyle,
         elements_below: &[Element],
         skip_callouts: bool,
         m: Metrics,
@@ -333,7 +515,8 @@ impl CanvasBackdrop {
         // (including complete mosaic blocks or a blur halo) is smaller than one tile.
         let source = effect_sample_bounds(canvas_size, effect, amount, area)?;
         if source.w * source.h < (EFFECT_TILE * EFFECT_TILE) as f32 {
-            let pixels = render_backdrop_region(canvas_size, background, elements_below, skip_callouts, m, source)?;
+            let pixels =
+                render_backdrop_region(canvas_size, background, background_style, elements_below, skip_callouts, m, source)?;
             return Some((apply_effect(&pixels, effect, amount), (source.x as u32, source.y as u32)));
         }
 
@@ -355,7 +538,8 @@ impl CanvasBackdrop {
         {
             let pad = BACKDROP_PAD as f32;
             let rect = snap(needed.inflate(pad), pad).intersect(&canvas)?;
-            let pixmap = render_backdrop_region(canvas_size, background, elements_below, skip_callouts, m, rect)?;
+            let pixmap =
+                render_backdrop_region(canvas_size, background, background_style, elements_below, skip_callouts, m, rect)?;
             // Tiles for the same prefix remain valid as the viewport moves.
             let effects = slot
                 .take()
@@ -374,6 +558,7 @@ impl CanvasBackdrop {
 fn render_backdrop_region(
     canvas_size: (u32, u32),
     background: Color,
+    background_style: &BackgroundStyle,
     elements_below: &[Element],
     skip_callouts: bool,
     m: Metrics,
@@ -381,11 +566,16 @@ fn render_backdrop_region(
 ) -> Option<Pixmap> {
     let mut needed = rect;
     let mut visible = Vec::new();
+    let shadow_pad = card_shadow_extent(background_style, m.scale);
     for el in elements_below.iter().rev() {
         if skip_callouts && el.as_shape().is_some_and(|s| s.tool() != Tool::Redact) {
             continue;
         }
-        let Some(area) = el.bounds(m).round_out().intersect(&needed) else { continue };
+        let el_bounds = match el {
+            Element::Image(_) if shadow_pad > 0.0 => el.bounds(m).inflate(shadow_pad),
+            _ => el.bounds(m),
+        };
+        let Some(area) = el_bounds.round_out().intersect(&needed) else { continue };
         let mut sample = None;
         if let Element::Shape(Shape { geometry: Geometry::Redact { effect, strength, .. }, .. }) = el
             && let Some(source) = effect_sample_bounds(canvas_size, *effect, effect.amount(*strength, m.scale), area)
@@ -396,12 +586,12 @@ fn render_backdrop_region(
         visible.push((el, sample));
     }
     let mut sub = Pixmap::new(needed.w as u32, needed.h as u32)?;
-    sub.fill(tiny_skia::Color::from_rgba8(background.r, background.g, background.b, background.a));
     let origin = Point::new(needed.x, needed.y);
+    draw_canvas_backdrop(&mut sub, canvas_size, background, background_style, origin);
     let ts = Transform::from_translate(-origin.x, -origin.y);
     for (el, sample) in visible.into_iter().rev() {
         match el {
-            Element::Image(placed) => draw_placed_image(&mut sub, placed, origin),
+            Element::Image(placed) => draw_placed_image_styled(&mut sub, placed, background_style, m.scale, origin),
             Element::Shape(shape) => {
                 let source = sample.and_then(|r| {
                     crop(&sub, (r.x - origin.x) as u32, (r.y - origin.y) as u32, r.w as u32, r.h as u32)
@@ -426,6 +616,7 @@ fn render_backdrop_region(
 pub fn render_canvas_layer(
     canvas_size: (u32, u32),
     background: Color,
+    background_style: &BackgroundStyle,
     all_elements: &[Element],
     backdrop: &RefCell<Option<CanvasBackdrop>>,
     region: Rect,
@@ -446,6 +637,7 @@ pub fn render_canvas_layer(
                 &mut guard,
                 canvas_size,
                 background,
+                background_style,
                 below,
                 has_spotlights,
                 m,
@@ -463,20 +655,17 @@ pub fn render_canvas_layer(
     Some(pixmap)
 }
 
-/// Renders an entire multi-image [`Composition`] in exact Z-order onto an
-/// opaque [`Pixmap`] of `(comp.width, comp.height)`.
+/// Renders an entire multi-image [`Composition`] in exact Z-order onto a
+/// [`Pixmap`] of `(comp.width, comp.height)`.
 pub fn render_composition(comp: &Composition, fonts: &Fonts) -> Option<Pixmap> {
-    let mut pixmap = Pixmap::new(comp.width.max(1), comp.height.max(1))?;
-    pixmap.fill(tiny_skia::Color::from_rgba8(
-        comp.background.r,
-        comp.background.g,
-        comp.background.b,
-        comp.background.a,
-    ));
+    let (cw, ch) = (comp.width.max(1), comp.height.max(1));
+    let mut pixmap = Pixmap::new(cw, ch)?;
+    draw_canvas_backdrop(&mut pixmap, (cw, ch), comp.background, &comp.background_style, Point::default());
     let m = Metrics { scale: comp.scale, fonts };
     let canvas_bounds = comp.bounds();
+    let bg_style = &comp.background_style;
     let draw_el = |pixmap: &mut Pixmap, el: &Element| match el {
-        Element::Image(placed) => draw_placed_image(pixmap, placed, Point::default()),
+        Element::Image(placed) => draw_placed_image_styled(pixmap, placed, bg_style, m.scale, Point::default()),
         Element::Shape(shape) => {
             let region = match &shape.geometry {
                 Geometry::Redact { effect, strength, .. } if *effect != RedactEffect::Gray => {
@@ -1092,7 +1281,7 @@ mod tests {
         let cache = RefCell::default();
         for clip in [comp.bounds(), Rect::new(252.0, 246.0, 56.0, 27.0), Rect::new(645.0, 472.0, 205.0, 138.0)] {
             let overlay = render_canvas_layer(
-                (comp.width, comp.height), comp.background, &comp.elements, &cache, clip, &shapes,
+                (comp.width, comp.height), comp.background, &comp.background_style, &comp.elements, &cache, clip, &shapes,
                 Metrics { scale: comp.scale, fonts: &fonts }, None,
             ).unwrap();
             let image = comp.elements[0].as_image().unwrap().asset.pixmap();

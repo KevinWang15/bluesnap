@@ -68,24 +68,44 @@ impl ImageTiles {
 
     /// Tiles overlapping `visible` when the image sits at `(0, 0, width, height)`.
     pub fn visible(&self, viewport: &Viewport, visible: Bounds<Pixels>) -> Vec<(Bounds<Pixels>, Arc<RenderImage>)> {
-        self.visible_in(PxRect::new(0.0, 0.0, self.width as f32, self.height as f32), viewport, visible)
+        self.visible_in_rounded(
+            PxRect::new(0.0, 0.0, self.width as f32, self.height as f32),
+            Pixels::ZERO,
+            viewport,
+            visible,
+        )
+        .into_iter()
+        .map(|(b, _, img)| (b, img))
+        .collect()
     }
 
-    /// Tiles overlapping `visible` when the image is placed/scaled into `placed`.
-    pub fn visible_in(
+    /// Tiles overlapping `visible` when the image is placed/scaled into `placed`,
+    /// with per-tile corner radii so single- and multi-tile images clip cleanly.
+    pub fn visible_in_rounded(
         &self,
         placed: PxRect,
+        radius: Pixels,
         viewport: &Viewport,
         visible: Bounds<Pixels>,
-    ) -> Vec<(Bounds<Pixels>, Arc<RenderImage>)> {
+    ) -> Vec<(Bounds<Pixels>, Corners<Pixels>, Arc<RenderImage>)> {
         let sy = placed.h / (self.height.max(1) as f32);
+        let count = self.tiles.len();
         self.tiles
             .iter()
-            .map(|(rect, image)| {
+            .enumerate()
+            .map(|(i, (rect, image))| {
                 let mapped = PxRect::new(placed.x, placed.y + rect.y * sy, placed.w, rect.h * sy);
-                (viewport.to_window(mapped), image.clone())
+                let top = if i == 0 { radius } else { Pixels::ZERO };
+                let bottom = if i + 1 == count { radius } else { Pixels::ZERO };
+                let corners = Corners {
+                    top_left: top,
+                    top_right: top,
+                    bottom_right: bottom,
+                    bottom_left: bottom,
+                };
+                (viewport.to_window(mapped), corners, image.clone())
             })
-            .filter(|(b, _)| b.intersects(&visible))
+            .filter(|(b, _, _)| b.intersects(&visible))
             .collect()
     }
 
@@ -130,7 +150,40 @@ impl ImageAtlasCache {
     }
 }
 
-/// Paints `tiles` (from [`ImageTiles::visible`] or [`ImageTiles::visible_in`]).
+/// Cached single-texture GPU upload for the Composition Editor's canvas
+/// backdrop image (gradient, wallpaper, blurred preset, or custom photo).
+#[derive(Default)]
+pub struct BackdropCache {
+    entry: Option<(ImageId, (u32, u32), Arc<RenderImage>)>,
+}
+
+impl BackdropCache {
+    pub fn sync(&mut self, asset: Option<&ImageAsset>, window: &mut Window) -> Option<((u32, u32), Arc<RenderImage>)> {
+        let Some(asset) = asset else {
+            self.drop_image(window);
+            return None;
+        };
+        if let Some((id, dims, img)) = &self.entry
+            && *id == asset.id
+        {
+            return Some((*dims, img.clone()));
+        }
+        let img = pixmap_image(asset.pixmap())?;
+        let dims = (asset.width(), asset.height());
+        if let Some((_, _, old)) = self.entry.replace((asset.id, dims, img.clone())) {
+            window.drop_image(old).ok();
+        }
+        Some((dims, img))
+    }
+
+    pub fn drop_image(&mut self, window: &mut Window) {
+        if let Some((_, _, old)) = self.entry.take() {
+            window.drop_image(old).ok();
+        }
+    }
+}
+
+/// Paints `tiles` (from [`ImageTiles::visible`]).
 pub fn paint_tiles(tiles: Vec<(Bounds<Pixels>, Arc<RenderImage>)>, window: &mut Window) {
     for (bounds, image) in tiles {
         window.paint_image(bounds, bounds, Corners::default(), image, 0, false).ok();

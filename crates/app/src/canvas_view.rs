@@ -11,29 +11,33 @@ use bluesnap_core::reading_order::join_lines;
 use bluesnap_core::render::to_rgba_straight;
 use bluesnap_core::shape::Shape;
 use bluesnap_core::{
-    Composition, CursorKind, Editor, ImageId, LayerOrder, Pixmap, Rect as PxRect, RightClick, SelectionMode,
-    THEME_BLUE, TextKey, VisualBand,
+    Composition, CursorKind, Editor, ImageId, LayerOrder, MAX_BACKDROP_PADDING, MAX_CARD_RADIUS, Pixmap,
+    Rect as PxRect, RightClick, SelectionMode, THEME_BLUE, TextKey, VisualBand, backdrop_cover_rect,
+    card_shadow_specs,
 };
 use bluesnap_platform::{DisplayInfo, Platform};
 use gpui::components::{ComponentSize, InputEvent, InputState};
 use gpui::{
-    App, AppContext, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Deferred,
-    DispatchPhase, DisplayId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Hitbox,
-    HitboxBehavior, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    App, AppContext, BorderStyle, Bounds, BoxShadow, ClipboardItem, ContentMask, Context, Corners, CursorStyle,
+    Deferred, DispatchPhase, DisplayId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
+    Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent,
     Styled, Subscription, Task, UTF16Selection, Window, canvas, deferred, div, fill, point, px, quad, rgb, rgba,
     size, transparent_black, white,
 };
 
 use crate::AppState;
+use crate::background_panel::{self, BackgroundThumbs, BgSlider};
 use crate::capture::{CaptureMode, CapturedSlice};
 use crate::clipboard::{CopyContent, EditorClipboard, Paste};
-use crate::gpu_image::{ImageAtlasCache, ImageTiles, LayerBandPool, LayerKey, SpotlightCache, paint_tiles};
+use crate::gpu_image::{BackdropCache, ImageAtlasCache, ImageTiles, LayerBandPool, LayerKey, SpotlightCache, paint_tiles};
 use crate::output::{self, Finish};
 use crate::text_field::{byte_to_utf16, range_from_utf16, range_to_utf16, truncate_chars, utf16_to_byte};
 use crate::toast::{self, Toast};
 use crate::toolbar::{self, Action, hsla};
 use crate::viewport::Viewport;
+
+type BackdropTexture = ((u32, u32), Arc<RenderImage>);
 
 const BORDER: f32 = 2.0;
 const HANDLE_RADIUS: f32 = 4.0;
@@ -51,6 +55,7 @@ const LAYER_SNAP: f32 = 512.0;
 enum OverlayLayer {
     SizeBadge = 10,
     Loupe = 20,
+    Sidebar = 25,
     Toolbar = 30,
     PermissionBanner = 40,
     Menu = 50,
@@ -92,6 +97,10 @@ pub enum Surface {
     },
     Editor {
         images: ImageAtlasCache,
+        backdrop: BackdropCache,
+        bg_panel_open: bool,
+        bg_more_gradients: bool,
+        bg_thumbs: BackgroundThumbs,
         /// Scroll offset from the centered fit origin, in logical window pixels.
         pan: Point<f32>,
         /// Custom zoom multiplier (`None` = auto-fit within the workspace).
@@ -150,6 +159,7 @@ pub struct CanvasView {
     refocus_canvas: bool,
     text_previews: Option<(bluesnap_core::Color, f32, Vec<toolbar::TextPreview>)>,
     slider: Option<(bluesnap_core::Tool, f32)>,
+    bg_slider: Option<(BgSlider, f32)>,
     canvas_hovered: bool,
     /// Distinguishes documents opened successively in the same window.
     document_generation: u64,
@@ -262,6 +272,7 @@ impl CanvasView {
             refocus_canvas: false,
             text_previews: None,
             slider: None,
+            bg_slider: None,
             canvas_hovered: true,
             document_generation: 0,
         }
@@ -282,7 +293,15 @@ impl CanvasView {
         .detach();
         Self::new(
             editor,
-            Surface::Editor { images: ImageAtlasCache::default(), pan: Point { x: 0.0, y: 0.0 }, zoom_override: None },
+            Surface::Editor {
+                images: ImageAtlasCache::default(),
+                backdrop: BackdropCache::default(),
+                bg_panel_open: false,
+                bg_more_gradients: false,
+                bg_thumbs: BackgroundThumbs::default(),
+                pan: Point { x: 0.0, y: 0.0 },
+                zoom_override: None,
+            },
             cx,
         )
     }
@@ -320,8 +339,9 @@ impl CanvasView {
         self.editor.replace_composition(comp);
         self.bg_menu = None;
         self.text_menu = false;
-        if let Surface::Editor { images, pan, zoom_override } = &mut self.surface {
+        if let Surface::Editor { images, backdrop, pan, zoom_override, .. } = &mut self.surface {
             images.clear(window);
+            backdrop.drop_image(window);
             *pan = Point { x: 0.0, y: 0.0 };
             *zoom_override = None;
         }
@@ -374,12 +394,102 @@ impl CanvasView {
         }
     }
 
+    pub fn is_background_panel_open(&self) -> bool {
+        matches!(self.surface, Surface::Editor { bg_panel_open: true, .. })
+    }
+
+    fn sidebar_inset(&self) -> f32 {
+        if self.is_background_panel_open() { DOC_INSET + background_panel::SIDEBAR_W } else { 0.0 }
+    }
+
+    fn sidebar_bounds(&self, window: &Window) -> Option<(f32, f32, f32, f32)> {
+        if !self.is_background_panel_open() {
+            return None;
+        }
+        let top = self.top_bar + 4.0;
+        let h = (f32::from(window.viewport_size().height) - top - DOC_INSET).max(120.0);
+        Some((DOC_INSET, top, background_panel::SIDEBAR_W, h))
+    }
+
+    pub fn toggle_background_panel(&mut self) {
+        if let Surface::Editor { bg_panel_open, .. } = &mut self.surface {
+            *bg_panel_open = !*bg_panel_open;
+        }
+    }
+
+    pub fn toggle_more_gradients(&mut self) {
+        if let Surface::Editor { bg_more_gradients, .. } = &mut self.surface {
+            *bg_more_gradients = !*bg_more_gradients;
+        }
+    }
+
+    pub fn choose_background_preset(&mut self, id: &'static str) {
+        if let Some(preset) = background_panel::find_preset(id)
+            && let Some(asset) = preset.asset()
+        {
+            self.editor.set_backdrop_image(asset, Some(id.to_owned()));
+        }
+    }
+
+    pub fn choose_sidebar_plain_color(&mut self, color: bluesnap_core::Color) {
+        self.editor.set_plain_background(color, true);
+    }
+
+    pub fn pick_sidebar_custom_color(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = self.editor.background_color().unwrap_or(bluesnap_core::Color::rgb(0xFFFFFF));
+        let owner = bluesnap_platform::window_ref(window).ok();
+        let entity = cx.entity();
+        cx.defer(move |cx| {
+            cx.activate(true);
+            let platform = bluesnap_platform::native();
+            cx.spawn(async move |cx| {
+                match platform.color_dialog(owner, initial) {
+                    Ok(Some(color)) => {
+                        cx.update(|cx| {
+                            entity.update(cx, |this, cx| {
+                                this.editor.set_plain_background(color, true);
+                                cx.notify();
+                            });
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => log::error!("color dialog failed: {e:#}"),
+                }
+            })
+            .detach();
+        });
+    }
+
+    pub fn pick_custom_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = window.window_handle().downcast::<CanvasView>() {
+            let owner = bluesnap_platform::window_ref(window).ok();
+            cx.defer(move |cx| crate::editor_window::prompt_custom_wallpaper(target, owner, cx));
+        }
+    }
+
+    pub fn press_bg_slider(&mut self, which: BgSlider, panel_left: f32, x: Pixels) {
+        self.editor.begin_continuous_edit();
+        self.bg_slider = Some((which, panel_left));
+        self.drag_bg_slider(x);
+    }
+
+    fn drag_bg_slider(&mut self, x: Pixels) {
+        let Some((which, panel_left)) = self.bg_slider else { return };
+        let t = background_panel::slider_value(panel_left, f32::from(x));
+        match which {
+            BgSlider::Padding => self.editor.set_backdrop_padding(t * MAX_BACKDROP_PADDING),
+            BgSlider::Corners => self.editor.set_card_corner_radius(t * MAX_CARD_RADIUS),
+            BgSlider::Shadow => self.editor.set_card_shadow(t),
+        }
+    }
+
     fn fit_zoom(&self, window: &Window) -> (f32, f32) {
         let native = Viewport::native(window.scale_factor());
         let win = window.viewport_size();
         let (w, h) = (f32::from(win.width), f32::from(win.height));
         let top = DOC_INSET + toolbar::panel_size(toolbar::EDITOR_TOOLBAR, 0.0).1 + DOC_INSET;
-        let avail_w = (w - 2.0 * CANVAS_MARGIN).max(64.0);
+        let ws_w = (w - self.sidebar_inset()).max(64.0);
+        let avail_w = (ws_w - 2.0 * CANVAS_MARGIN).max(64.0);
         let avail_h = (h - top - 2.0 * CANVAS_MARGIN).max(64.0);
         let canvas = self.editor.screen();
         let fit_w = avail_w / canvas.w.max(1.0);
@@ -393,6 +503,7 @@ impl CanvasView {
         let native = Viewport::native(window.scale_factor());
         let win_w = f32::from(window.viewport_size().width);
         let editor_top_bar = (!self.is_capture()).then(|| self.editor_top_bar(win_w));
+        let sidebar = self.sidebar_inset();
         match &mut self.surface {
             Surface::Capture { .. } => {
                 self.viewport = native;
@@ -409,7 +520,8 @@ impl CanvasView {
                 let (w, h) = (f32::from(win.width), f32::from(win.height));
                 let top = DOC_INSET + toolbar::panel_size(toolbar::EDITOR_TOOLBAR, 0.0).1 + DOC_INSET;
                 let canvas = self.editor.screen();
-                let avail_w = (w - 2.0 * CANVAS_MARGIN).max(64.0);
+                let ws_w = (w - sidebar).max(64.0);
+                let avail_w = (ws_w - 2.0 * CANVAS_MARGIN).max(64.0);
                 let avail_h = (h - top - 2.0 * CANVAS_MARGIN).max(64.0);
                 let fit_w = avail_w / canvas.w.max(1.0);
                 let fit = if canvas.h > canvas.w * 2.2 { fit_w } else { fit_w.min(avail_h / canvas.h.max(1.0)) };
@@ -417,10 +529,10 @@ impl CanvasView {
                 let zoom = zoom_override.unwrap_or(default_zoom).clamp(0.02, native.zoom * 4.0);
 
                 let (cw, ch) = (canvas.w * zoom, canvas.h * zoom);
-                let base_x = ((w - cw) / 2.0).max(CANVAS_MARGIN);
+                let base_x = sidebar + ((ws_w - cw) / 2.0).max(CANVAS_MARGIN);
                 let base_y = if ch <= avail_h { top + (avail_h + 2.0 * CANVAS_MARGIN - ch) / 2.0 } else { top + CANVAS_MARGIN };
 
-                let max_pan_x = (cw + 2.0 * CANVAS_MARGIN - w).max(0.0);
+                let max_pan_x = (cw + 2.0 * CANVAS_MARGIN - ws_w).max(0.0);
                 let max_pan_y = (top + ch + CANVAS_MARGIN - h).max(0.0);
                 pan.x = pan.x.clamp(-CANVAS_MARGIN, max_pan_x + CANVAS_MARGIN);
                 pan.y = pan.y.clamp(-CANVAS_MARGIN, max_pan_y + CANVAS_MARGIN);
@@ -446,7 +558,7 @@ impl CanvasView {
         }
     }
 
-    fn sync_gpu_resources(&mut self, window: &mut Window) -> Vec<SceneBand> {
+    fn sync_gpu_resources(&mut self, window: &mut Window) -> (Vec<SceneBand>, Option<BackdropTexture>) {
         let clip = self.layer_clip(window);
         // GPUI snaps each sprite's origin and size to device pixels. At a
         // fractional zoom, a single texture preserves the band's sampling grid.
@@ -454,8 +566,9 @@ impl CanvasView {
         let split = device_zoom.fract() == 0.0;
         let window_bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
         let bands = self.editor.visual_bands();
+        let card_radius_px = self.editor.background_style().map_or(0.0, |s| s.corner_radius * self.editor.scale());
 
-        if let Surface::Editor { images, .. } = &mut self.surface {
+        let backdrop_gpu = if let Surface::Editor { images, backdrop, .. } = &mut self.surface {
             let live: HashSet<ImageId> = bands
                 .iter()
                 .filter_map(|b| match b {
@@ -469,7 +582,11 @@ impl CanvasView {
                     images.ensure(&img.asset);
                 }
             }
-        }
+            let bg_asset = self.editor.background_style().and_then(|s| s.image.as_ref().map(|i| &i.asset));
+            backdrop.sync(bg_asset, window)
+        } else {
+            None
+        };
 
         let shape_band_count = bands.iter().filter(|b| matches!(b, VisualBand::Shapes { .. })).count();
         self.layers.resize(shape_band_count, window);
@@ -485,7 +602,13 @@ impl CanvasView {
                     if let Surface::Editor { images, .. } = &mut self.surface
                         && let Some(tiles) = images.ensure(&placed.asset)
                     {
-                        out.push(SceneBand::Image(tiles.visible_in(placed.bounds, &self.viewport, window_bounds)));
+                        let r_canvas = card_radius_px.min(placed.bounds.w * 0.5).min(placed.bounds.h * 0.5);
+                        let radius = px(r_canvas * self.viewport.zoom);
+                        out.push(SceneBand::Image {
+                            bounds: self.viewport.to_window(placed.bounds),
+                            radius,
+                            tiles: tiles.visible_in_rounded(placed.bounds, radius, &self.viewport, window_bounds),
+                        });
                     }
                 }
                 VisualBand::Shapes { range, revision, active } => {
@@ -503,7 +626,7 @@ impl CanvasView {
                 }
             }
         }
-        out
+        (out, backdrop_gpu)
     }
 
     pub fn perform(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -523,6 +646,7 @@ impl CanvasView {
                 let owner = bluesnap_platform::window_ref(window).ok();
                 cx.defer(move |cx| crate::editor_window::prompt_open_file(false, target, owner, cx));
             }
+            Action::Background => self.toggle_background_panel(),
             Action::Pointer => self.editor.activate_pointer(),
             Action::Tool(tool) => self.editor.toggle_tool(tool),
             Action::Undo => {
@@ -545,7 +669,11 @@ impl CanvasView {
     fn drop_gpu_images(&mut self, window: &mut Window) {
         match &mut self.surface {
             Surface::Capture { screenshot, .. } => screenshot.drop_images(window),
-            Surface::Editor { images, .. } => images.clear(window),
+            Surface::Editor { images, backdrop, bg_thumbs, .. } => {
+                images.clear(window);
+                backdrop.drop_image(window);
+                bg_thumbs.drop_images(window);
+            }
         }
         self.layers.clear(window);
         self.spotlight.drop_image(window);
@@ -1280,7 +1408,10 @@ impl CanvasView {
         if self.toast.as_ref().is_some_and(Toast::dismissable) {
             self.toast = None;
         }
-        if !self.is_capture() && f32::from(ev.position.y) < self.top_bar {
+        if !self.is_capture()
+            && (f32::from(ev.position.y) < self.top_bar
+                || (self.is_background_panel_open() && f32::from(ev.position.x) < self.sidebar_inset()))
+        {
             if self.bg_menu.take().is_some() {
                 self.commit_bg_hex(cx);
             }
@@ -1321,6 +1452,11 @@ impl CanvasView {
             self.canvas_hovered = canvas_hovered;
             return cx.notify();
         }
+        if self.bg_slider.is_some() {
+            self.drag_bg_slider(ev.position.x);
+            self.canvas_hovered = canvas_hovered;
+            return cx.notify();
+        }
         let before = (self.editor.revision(), self.editor.cursor(), self.editor.brush_ring(), self.canvas_hovered);
         self.editor.pointer_move(self.viewport.to_image(ev.position), ev.modifiers.shift);
         self.canvas_hovered = canvas_hovered;
@@ -1330,7 +1466,7 @@ impl CanvasView {
     }
 
     fn mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
-        if ev.button == MouseButton::Left && self.slider.take().is_some() {
+        if ev.button == MouseButton::Left && (self.slider.take().is_some() || self.bg_slider.take().is_some()) {
             self.editor.end_continuous_edit();
             cx.notify();
         } else if ev.button == MouseButton::Left {
@@ -1560,6 +1696,9 @@ impl CanvasView {
                 }
             }
             "x" if cmd && !editing && !self.is_capture() => self.cut_selection(window, cx),
+            "b" if !cmd && !alt && !shift && !editing && !self.is_capture() => {
+                self.toggle_background_panel();
+            }
             "v" if !cmd && !alt && !shift && !editing && !self.is_capture() => {
                 self.editor.activate_pointer();
             }
@@ -1687,10 +1826,18 @@ impl CanvasView {
         }
     }
 
-    fn scene(&self, entity: Entity<Self>, bands: Vec<SceneBand>, window: &Window) -> Scene {
+    fn scene(
+        &self,
+        entity: Entity<Self>,
+        bands: Vec<SceneBand>,
+        backdrop_gpu: Option<BackdropTexture>,
+        window: &Window,
+    ) -> Scene {
         let e = &self.editor;
         let v = &self.viewport;
         let window_bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+        let canvas_rect = e.active_canvas_rect();
+        let canvas_bounds = v.to_window(canvas_rect);
         let (dim, selection_frame, backdrop, canvas_surface, canvas_handles, capture_tiles) = match &self.surface {
             Surface::Capture { screenshot, .. } => {
                 let active = e.active_rect().map(|r| v.to_window(r));
@@ -1709,14 +1856,40 @@ impl CanvasView {
                 (None, None, Some(rgb(0xE5E7EB).into()), Some(canvas_bg), handles, Vec::new())
             }
         };
+        let backdrop_image = backdrop_gpu.map(|((sw, sh), img)| {
+            let cover = backdrop_cover_rect(canvas_rect, sw, sh);
+            (v.to_window(cover), img)
+        });
+        let card_shadows = e
+            .background_style()
+            .and_then(|s| card_shadow_specs(s.shadow, e.scale()))
+            .map(|specs| {
+                specs
+                    .into_iter()
+                    .map(|sp| BoxShadow {
+                        color: Hsla { h: 0.0, s: 0.0, l: 0.0, a: sp.alpha },
+                        offset: point(px(0.0), px(sp.offset_y * v.zoom)),
+                        blur_radius: px(sp.sigma * v.zoom),
+                        spread_radius: px(sp.spread * v.zoom),
+                        inset: false,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sidebar_rect = self
+            .sidebar_bounds(window)
+            .map(|(x, y, w, h)| Bounds::new(point(px(x), px(y)), size(px(w), px(h))));
         let top_bar = (!self.is_capture()).then_some(px(self.top_bar));
         Scene {
             entity,
             focus: self.focus.clone(),
             backdrop,
             canvas_surface,
+            backdrop_image,
+            card_shadows,
             top_bar,
-            canvas_bounds: v.to_window(e.active_canvas_rect()),
+            sidebar_rect,
+            canvas_bounds,
             canvas_handles,
             capture_tiles,
             bands,
@@ -1767,9 +1940,9 @@ impl Render for CanvasView {
             window.focus(&self.focus, cx);
         }
         self.layout(window);
-        let bands = self.sync_gpu_resources(window);
+        let (bands, backdrop_gpu) = self.sync_gpu_resources(window);
 
-        let scene = self.scene(cx.entity(), bands, window);
+        let scene = self.scene(cx.entity(), bands, backdrop_gpu, window);
         let mut root = div()
             .size_full()
             .relative()
@@ -1798,7 +1971,13 @@ impl Render for CanvasView {
         {
             let label = format!("{} × {}", active.w.round() as i32, active.h.round() as i32);
             let win_size = window.viewport_size();
-            let bounds_rect = PxRect::new(0.0, self.top_bar, f32::from(win_size.width), (f32::from(win_size.height) - self.top_bar).max(40.0));
+            let sb = self.sidebar_inset();
+            let bounds_rect = PxRect::new(
+                sb,
+                self.top_bar,
+                (f32::from(win_size.width) - sb).max(40.0),
+                (f32::from(win_size.height) - self.top_bar).max(40.0),
+            );
             let at = place_size_label(self.viewport.to_window_rect(active), bounds_rect, (96.0, 20.0), 8.0);
             root = root.child(overlay(
                 OverlayLayer::SizeBadge,
@@ -1878,6 +2057,16 @@ impl Render for CanvasView {
             }
         }
 
+        if let Some((sl, st, _sw, sh)) = self.sidebar_bounds(window)
+            && let Some(current_bg) = self.editor.background_color()
+            && let Some(style) = self.editor.background_style().cloned()
+            && let Surface::Editor { bg_more_gradients, bg_thumbs, .. } = &mut self.surface
+        {
+            let show_all = *bg_more_gradients;
+            let panel = background_panel::render(current_bg, &style, bg_thumbs, show_all, sl, st, sh, window, cx);
+            root = root.child(overlay(OverlayLayer::Sidebar, panel));
+        }
+
         if let Surface::Capture { permission_url: Some(url), .. } = self.surface {
             root = root.child(overlay(OverlayLayer::PermissionBanner, permission_banner(url, cx)));
         }
@@ -1919,7 +2108,8 @@ impl Render for CanvasView {
                         _ => 0.0,
                     };
                     let preferred = self.top_bar.max(style_bottom) + 8.0;
-                    (win_w / 2.0, preferred.clamp(8.0, (win_h - toast_size.1 - 8.0).max(8.0)))
+                    let sb = self.sidebar_inset();
+                    (sb + (win_w - sb) / 2.0, preferred.clamp(8.0, (win_h - toast_size.1 - 8.0).max(8.0)))
                 }
             };
             let entity = cx.entity();
@@ -1947,7 +2137,11 @@ impl Render for CanvasView {
 }
 
 enum SceneBand {
-    Image(Vec<(Bounds<Pixels>, Arc<RenderImage>)>),
+    Image {
+        bounds: Bounds<Pixels>,
+        radius: Pixels,
+        tiles: Vec<(Bounds<Pixels>, Corners<Pixels>, Arc<RenderImage>)>,
+    },
     Layer(Bounds<Pixels>, Arc<RenderImage>),
 }
 
@@ -1956,7 +2150,10 @@ struct Scene {
     focus: FocusHandle,
     backdrop: Option<Hsla>,
     canvas_surface: Option<bluesnap_core::Color>,
+    backdrop_image: Option<(Bounds<Pixels>, Arc<RenderImage>)>,
+    card_shadows: Vec<BoxShadow>,
     top_bar: Option<Pixels>,
+    sidebar_rect: Option<Bounds<Pixels>>,
     canvas_bounds: Bounds<Pixels>,
     canvas_handles: Vec<Point<Pixels>>,
     capture_tiles: Vec<(Bounds<Pixels>, Arc<RenderImage>)>,
@@ -2014,6 +2211,9 @@ impl Scene {
                     window.paint_quad(fill(self.canvas_bounds, hsla(bg)));
                 }
             }
+            if let Some((cover_bounds, image)) = self.backdrop_image {
+                window.paint_image(self.canvas_bounds, cover_bounds, Corners::default(), image, 0, false).ok();
+            }
             let frame = self.canvas_bounds.dilate(px(1.));
             window.paint_quad(quad(frame, px(0.), transparent_black(), px(1.), rgba(0x0000_0029), BorderStyle::Solid));
         }
@@ -2041,7 +2241,14 @@ impl Scene {
             window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                 for band in self.bands {
                     match band {
-                        SceneBand::Image(tiles) => paint_tiles(tiles, window),
+                        SceneBand::Image { bounds, radius, tiles } => {
+                            if !self.card_shadows.is_empty() {
+                                window.paint_drop_shadows(bounds, Corners::all(radius), &self.card_shadows);
+                            }
+                            for (tile_bounds, tile_corners, image) in tiles {
+                                window.paint_image(tile_bounds, tile_bounds, tile_corners, image, 0, false).ok();
+                            }
+                        }
                         SceneBand::Layer(b, image) => {
                             window.paint_image(b, b, Corners::default(), image, 0, false).ok();
                         }
@@ -2108,11 +2315,21 @@ impl Scene {
         if let (Some(height), Some(backdrop)) = (self.top_bar, self.backdrop) {
             let bar = Bounds::new(bounds.origin, size(bounds.size.width, height));
             window.paint_quad(fill(bar, backdrop));
+            if let Some(sb) = self.sidebar_rect {
+                let gutter = Bounds::new(
+                    point(bounds.origin.x, bounds.origin.y + height),
+                    size(sb.right() - bounds.origin.x, (bounds.size.height - height).max(px(0.))),
+                );
+                window.paint_quad(fill(gutter, backdrop));
+            }
         }
 
-        let in_top_bar = self.top_bar.is_some_and(|h| window.mouse_position().y < h) && !self.dragging;
-        let effective_kind = if in_top_bar { CursorKind::Default } else { self.editor_cursor };
-        let effective_style = if in_top_bar { CursorStyle::Arrow } else { self.cursor };
+        let mouse_pos = window.mouse_position();
+        let in_top_bar = self.top_bar.is_some_and(|h| mouse_pos.y < h);
+        let in_sidebar = self.sidebar_rect.is_some_and(|r| r.contains(&mouse_pos));
+        let in_chrome = (in_top_bar || in_sidebar) && !self.dragging;
+        let effective_kind = if in_chrome { CursorKind::Default } else { self.editor_cursor };
+        let effective_style = if in_chrome { CursorStyle::Arrow } else { self.cursor };
         window.set_cursor_style(effective_style, &hitbox);
         if let Ok(win_ref) = bluesnap_platform::window_ref(window) {
             let native_cursor = (hitbox.is_hovered(window) || self.dragging).then_some(effective_kind);
@@ -2264,6 +2481,7 @@ mod tests {
         let layers = [
             OverlayLayer::SizeBadge,
             OverlayLayer::Loupe,
+            OverlayLayer::Sidebar,
             OverlayLayer::Toolbar,
             OverlayLayer::PermissionBanner,
             OverlayLayer::Menu,

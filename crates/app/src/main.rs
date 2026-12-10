@@ -5,6 +5,7 @@
 
 mod settings;
 mod assets;
+mod background_panel;
 mod canvas_view;
 mod capture;
 mod clipboard;
@@ -33,8 +34,8 @@ use futures::StreamExt;
 use global_hotkey::hotkey::{Code, HotKey};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Global, IntoElement, ParentElement, Render,
-    Styled, Window, WindowBounds, WindowKind, WindowOptions, div, point, px, rgb, size,
+    AnyWindowHandle, App, AppContext, Bounds, Context, Global, IntoElement, Render, Window, WindowBounds,
+    WindowKind, WindowOptions, div, point, px, size,
 };
 
 use crate::config::Config;
@@ -55,6 +56,8 @@ pub struct AppState {
     /// The open AI settings window, if any.
     pub ai_window: Option<AnyWindowHandle>,
     pub settings_window: Option<AnyWindowHandle>,
+    /// The open startup shortcut-conflict recovery dialog, if any.
+    pub hotkey_conflict_window: Option<AnyWindowHandle>,
     pub(crate) fonts: Arc<Fonts>,
     /// Invisible 1×1 window keeping GPUI's event loop alive across transient
     /// window transitions and async clipboard/save jobs.
@@ -113,7 +116,7 @@ fn main() {
         // In daemon mode, registers the global capture & new-editor shortcuts;
         // in standalone `.bs` editor mode, skips global shortcut registration while
         // still wiring the manager for session-scoped `Esc` during scrolling capture.
-        let (hotkeys, capture_hotkey, editor_hotkey) = init_hotkeys(
+        let (hotkeys, capture_hotkey, editor_hotkey, hotkey_issue) = init_hotkeys(
             mode.capture_hotkey(&config.hotkey),
             mode.editor_hotkey(&config.editor_hotkey),
             cx,
@@ -153,6 +156,7 @@ fn main() {
             ai,
             ai_window: None,
             settings_window: None,
+            hotkey_conflict_window: None,
             fonts,
             keepalive,
             pending_jobs: 0,
@@ -191,7 +195,9 @@ fn main() {
         })
         .detach();
 
-        if tray_ready && mode.shows_startup_toast() {
+        if let Some(issue) = hotkey_issue {
+            settings::open_hotkey_conflict(issue, cx);
+        } else if tray_ready && mode.shows_startup_toast() {
             toast::show_startup(startup_hotkey.as_deref(), cx);
         }
         if mode.runs_demo_capture() {
@@ -299,41 +305,44 @@ fn init_hotkeys(
     capture_spec: Option<&str>,
     editor_spec: Option<&str>,
     cx: &mut App,
-) -> (Option<Rc<GlobalHotKeyManager>>, Option<HotKey>, Option<HotKey>) {
-    let report = |e: anyhow::Error, cx: &mut App| {
-        show_error(format!("{e:#}\n\nOpen Edit Settings… to record a capture shortcut."), cx);
-    };
+) -> (
+    Option<Rc<GlobalHotKeyManager>>,
+    Option<HotKey>,
+    Option<HotKey>,
+    Option<settings::HotkeyIssue>,
+) {
     let manager = match GlobalHotKeyManager::new().context("global hotkeys unavailable") {
         Ok(m) => Rc::new(m),
         Err(e) => {
             if capture_spec.is_some() {
-                report(e, cx);
-            } else {
-                log::debug!("session hotkeys unavailable in standalone mode: {e:#}");
+                log::error!("global hotkeys unavailable: {e:#}");
+                return (None, None, None, Some(settings::HotkeyIssue::ManagerUnavailable));
             }
-            return (None, None, None);
+            log::debug!("session hotkeys unavailable in standalone mode: {e:#}");
+            return (None, None, None, None);
         }
     };
-    let capture_key = capture_spec.and_then(|spec| {
-        match spec
-            .parse::<HotKey>()
-            .with_context(|| format!("invalid hotkey {spec:?}"))
-            .and_then(|hotkey| {
-                manager
-                    .register(hotkey)
-                    .with_context(|| format!("could not register {spec:?}; another app may be using it"))?;
-                Ok(hotkey)
-            }) {
-            Ok(key) => {
+    let mut capture_issue: Option<settings::HotkeyIssue> = None;
+    let capture_key = capture_spec.and_then(|spec| match spec.parse::<HotKey>() {
+        Err(e) => {
+            log::error!("invalid capture shortcut {spec:?}: {e}");
+            capture_issue = Some(settings::HotkeyIssue::Invalid { spec: spec.to_owned() });
+            None
+        }
+        Ok(hotkey) => match manager.register(hotkey) {
+            Ok(()) => {
                 log::info!("ready: press {spec} to capture");
-                Some(key)
+                Some(hotkey)
             }
             Err(e) => {
-                report(e, cx);
+                log::warn!("could not register capture shortcut {spec:?}: {e}");
+                capture_issue =
+                    Some(settings::HotkeyIssue::AlreadyInUse { spec: spec.to_owned(), editor_also_failed: false });
                 None
             }
-        }
+        },
     });
+    let mut editor_failed = false;
     let editor_key = editor_spec.and_then(|spec| {
         match spec
             .parse::<HotKey>()
@@ -350,10 +359,14 @@ fn init_hotkeys(
             }
             Err(e) => {
                 log::warn!("could not register new-editor shortcut: {e:#}");
+                editor_failed = true;
                 None
             }
         }
     });
+    if let Some(settings::HotkeyIssue::AlreadyInUse { editor_also_failed, .. }) = &mut capture_issue {
+        *editor_also_failed = editor_failed;
+    }
 
     // The handler runs inside the OS event dispatch; hop onto a gpui task.
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
@@ -379,7 +392,7 @@ fn init_hotkeys(
         }
     })
     .detach();
-    (Some(manager), capture_key, editor_key)
+    (Some(manager), capture_key, editor_key, capture_issue)
 }
 
 fn create_tray(platform: &Native, hotkey: &str, editor_hotkey: &str, cx: &mut App) -> anyhow::Result<Tray> {
@@ -432,30 +445,10 @@ fn create_tray(platform: &Native, hotkey: &str, editor_hotkey: &str, cx: &mut Ap
     Ok(tray)
 }
 
-/// Explains a problem the user has to fix (e.g. a hotkey another app owns).
+/// Explains a problem the user has to fix in a clean themed dialog.
 pub(crate) fn show_error(message: String, cx: &mut App) {
     log::error!("{message}");
-    struct ErrorView(String);
-    impl Render for ErrorView {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .p(px(20.))
-                .bg(rgb(0xFFFFFF))
-                .text_color(rgb(0x222222))
-                .text_size(px(14.))
-                .child(self.0.clone())
-        }
-    }
-    let bounds = Bounds::centered(None, size(px(520.), px(200.)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(gpui::TitlebarOptions { title: Some("bluesnap".into()), ..Default::default() }),
-        ..Default::default()
-    };
-    if let Err(e) = cx.open_window(options, |_, cx| cx.new(|_| ErrorView(message))) {
-        log::error!("could not show error window: {e:#}");
-    }
+    settings::show_error_dialog("Notice", message, cx);
 }
 
 #[cfg(test)]

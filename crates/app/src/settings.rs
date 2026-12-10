@@ -1,5 +1,8 @@
 //! Preferences opened from the tray or the capture overlay.
+mod conflict;
 mod shortcut;
+
+pub use conflict::{HotkeyIssue, open_hotkey_conflict, show_error_dialog};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,7 +76,25 @@ impl Page {
     }
 }
 
+pub(super) fn init_theme(window: &mut Window, cx: &mut App) {
+    let theme = |mode, pref, _: &App| {
+        match mode {
+            ThemeMode::Light => Theme::light(),
+            ThemeMode::Dark => Theme::dark(),
+        }
+        .with_accent(gpui::rgb(0x1677ff).into())
+        .with_preference(pref)
+    };
+    let initial = theme(window.appearance().into(), ThemePreference::System, cx);
+    initial.sync_window_appearance(window);
+    Theme::set_global(initial, cx);
+    Theme::observe_system_appearance(window, theme).detach();
+}
+
 pub fn open(page: Page, above_overlay: bool, cx: &mut App) {
+    if matches!(page, Page::General) {
+        conflict::close_hotkey_conflict(cx);
+    }
     let raise = move |window: &mut Window| {
         if above_overlay && let Err(e) = bluesnap_platform::native().raise_above_overlay(window) {
             log::warn!("could not raise settings above the capture overlay: {e:#}");
@@ -188,18 +209,7 @@ const SERVICES: [(&str, &str); 2] = [
 
 impl Settings {
     fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let theme = |mode, pref, _: &App| {
-            match mode {
-                ThemeMode::Light => Theme::light(),
-                ThemeMode::Dark => Theme::dark(),
-            }
-            .with_accent(gpui::rgb(0x1677ff).into())
-            .with_preference(pref)
-        };
-        let initial = theme(window.appearance().into(), ThemePreference::System, cx);
-        initial.sync_window_appearance(window);
-        Theme::set_global(initial, cx);
-        Theme::observe_system_appearance(window, theme).detach();
+        init_theme(window, cx);
         let draft = match page {
             Page::General => {
                 let config = &cx.global::<AppState>().config;
