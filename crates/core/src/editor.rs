@@ -1069,12 +1069,22 @@ impl Editor {
         }
     }
 
-    /// Whether the Select tool is active.
+    /// Switches to the default Move / Pointer tool (`V`), exiting Marquee mode
+    /// and any active drawing tool.
+    pub fn activate_pointer(&mut self) {
+        self.finish_text();
+        if self.tool.take().is_some() || std::mem::take(&mut self.select_mode) {
+            self.touch();
+        }
+    }
+
+    /// Whether the Marquee Select tool (`M`) is active.
     pub fn select_mode(&self) -> bool {
         self.select_mode
     }
 
-    /// Turns the Select tool on or off (Canvas mode). It replaces any drawing tool.
+    /// Turns the Marquee Select tool (`M`) on or off (Canvas mode). Turning it
+    /// off returns to the default Pointer tool (`V`).
     pub fn toggle_select_mode(&mut self) {
         if self.selection_mode() != SelectionMode::Canvas {
             return;
@@ -1475,7 +1485,7 @@ impl Editor {
         if self.select_mode {
             return match self.element_at(p, true) {
                 Some(idx) if self.is_selected(idx) => CursorKind::Move,
-                _ => CursorKind::Default,
+                _ => CursorKind::Crosshair,
             };
         }
         if self.element_at(p, self.tool.is_none()).is_some() {
@@ -4845,13 +4855,22 @@ mod tests {
         assert!(e.undo());
         assert_eq!(e.elements().len(), 3);
 
-        // Escape clears selection first, then exits select mode.
+        // Escape clears selection first, then exits marquee mode back to Pointer.
         assert!(e.select_all());
         assert!(e.clear_tool_or_selection());
         assert_eq!(e.selection_count(), 0);
         assert!(e.select_mode());
-        assert!(e.clear_tool_or_selection());
+        assert_eq!(e.cursor(), CursorKind::Crosshair);
+        e.activate_pointer();
         assert!(!e.select_mode());
+        assert_eq!(e.tool(), None);
         assert!(!e.canvas_handles().is_empty());
+
+        // Switching from a drawing tool via activate_pointer() also returns to Pointer cleanly.
+        e.toggle_tool(Tool::Rect);
+        assert_eq!(e.tool(), Some(Tool::Rect));
+        e.activate_pointer();
+        assert_eq!(e.tool(), None);
+        assert!(!e.select_mode());
     }
 }

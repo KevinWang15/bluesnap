@@ -54,8 +54,10 @@ pub enum Action {
     AddImage,
     /// Opens an existing `.bs` composition or raster image file in the Editor.
     OpenFile,
-    /// Dedicated marquee / multi-selection tool in the Editor.
-    Select,
+    /// Default Move / Pointer tool (`V`) in the Editor: click/drag items & canvas edges.
+    Pointer,
+    /// Dedicated Marquee Select tool (`M`) in the Editor: always box-selects, even over images.
+    Marquee,
     Tool(Tool),
     Undo,
     Redo,
@@ -73,7 +75,8 @@ impl Action {
         match self {
             Action::AddImage => "icons/add-image.svg",
             Action::OpenFile => "icons/open.svg",
-            Action::Select => "icons/select.svg",
+            Action::Pointer => "icons/pointer.svg",
+            Action::Marquee => "icons/marquee.svg",
             Action::Tool(Tool::Rect) => "icons/rect.svg",
             Action::Tool(Tool::Ellipse) => "icons/ellipse.svg",
             Action::Tool(Tool::Arrow) => "icons/arrow.svg",
@@ -104,7 +107,8 @@ impl Action {
                     "Open .bs or image file (Ctrl+O)"
                 }
             }
-            Action::Select => "Select: drag to multi-select (V)",
+            Action::Pointer => "Move / Pointer (V)",
+            Action::Marquee => "Marquee Select: drag a box to multi-select (M)",
             Action::Tool(Tool::Rect) => "Rectangle",
             Action::Tool(Tool::Ellipse) => "Ellipse",
             Action::Tool(Tool::Arrow) => "Arrow",
@@ -195,23 +199,12 @@ pub const CAPTURE_TOOLBAR: &[&[Action]] = &[
 pub const CAPTURE_FOR_EDITOR_TOOLBAR: &[&[Action]] =
     &[&TOOLS, &[Action::Undo, Action::Redo], &[Action::Scrolling, Action::ToText, FINISH[0], FINISH[1], FINISH[2]]];
 
-const EDITOR_TOOLS: [Action; Tool::ALL.len() + 1] = [
-    Action::Select,
-    Action::Tool(Tool::Rect),
-    Action::Tool(Tool::Ellipse),
-    Action::Tool(Tool::Arrow),
-    Action::Tool(Tool::Pen),
-    Action::Tool(Tool::Highlighter),
-    Action::Tool(Tool::Counter),
-    Action::Tool(Tool::Redact),
-    Action::Tool(Tool::Spotlight),
-    Action::Tool(Tool::Text),
-];
-/// Composition Editor toolbar: `AddImage` at the far left, followed by `OpenFile`,
-/// then the dedicated Select tool and all annotation tools, Undo, Redo, ToText, Save, Cancel, and Done (Copy).
+/// Composition Editor toolbar: `AddImage` & `OpenFile` | `Pointer (V)` & `Marquee (M)` |
+/// all annotation tools | `Undo` & `Redo` | `ToText`, `Save`, `Cancel`, and `Done` (Copy).
 pub const EDITOR_TOOLBAR: &[&[Action]] = &[
     &[Action::AddImage, Action::OpenFile],
-    &EDITOR_TOOLS,
+    &[Action::Pointer, Action::Marquee],
+    &TOOLS,
     &[Action::Undo, Action::Redo],
     &[Action::ToText, FINISH[0], FINISH[1], FINISH[2]],
 ];
@@ -501,7 +494,8 @@ pub fn toolbar(
         }
         for &action in *group {
             let (active, enabled) = match action {
-                Action::Select => (editor.select_mode(), true),
+                Action::Pointer => (editor.tool().is_none() && !editor.select_mode(), true),
+                Action::Marquee => (editor.select_mode(), true),
                 Action::Tool(tool) => (editor.tool() == Some(tool), true),
                 Action::Undo => (false, editor.can_undo()),
                 Action::Redo => (false, editor.can_redo()),

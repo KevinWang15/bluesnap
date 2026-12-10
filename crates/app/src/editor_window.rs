@@ -24,7 +24,7 @@ use crate::toast::{self, Toast};
 
 /// Extra window chrome around the initial canvas (toolbar + workspace margins).
 const CHROME: (f32, f32) = (96.0, 148.0);
-const MIN_WIN: (f32, f32) = (680.0, 460.0);
+const MIN_WIN: (f32, f32) = (736.0, 460.0);
 const DEFAULT_EMPTY_CANVAS: (u32, u32) = (1200, 800);
 const CASCADE_STEP: f32 = 28.0;
 

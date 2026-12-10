@@ -522,7 +522,8 @@ impl CanvasView {
                 let owner = bluesnap_platform::window_ref(window).ok();
                 cx.defer(move |cx| crate::editor_window::prompt_open_file(false, target, owner, cx));
             }
-            Action::Select => self.editor.toggle_select_mode(),
+            Action::Pointer => self.editor.activate_pointer(),
+            Action::Marquee => self.editor.toggle_select_mode(),
             Action::Tool(tool) => self.editor.toggle_tool(tool),
             Action::Undo => {
                 self.editor.undo();
@@ -1560,6 +1561,9 @@ impl CanvasView {
             }
             "x" if cmd && !editing && !self.is_capture() => self.cut_selection(window, cx),
             "v" if !cmd && !alt && !shift && !editing && !self.is_capture() => {
+                self.editor.activate_pointer();
+            }
+            "m" if !cmd && !alt && !shift && !editing && !self.is_capture() => {
                 self.editor.toggle_select_mode();
             }
             "n" if cmd && !self.is_capture() => {
