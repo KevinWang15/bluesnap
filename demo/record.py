@@ -54,6 +54,8 @@ def private_display():
             break
         time.sleep(0.1)
     os.environ["DISPLAY"] = f":{n}"
+    os.environ.pop("WAYLAND_DISPLAY", None)
+    os.environ["XDG_SESSION_TYPE"] = "x11"
     lavapipe = Path("/usr/share/vulkan/icd.d/lvp_icd.json")
     if lavapipe.exists():
         os.environ.setdefault("VK_ICD_FILENAMES", str(lavapipe))
@@ -297,6 +299,38 @@ class Rec:
             self.goto(p, ms // (len(path or []) + 1))
         run("xdotool", "mouseup", "1")
         self.frame(160)
+
+    def shift_drag(self, a, b, ms=700, path=None):
+        """Like `drag`, while holding Shift (for marquee selection or constrained strokes)."""
+        self.focus_window()
+        self.goto(a)
+        run("xdotool", "keydown", "Shift_L")
+        try:
+            run("xdotool", "mousedown", "1")
+            self.frame(80)
+            for p in (path or []) + [b]:
+                self.goto(p, ms // (len(path or []) + 1))
+            run("xdotool", "mouseup", "1")
+        finally:
+            run("xdotool", "keyup", "Shift_L")
+        self.frame(180)
+
+    def scroll(self, p, ticks=6, button="5", per_tick=90):
+        """Moves to `p` and sends mouse-wheel clicks (`5` down, `4` up)."""
+        self.goto(p, 350)
+        for _ in range(ticks):
+            run("xdotool", "click", str(button))
+            self.frame(per_tick)
+
+    def resize_move_window(self, win, x, y, w, h):
+        """Resizes and moves an X11 window (no WM in Xvfb) and refreshes `self.win`."""
+        run("xdotool", "windowmove", "--sync", win.id, str(int(x)), str(int(y)))
+        run("xdotool", "windowsize", "--sync", win.id, str(int(w)), str(int(h)))
+        time.sleep(0.35)
+        updated = window_info(win.id)
+        if self.win.id == win.id:
+            self.switch_window(updated)
+        return updated
 
     def focus_window(self):
         """Keyboard focus to `win` (there's no window manager to activate it)."""

@@ -139,13 +139,18 @@ def text_styles(layout):
         rec.click((head[0] + 760, head[1] + dy))
         rec.type(words, 90)
         rec.key("Escape", 300)
+        # Toggle tool off then on so the next style change applies to the next label, not this one.
+        rec.press("Tool(Text)", ms=250)
+        rec.press("Tool(Text)", ms=250)
         rec.press("style:text-style")
         rec.pause(600)
     rec.press("menu:MonospacedBoxed")
     rec.cursor("cross")
     rec.click((head[0] + 330, head[1] + 4))
     rec.type("v2.4.0", 90)
-    rec.key("Escape", 1500)
+    rec.key("Escape", 300)
+    rec.press("Tool(Text)", ms=250)
+    rec.pause(1400)
     rec.save()
     app.close()
 
@@ -160,10 +165,10 @@ def highlighter(layout):
     sub = layout.spots["docs:bar0"]
     # The subtitle line, straight.
     y = sub[1] - 160
-    subprocess.run(["xdotool", "keydown", "shift"], check=True)
-    rec.drag((desktop.DOCS[0] + 50, y), (desktop.DOCS[0] + 640, y + 8), 900)
-    subprocess.run(["xdotool", "keyup", "shift"], check=True)
+    rec.shift_drag((desktop.DOCS[0] + 50, y), (desktop.DOCS[0] + 640, y + 8), 900)
     rec.caption("…or freehand, with a chisel tip")
+    rec.press("Tool(Highlighter)", ms=250)
+    rec.press("Tool(Highlighter)", ms=250)
     rec.press("style:size:Large")
     rec.cursor("cross")
     x0 = desktop.DOCS[0] + 520
@@ -193,6 +198,49 @@ def counter(layout):
     app.close()
 
 
+def spotlight(layout):
+    app, rec = scene("spotlight", layout)
+    pick(rec, desktop.CHAT, "Spotlight dims everything outside your focus")
+    card = layout.spots["line:Use the company card: 4539 1488 0343 6467,"]
+    standup = layout.spots["line:Standup moved to 10:30. Call me if"]
+    phone = layout.spots["line:anything breaks: (415) 555-0198"]
+    priya = layout.spots["msg:Priya Raman:10:07"]
+    rec.press("Tool(Spotlight)")
+    rec.cursor("cross")
+    rec.drag((card[0] - 18, card[1] - 12), (card[0] + card[2] + 22, card[1] + 84), 750)
+    rec.pause(450)
+
+    rec.caption("Add more spotlight areas to highlight multiple details")
+    right2 = max(standup[0] + standup[2], phone[0] + phone[2]) + 22
+    rec.drag((priya[0] - 16, priya[1] - 10), (right2, phone[1] + 44), 750)
+    rec.pause(450)
+
+    rec.caption("Adjust the dim darkness live")
+    sx, sy, sw, sh = rec.rect("style:slider")
+    rec.cursor("arrow")
+    rec.drag((sx + sw * 0.48, sy + sh / 2), (sx + sw * 0.88, sy + sh / 2), 700)
+    rec.pause(350)
+    rec.drag((sx + sw * 0.88, sy + sh / 2), (sx + sw * 0.62, sy + sh / 2), 600)
+    rec.pause(350)
+
+    rec.caption("Arrows and labels stay bright on top")
+    rec.press("Tool(Arrow)")
+    rec.press("style:arrow-style:Curved")
+    rec.cursor("cross")
+    rec.drag((card[0] + card[2] + 70, card[1] - 90), (card[0] + card[2] + 28, card[1] + 10), 700)
+    rec.press("Tool(Text)")
+    rec.press("style:text-style")
+    rec.press("menu:RoundedBoxed")
+    rec.cursor("cross")
+    rec.click((card[0] + card[2] - 110, card[1] - 135), 400)
+    rec.type("Review this", 80)
+    rec.key("Escape", 300)
+    rec.press("Tool(Text)", ms=300)
+    rec.pause(1500)
+    rec.save()
+    app.close()
+
+
 def redact(layout):
     app, rec = scene("redact", layout)
     pick(rec, desktop.CHAT)
@@ -202,6 +250,8 @@ def redact(layout):
     pw = layout.spots["line:to Harbor-Lights-2026"]
     rec.drag((pw[0] + 40, pw[1] + 16), (pw[0] + pw[2], pw[1] + 16), 800)
     rec.caption("…or blur an area, as strong as you like")
+    rec.press("Tool(Redact)", ms=250)
+    rec.press("Tool(Redact)", ms=250)
     rec.press("style:area:Rect")
     rec.press("style:effect:Blur")
     rec.cursor("cross")
@@ -211,10 +261,13 @@ def redact(layout):
     rec.cursor("arrow")
     rec.drag((x + w * 0.35, y + h / 2), (x + w * 0.95, y + h / 2), 900)
     rec.caption("…or cover it with a solid block")
+    rec.press("Tool(Redact)", ms=250)
+    rec.press("Tool(Redact)", ms=250)
     rec.press("style:effect:Gray")
     rec.cursor("cross")
     phone = layout.spots["line:anything breaks: (415) 555-0198"]
     rec.drag((phone[0] + 300, phone[1] - 4), (phone[0] + phone[2] + 10, phone[1] + 36), 700)
+    rec.press("Tool(Redact)", ms=250)
     rec.pause(1500)
     rec.save()
     app.close()
@@ -358,17 +411,185 @@ def canvas_background(layout):
     rec.drag((cx + cw, cy + ch), (cx + cw + 90, cy + ch + 140), 700)
     rec.pause(350)
 
-    rec.caption("Right-click the background to pick a color or transparent")
+    rec.caption("Right-click the background to pick a color, type #HEX or set transparent")
     cx, cy, cw, ch = rec.rect("selection", window="editor")
     exposed = (cx + cw - 90, cy + ch - 60)
-    for swatch in ("Soft blue (#DBEAFE)", "Slate (#334155)", "Transparent"):
-        rec.right_click(exposed, 450)
-        rec.pause(350)
-        rec.press(f"bg:{swatch}", window="editor")
-        rec.pause(750)
+    rec.right_click(exposed, 450)
+    rec.pause(350)
+    rec.press("bg:Soft blue (#DBEAFE)", window="editor")
+    rec.pause(700)
 
-    rec.pause(900)
+    rec.right_click(exposed, 450)
+    rec.pause(300)
+    rec.press("bg:hex", window="editor")
+    rec.key("ctrl+a", 150)
+    rec.type("#1E293B", 85)
+    rec.key("Return", 450)
+    rec.pause(700)
+
+    rec.right_click(exposed, 450)
+    rec.pause(300)
+    rec.press("bg:Transparent", window="editor")
+    rec.pause(1100)
     rec.save(crop=(editor.x, editor.y, editor.w, editor.h), width=960)
+    app.close()
+
+
+def backgrounds(layout):
+    app, rec = scene("backgrounds", layout)
+    pick(rec, desktop.CHAT, "Frame captures with Background & Wallpaper in the Editor")
+    rec.press("AddToEditor")
+    editor = app.wait_window(lambda win: "bluesnap editor" in win.name)
+    rec.switch_window(editor)
+    editor = rec.resize_move_window(editor, 140, 70, 2280, 1300)
+    rec.cursor("arrow")
+    rec.pause(500)
+
+    rec.caption("Open the Background sidebar (B) for gradients & wallpapers")
+    rec.press("Background", window="editor")
+    rec.rect("preset:grad_01_azure_lavender", window="bg-panel")
+    rec.pause(450)
+
+    rec.press("preset:grad_01_azure_lavender", window="bg-panel")
+    rec.pause(650)
+    rec.press("preset:grad_06_sunset_peach", window="bg-panel")
+    rec.pause(600)
+    rec.press("toggle-more", window="bg-panel")
+    rec.pause(450)
+    rec.press("preset:grad_13_iridescent_silk", window="bg-panel")
+    rec.pause(650)
+    rec.press("toggle-more", window="bg-panel")
+    rec.pause(350)
+
+    rec.caption("Studio wallpapers & blurred presets, or add your own (+)")
+    rec.press("preset:wall_01_blue_dunes", window="bg-panel")
+    rec.pause(700)
+    rec.press("preset:wall_06_chromatic_glass", window="bg-panel")
+    rec.pause(650)
+    rec.press("preset:blur_01_blue_mist", window="bg-panel")
+    rec.pause(650)
+    rec.press("preset:grad_01_azure_lavender", window="bg-panel")
+    rec.pause(450)
+
+    rec.caption("Adjust Padding, Corners and Shadow live")
+    sbx, sby, sbw, sbh = rec.rect("bg-sidebar", window="editor")
+    # Scroll the sidebar down if sliders sit near/below the bottom edge.
+    _, _, _, _ = rec.rect("slider:Shadow", window="bg-panel")
+    srx, sry, srw, srh = rec.rect("slider:Shadow", window="bg-panel")
+    if sry + srh > sby + sbh - 16:
+        rec.scroll((sbx + sbw * 0.5, sby + sbh * 0.5), ticks=7, button="5", per_tick=80)
+        rec.pause(250)
+
+    px_, py_, pw_, ph_ = rec.rect("slider:Padding", window="bg-panel")
+    rec.drag((px_ + pw_ * 0.35, py_ + ph_ / 2), (px_ + pw_ * 0.78, py_ + ph_ / 2), 700)
+    rec.pause(300)
+    crx, cry, crw, crh = rec.rect("slider:Corners", window="bg-panel")
+    rec.drag((crx + crw * 0.38, cry + crh / 2), (crx + crw * 0.85, cry + crh / 2), 650)
+    rec.pause(300)
+    shx, shy, shw, shh = rec.rect("slider:Shadow", window="bg-panel")
+    rec.drag((shx + shw * 0.45, shy + shh / 2), (shx + shw * 0.92, shy + shh / 2), 650)
+    rec.pause(1400)
+    rec.save(crop=(editor.x, editor.y, editor.w, editor.h), width=1000)
+    app.close()
+
+
+def auto_extend(layout):
+    app, rec = scene("auto-extend", layout)
+    pick(rec, desktop.TERMINAL, "Open a capture and add an annotation")
+    rec.press("AddToEditor")
+    editor = app.wait_window(lambda win: "bluesnap editor" in win.name)
+    rec.switch_window(editor)
+    editor = rec.resize_move_window(editor, 220, 120, 2120, 1180)
+    rec.cursor("arrow")
+    rec.pause(450)
+
+    cx, cy, cw, ch = rec.rect("selection", window="editor")
+    rec.press("Tool(Text)", window="editor")
+    rec.press("style:text-style", window="editor")
+    rec.press("menu:RoundedBoxed", window="editor")
+    rec.cursor("cross")
+    rec.click((cx + cw * 0.72, cy + ch * 0.38), 450)
+    rec.type("All tests pass!", 80)
+    rec.key("Escape", 350)
+
+    rec.caption("Drag any element past the edge — the canvas auto-extends live")
+    sx, sy, sw, sh = rec.rect("selected", window="editor")
+    rec.press("Pointer", window="editor")
+    rec.cursor("arrow")
+    target = (cx + cw + 190, cy + ch + 90)
+    rec.drag((sx + sw * 0.5, sy + sh * 0.5), target, 950)
+    rec.pause(700)
+
+    rec.caption("Connect it with an arrow — then drag bounds back manually if you want")
+    sx, sy, sw, sh = rec.rect("selected", window="editor")
+    rec.press("Tool(Arrow)", window="editor")
+    rec.press("style:arrow-style:Curved", window="editor")
+    rec.cursor("cross")
+    rec.drag((sx - 12, sy + sh * 0.5), (cx + cw * 0.36, cy + ch * 0.85), 750)
+    rec.pause(500)
+
+    rec.press("Pointer", window="editor")
+    rec.cursor("arrow")
+    rec.key("Escape", 250)
+    cx2, cy2, cw2, ch2 = rec.rect("selection", window="editor")
+    rec.drag((cx2 + cw2, cy2 + ch2 * 0.5), (cx2 + cw2 - 140, cy2 + ch2 * 0.5), 700)
+    rec.pause(600)
+    rec.key("ctrl+z", 650)
+    rec.pause(1200)
+    rec.save(crop=(editor.x, editor.y, editor.w, editor.h), width=960)
+    app.close()
+
+
+def multi_select(layout):
+    app, rec = scene("multi-select", layout)
+    pick(rec, desktop.DOCS, "Multi-select, Cut & multiple Editor windows")
+    rec.press("AddToEditor")
+    editor1 = app.wait_window(lambda win: "bluesnap editor" in win.name)
+    rec.switch_window(editor1)
+    editor1 = rec.resize_move_window(editor1, 40, 50, 1480, 1080)
+    rec.cursor("arrow")
+    rec.pause(450)
+
+    cx, cy, cw, ch = rec.rect("selection", window="editor")
+    rec.press("Tool(Rect)", window="editor")
+    rec.cursor("cross")
+    rec.drag((cx + cw * 0.08, cy + ch * 0.24), (cx + cw * 0.50, cy + ch * 0.44), 550)
+    rec.press("Tool(Arrow)", window="editor")
+    rec.press("style:color:3", window="editor")
+    rec.cursor("cross")
+    rec.drag((cx + cw * 0.72, cy + ch * 0.26), (cx + cw * 0.52, cy + ch * 0.34), 550)
+    rec.press("Tool(Text)", window="editor")
+    rec.press("style:text-style", window="editor")
+    rec.press("menu:RoundedBoxed", window="editor")
+    rec.cursor("cross")
+    rec.click((cx + cw * 0.66, cy + ch * 0.16), 400)
+    rec.type("v0.3", 80)
+    rec.key("Escape", 300)
+    tx, ty, tw, th = rec.rect("selected", window="editor")
+
+    rec.caption("Pointer (V) + Shift-drag to multi-select annotations")
+    rec.press("Pointer", window="editor")
+    rec.cursor("arrow")
+    rec.shift_drag((cx + cw * 0.03, cy + ch * 0.05), (cx + cw * 0.96, cy + ch * 0.54), 850)
+    rec.pause(550)
+
+    rec.caption("Move the selection together, then Cut (Ctrl/Cmd+X)")
+    rec.drag((tx + tw * 0.5, ty + th * 0.5), (tx + tw * 0.5, ty + th * 0.5 + ch * 0.34), 750)
+    rec.pause(550)
+    rec.press("style:selection:cut", window="editor")
+    rec.pause(600)
+
+    rec.caption("Open a second Editor window (Ctrl/Cmd+N) and paste")
+    known_ids = {app.overlay.id, editor1.id}
+    rec.key("ctrl+n", 400)
+    editor2 = app.wait_window(lambda win: "bluesnap editor" in win.name and win.id not in known_ids)
+    rec.switch_window(editor2)
+    editor2 = rec.resize_move_window(editor2, 1040, 270, 1480, 1080)
+    rec.cursor("arrow")
+    rec.pause(450)
+    rec.key("ctrl+v", 700)
+    rec.pause(1500)
+    rec.save(crop=(0, 0, desktop.W, desktop.H), width=1000)
     app.close()
 
 
@@ -430,11 +651,15 @@ ALL = {
     "text-styles": text_styles,
     "highlighter": highlighter,
     "counter": counter,
+    "spotlight": spotlight,
     "redact": redact,
     "auto-redact": auto_redact,
     "scrolling": scrolling,
     "to-text": to_text,
     "composition-editor": composition_editor,
+    "backgrounds": backgrounds,
     "canvas-background": canvas_background,
+    "auto-extend": auto_extend,
     "copy-paste": copy_paste,
+    "multi-select": multi_select,
 }

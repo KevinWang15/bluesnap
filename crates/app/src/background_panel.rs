@@ -2,7 +2,9 @@
 //! wallpapers, blurred variants, custom image import, plain color swatches,
 //! and live Padding / Corners / Shadow controls.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Context as _;
@@ -13,8 +15,8 @@ use bluesnap_core::{
 use gpui::{
     AnyElement, AnyView, App, AppContext, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ObjectFit, ParentElement, Render, RenderImage, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::FluentBuilder, px, rgb, rgba, svg,
-    white,
+    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, prelude::FluentBuilder, px, rgb, rgba,
+    svg, white,
 };
 
 use crate::canvas_view::CanvasView;
@@ -283,11 +285,38 @@ fn section_header(title: &'static str) -> Div {
         .child(title)
 }
 
+type DemoBounds = Rc<RefCell<Vec<(String, crate::demo::Bounds)>>>;
+
+fn demo_probe(slot: &Option<DemoBounds>, name: impl Into<String>) -> Option<AnyElement> {
+    let slot = slot.as_ref()?.clone();
+    let name = name.into();
+    Some(
+        canvas(
+            move |bounds, _, _| {
+                slot.borrow_mut().push((
+                    name.clone(),
+                    (
+                        f32::from(bounds.origin.x),
+                        f32::from(bounds.origin.y),
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height),
+                    ),
+                ));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element(),
+    )
+}
+
 fn swatch_tile(
     id: &'static str,
     label: &'static str,
     thumb: Option<Arc<RenderImage>>,
     active: bool,
+    demo: &Option<DemoBounds>,
     cx: &mut Context<CanvasView>,
     on_click: impl Fn(&mut CanvasView, &mut Window, &mut Context<CanvasView>) + 'static,
 ) -> Stateful<Div> {
@@ -306,6 +335,9 @@ fn swatch_tile(
     if let Some(image) = thumb {
         tile = tile.child(img(image).size_full().object_fit(ObjectFit::Cover).rounded(px(6.0)));
     }
+    if let Some(probe) = demo_probe(demo, format!("preset:{id}")) {
+        tile = tile.child(probe);
+    }
     tile.on_mouse_down(
         MouseButton::Left,
         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -318,7 +350,9 @@ fn swatch_tile(
 
 fn plain_dot(
     swatch: PlainSwatch,
+    index: usize,
     active: bool,
+    demo: &Option<DemoBounds>,
     cx: &mut Context<CanvasView>,
 ) -> Stateful<Div> {
     let (id, label): (&'static str, &'static str) = match swatch {
@@ -329,6 +363,7 @@ fn plain_dot(
     let mut dot = div()
         .id(id)
         .tooltip(tooltip(label))
+        .relative()
         .flex_none()
         .size(px(COLOR_DOT))
         .rounded_full()
@@ -409,6 +444,9 @@ fn plain_dot(
                 );
         }
     }
+    if let Some(probe) = demo_probe(demo, format!("plain:{index}")) {
+        dot = dot.child(probe);
+    }
     dot
 }
 
@@ -418,6 +456,7 @@ fn slider_control(
     value_text: String,
     normalized: f32,
     panel_left: f32,
+    demo: &Option<DemoBounds>,
     cx: &mut Context<CanvasView>,
 ) -> Div {
     let track = INNER_W - 2.0 * SLIDER_INSET;
@@ -433,6 +472,37 @@ fn slider_control(
             .rounded(px(2.0))
             .bg(color)
     };
+    let mut track_el = div()
+        .id(label)
+        .relative()
+        .w(px(INNER_W))
+        .h(px(SLIDER_H))
+        .cursor_pointer()
+        .child(bar(SLIDER_INSET, track, rgb(0xE5E7EB).into()))
+        .child(bar(SLIDER_INSET, at - SLIDER_INSET, blue))
+        .child(
+            div()
+                .absolute()
+                .left(px(at - SLIDER_THUMB / 2.0))
+                .top(px((SLIDER_H - SLIDER_THUMB) / 2.0))
+                .size(px(SLIDER_THUMB))
+                .rounded_full()
+                .bg(white())
+                .border_2()
+                .border_color(blue)
+                .shadow_sm(),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.press_bg_slider(which, panel_left, ev.position.x);
+                cx.notify();
+            }),
+        );
+    if let Some(probe) = demo_probe(demo, format!("slider:{label}")) {
+        track_el = track_el.child(probe);
+    }
     div()
         .w_full()
         .flex()
@@ -449,36 +519,7 @@ fn slider_control(
                 .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(0x4B5563)).child(label))
                 .child(div().text_color(rgb(0x6B7280)).child(value_text)),
         )
-        .child(
-            div()
-                .id(label)
-                .relative()
-                .w(px(INNER_W))
-                .h(px(SLIDER_H))
-                .cursor_pointer()
-                .child(bar(SLIDER_INSET, track, rgb(0xE5E7EB).into()))
-                .child(bar(SLIDER_INSET, at - SLIDER_INSET, blue))
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(at - SLIDER_THUMB / 2.0))
-                        .top(px((SLIDER_H - SLIDER_THUMB) / 2.0))
-                        .size(px(SLIDER_THUMB))
-                        .rounded_full()
-                        .bg(white())
-                        .border_2()
-                        .border_color(blue)
-                        .shadow_sm(),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.press_bg_slider(which, panel_left, ev.position.x);
-                        cx.notify();
-                    }),
-                ),
-        )
+        .child(track_el)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -501,38 +542,42 @@ pub fn render(
         .filter(|img| img.preset_id.is_none())
         .and_then(|img| thumbs.ensure_custom(&img.asset, window));
     let is_none = style.is_plain() && current_bg == Color::rgb(0xFFFFFF);
+    let demo = crate::demo::enabled().then(|| Rc::new(RefCell::new(Vec::new())));
 
     let mut content = div().w_full().flex().flex_col().gap(px(12.0));
 
     // 1. "None" reset pill at top
-    content = content.child(
-        div()
-            .id("bg-none")
-            .tooltip(tooltip("Remove background framing and reset to plain canvas"))
-            .w_full()
-            .h(px(30.0))
-            .rounded(px(7.0))
-            .bg(if is_none { rgb(0xE6F0FF) } else { rgb(0xEEF0F4) })
-            .border_1()
-            .border_color(if is_none { hsla(THEME_BLUE) } else { rgba(0x0000_0010).into() })
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if is_none { hsla(THEME_BLUE) } else { rgb(0x262626).into() })
-            .cursor_pointer()
-            .when(!is_none, |d| d.hover(|s| s.bg(rgb(0xE2E6EC))))
-            .child("None")
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.editor_mut().clear_background_style();
-                    cx.notify();
-                }),
-            ),
-    );
+    let mut none_pill = div()
+        .id("bg-none")
+        .tooltip(tooltip("Remove background framing and reset to plain canvas"))
+        .relative()
+        .w_full()
+        .h(px(30.0))
+        .rounded(px(7.0))
+        .bg(if is_none { rgb(0xE6F0FF) } else { rgb(0xEEF0F4) })
+        .border_1()
+        .border_color(if is_none { hsla(THEME_BLUE) } else { rgba(0x0000_0010).into() })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if is_none { hsla(THEME_BLUE) } else { rgb(0x262626).into() })
+        .cursor_pointer()
+        .when(!is_none, |d| d.hover(|s| s.bg(rgb(0xE2E6EC))))
+        .child("None")
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.editor_mut().clear_background_style();
+                cx.notify();
+            }),
+        );
+    if let Some(probe) = demo_probe(&demo, "none") {
+        none_pill = none_pill.child(probe);
+    }
+    content = content.child(none_pill);
 
     // 2. Gradients section (5-column grid + Show more / Show less)
     let gradients: Vec<(usize, &Preset)> = PRESETS
@@ -542,35 +587,38 @@ pub fn render(
         .collect();
     let visible_grads = if show_all_gradients { gradients.len() } else { COLLAPSED_GRADIENTS.min(gradients.len()) };
 
+    let mut toggle_more = div()
+        .id("bg-toggle-more")
+        .relative()
+        .px(px(4.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(0x6B7280))
+        .cursor_pointer()
+        .hover(|s| s.text_color(hsla(THEME_BLUE)).bg(rgba(0x1677_FF12)))
+        .child(if show_all_gradients { "Show less ▴" } else { "Show more ▾" })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.toggle_more_gradients();
+                cx.notify();
+            }),
+        );
+    if let Some(probe) = demo_probe(&demo, "toggle-more") {
+        toggle_more = toggle_more.child(probe);
+    }
     let mut grad_section = div().w_full().flex().flex_col().gap(px(7.0)).child(
-        section_header("Gradients").child(
-            div()
-                .id("bg-toggle-more")
-                .px(px(4.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0x6B7280))
-                .cursor_pointer()
-                .hover(|s| s.text_color(hsla(THEME_BLUE)).bg(rgba(0x1677_FF12)))
-                .child(if show_all_gradients { "Show less ▴" } else { "Show more ▾" })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_more_gradients();
-                        cx.notify();
-                    }),
-                ),
-        ),
+        section_header("Gradients").child(toggle_more),
     );
     for chunk in gradients[..visible_grads].chunks(SWATCH_COLS) {
         let mut row = div().flex().flex_row().gap(px(SWATCH_GAP));
         for &(idx, preset) in chunk {
             let active = active_preset == Some(preset.id);
             let id = preset.id;
-            row = row.child(swatch_tile(id, preset.label, thumbs.preset(idx), active, cx, move |this, _, _| {
+            row = row.child(swatch_tile(id, preset.label, thumbs.preset(idx), active, &demo, cx, move |this, _, _| {
                 this.choose_background_preset(id);
             }));
         }
@@ -589,7 +637,7 @@ pub fn render(
         .map(|(idx, preset)| {
             let active = active_preset == Some(preset.id);
             let id = preset.id;
-            swatch_tile(id, preset.label, thumbs.preset(idx), active, cx, move |this, _, _| {
+            swatch_tile(id, preset.label, thumbs.preset(idx), active, &demo, cx, move |this, _, _| {
                 this.choose_background_preset(id);
             })
             .into_any_element()
@@ -597,7 +645,7 @@ pub fn render(
         .collect();
     if let Some(custom_img) = custom_thumb {
         wall_items.push(
-            swatch_tile("bg-custom-active", "Custom wallpaper", Some(custom_img), true, cx, |_, _, _| {})
+            swatch_tile("bg-custom-active", "Custom wallpaper", Some(custom_img), true, &demo, cx, |_, _, _| {})
                 .into_any_element(),
         );
     }
@@ -655,7 +703,7 @@ pub fn render(
         for &(idx, preset) in chunk {
             let active = active_preset == Some(preset.id);
             let id = preset.id;
-            row = row.child(swatch_tile(id, preset.label, thumbs.preset(idx), active, cx, move |this, _, _| {
+            row = row.child(swatch_tile(id, preset.label, thumbs.preset(idx), active, &demo, cx, move |this, _, _| {
                 this.choose_background_preset(id);
             }));
         }
@@ -665,6 +713,7 @@ pub fn render(
 
     // 5. Plain color section (2 rows of 8 circular swatches)
     let mut plain_section = div().w_full().flex().flex_col().gap(px(7.0)).child(section_header("Plain color"));
+    let mut plain_idx = 0usize;
     for chunk in PLAIN_SWATCHES.chunks(COLOR_COLS) {
         let mut row = div().w_full().flex().flex_row().items_center().justify_between();
         for &swatch in chunk {
@@ -675,7 +724,8 @@ pub fn render(
                     PlainSwatch::Transparent => current_bg.is_transparent(),
                     PlainSwatch::Custom => false,
                 };
-            row = row.child(plain_dot(swatch, active, cx));
+            row = row.child(plain_dot(swatch, plain_idx, active, &demo, cx));
+            plain_idx += 1;
         }
         plain_section = plain_section.child(row);
     }
@@ -696,6 +746,7 @@ pub fn render(
             format!("{} px", style.padding.round() as u32),
             style.padding / MAX_BACKDROP_PADDING,
             left,
+            &demo,
             cx,
         ))
         .child(slider_control(
@@ -704,6 +755,7 @@ pub fn render(
             format!("{} px", style.corner_radius.round() as u32),
             style.corner_radius / MAX_CARD_RADIUS,
             left,
+            &demo,
             cx,
         ))
         .child(slider_control(
@@ -712,11 +764,12 @@ pub fn render(
             format!("{}%", (style.shadow * 100.0).round() as u32),
             style.shadow,
             left,
+            &demo,
             cx,
         ));
     content = content.child(sliders);
 
-    div()
+    let mut panel = div()
         .id("bg-sidebar")
         .absolute()
         .left(px(left))
@@ -741,8 +794,22 @@ pub fn render(
                 .overflow_y_scroll()
                 .p(px(PANEL_PAD))
                 .child(content),
-        )
-        .into_any_element()
+        );
+    if let Some(slot) = demo {
+        panel = panel.child(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let entries = std::mem::take(&mut *slot.borrow_mut());
+                    crate::demo::report("bg-panel", window.scale_factor(), entries);
+                },
+            )
+            .absolute()
+            .w(px(0.0))
+            .h(px(0.0)),
+        );
+    }
+    panel.into_any_element()
 }
 
 #[cfg(test)]

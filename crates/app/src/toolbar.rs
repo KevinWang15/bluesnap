@@ -872,6 +872,11 @@ pub fn background_menu_swatch(i: usize) -> (f32, f32, f32, f32) {
     (x, y, BG_SWATCH_BTN, BG_SWATCH_BTN)
 }
 
+pub fn background_menu_hex_input() -> (f32, f32, f32, f32) {
+    let (_, h) = background_menu_size();
+    (BORDER + BG_PAD + 16.0 + 6.0, h - BORDER - BG_PAD - 24.0, 88.0, 24.0)
+}
+
 fn color_chip(color: Color, chip_px: f32) -> Div {
     if color.is_transparent() {
         let half = chip_px / 2.0;

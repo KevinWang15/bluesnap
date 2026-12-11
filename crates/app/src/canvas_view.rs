@@ -1037,6 +1037,11 @@ impl CanvasView {
                 let s = toolbar::background_menu_swatch(i);
                 items.push((format!("bg:{label}"), (mx + s.0, my + s.1, s.2, s.3)));
             }
+            let hex = toolbar::background_menu_hex_input();
+            items.push(("bg:hex".into(), (mx + hex.0, my + hex.1, hex.2, hex.3)));
+        }
+        if let Some(sb) = self.sidebar_bounds(window) {
+            items.push(("bg-sidebar".into(), sb));
         }
         let name = if self.is_capture() { "capture" } else { "editor" };
         crate::demo::report(name, window.scale_factor(), items);

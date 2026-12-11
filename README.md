@@ -7,10 +7,12 @@ A fast screenshot tool for Windows and macOS, written in Rust with [GPUI](https:
 | **Pick a window** under the cursor<br>![Picking a window](docs/demo/pick-window.gif) | **Drag a region**, then resize or move it<br>![Selecting a region](docs/demo/select-region.gif) |
 | **Loupe**: magnified pixels, position, size and color<br>![The loupe](docs/demo/loupe.gif) | **Shapes**: rectangle, ellipse, arrows (straight, elbow, curved), pen<br>![Drawing shapes](docs/demo/shapes.gif) |
 | **Text** in seven styles<br>![Text styles](docs/demo/text-styles.gif) | **Highlighter** with a chisel nib<br>![The highlighter](docs/demo/highlighter.gif) |
-| **Counter**: numbered markers<br>![Counter markers](docs/demo/counter.gif) | **Redact** with mosaic, blur or gray<br>![Redacting](docs/demo/redact.gif) |
-| **Auto redact** with AI<br>![Auto redaction](docs/demo/auto-redact.gif) | **Scrolling screenshots**<br>![A scrolling screenshot](docs/demo/scrolling.gif) |
-| **To text**: copy the text in the selection<br>![To text](docs/demo/to-text.gif) | **Composition Editor**: combine captures, resize & reorder layers<br>![Composition Editor](docs/demo/composition-editor.gif) |
-| **Canvas & background**: resize workspace, solid or transparent fill<br>![Canvas and background](docs/demo/canvas-background.gif) | **Copy & paste**: duplicate live annotations, paste images or text<br>![Copy and paste](docs/demo/copy-paste.gif) |
+| **Counter**: numbered markers<br>![Counter markers](docs/demo/counter.gif) | **Spotlight**: dim everything outside one or more focus areas<br>![Spotlight tool](docs/demo/spotlight.gif) |
+| **Redact** with mosaic, blur or gray<br>![Redacting](docs/demo/redact.gif) | **Auto redact** with AI<br>![Auto redaction](docs/demo/auto-redact.gif) |
+| **Scrolling screenshots**<br>![A scrolling screenshot](docs/demo/scrolling.gif) | **To text**: copy the text in the selection<br>![To text](docs/demo/to-text.gif) |
+| **Composition Editor**: combine captures, resize & reorder layers<br>![Composition Editor](docs/demo/composition-editor.gif) | **Backgrounds & wallpapers**: gradients, wallpapers, blur, padding, corners & shadow<br>![Backgrounds and wallpapers](docs/demo/backgrounds.gif) |
+| **Canvas & background**: resize workspace, `#HEX` color or transparent fill<br>![Canvas and background](docs/demo/canvas-background.gif) | **Auto-extending canvas**: drag elements past the edge to expand live<br>![Auto-extending canvas](docs/demo/auto-extend.gif) |
+| **Copy & paste**: duplicate live annotations, paste images or text<br>![Copy and paste](docs/demo/copy-paste.gif) | **Multi-select & multi-window**: `Shift+drag` marquee, Cut & multiple editors<br>![Multi-select and multi-window](docs/demo/multi-select.gif) |
 
 These are recorded from the real app by `demo/record.sh` (see
 [Demo recordings](#demo-recordings)).
@@ -30,10 +32,10 @@ Press the hotkey, then:
   omits the translucent 1 px frame border. Moving or resizing a snapped
   selection turns it back into a rectangular crop.
 - drag the 8 handles to resize the selection, or drag inside it to move it
-- annotate with rectangle, ellipse, arrow, pen, highlighter, counter, redact and
-  text. Click an existing
+- annotate with rectangle, ellipse, arrow, pen, highlighter, counter, redact,
+  spotlight and text. Click an existing
   annotation to select it, then drag it, drag its handles, change its size/color in
-  the style bar, or press Delete. Ctrl/Cmd+Z undoes.
+  the style bar, or press Delete. Ctrl/Cmd+Z undoes and Ctrl/Cmd+Shift+Z (or Ctrl+Y on Windows) redoes.
 - **arrows** come in three styles, picked in the arrow style bar: **straight**,
   **elbow** (horizontal and vertical segments with rounded corners, like an elbow
   connector in a diagram: three segments along the longer side, such as left, up,
@@ -61,6 +63,11 @@ Press the hotkey, then:
   releasing): 1, 2, 3 … or A, B, C …, I, II, III … or a, b, c …, chosen in its
   style bar for the whole sequence. Deleting one renumbers the rest; drag a
   marker to move it. Labels are dark on light colors.
+- the **Spotlight** tool dims everything outside one or more rounded spotlight
+  areas so important details stand out immediately. Drag out as many spotlight
+  regions as you need, adjust the dim darkness live with the slider (`15%–90%`),
+  and draw callout annotations (arrows, text, shapes, counters) on top — they
+  always stay bright and undimmed.
 - the Redact tool's style bar picks how to hide things: paint with a **brush** (a
   ring under the pointer shows its size) or drag an **area**; then **mosaic**,
   **blur** or a solid **gray** block. The slider sets the mosaic block size or
@@ -81,19 +88,31 @@ Press the hotkey, then:
   annotations into the **Composition Editor** — opening a new editor window sized to
   the first image if none is open, or appending into the existing editor session. In
   the editor:
-  - every placed screenshot and every annotation from earlier steps stays live: click
-    any image or shape to move it, resize it with its 8 handles (hold **Shift** on a
-    corner handle to lock an image's aspect ratio), restyle it, reorder it forward or
-    backward, or delete it
-  - drag any edge or corner of the canvas itself to grow or crop the composition
-    workspace (with full undo across canvas resizes, image moves/resizes and shapes),
-    or right-click exposed canvas background to pick a **Background color** (solid
-    swatches, transparent checkerboard, or native OS color picker), saved in `.bs`
+  - every placed screenshot and every annotation from earlier steps stays live: use
+    the unified **Pointer (`V`)** tool to click any image or shape to move it, resize
+    it with its 8 handles (hold **Shift** on a corner handle to lock an image's
+    aspect ratio), restyle it, reorder it forward or backward, or delete it
+  - hold **Shift** and drag with the Pointer tool to marquee-select multiple
+    elements at once (or press **Ctrl/Cmd+A** to select all), then move them
+    together, **Cut (`Ctrl/Cmd+X`)**, or bulk **Delete** with full undo/redo. Press
+    **Ctrl/Cmd+N** (or the global **Ctrl+Alt+E** / **Ctrl+Cmd+E** shortcut) to open
+    multiple simultaneous Editor windows and copy/cut/paste live layers between them
+  - click **Background (`B`)** in the toolbar to open the **Background & Wallpaper**
+    sidebar: frame your capture with 15 curated mesh gradients, 6 studio wallpapers,
+    5 blurred variants, a custom image (`+`), or plain/transparent/custom colors,
+    and tune **Padding**, **Corners**, and **Shadow** live — saved in `.bs`
+  - moving or resizing an element past the edge of the canvas **automatically
+    extends** the workspace live to cover it (with single-step undo), while you can
+    still drag any canvas edge or corner manually to expand or crop. Right-click
+    exposed canvas background to pick a **Background color** (solid swatches, direct
+    editable `#HEX` input, transparent checkerboard, or native OS color picker),
+    saved in `.bs`
   - click **Add image** on the far left of the toolbar to hide the editor temporarily
     and capture another screenshot; **✓** adds that capture straight into the editor
-  - **Ctrl/Cmd+C** copies the selected image or annotation. With nothing selected,
-    it copies the whole canvas. **Ctrl/Cmd+V** pastes an editable BlueSnap annotation,
-    an image from another app, or plain text. **Ctrl/Cmd+Z** removes the pasted layer in one step.
+  - **Ctrl/Cmd+C** copies and **Ctrl/Cmd+X** cuts the selected image(s) or
+    annotation(s). With nothing selected, **Ctrl/Cmd+C** copies the whole canvas.
+    **Ctrl/Cmd+V** pastes editable BlueSnap layers, an image from another app, or
+    plain text. **Ctrl/Cmd+Z** removes the pasted layer in one step.
     Copying an item covered by a redaction gives you the visible, flattened pixels.
   - click **Open** (next to Add image) to load a saved `.bs` composition or image file,
     or double-click any `.bs` file in Explorer / Finder (`bluesnap <file.bs>` opens a
@@ -131,7 +150,7 @@ Login** on macOS (`~/Library/LaunchAgents/com.kevinwang15.bluesnap.plist`), star
 bluesnap when you log in. It's off by default. If the app has been moved, the entry
 is pointed at the new location the next time it runs.
 
-Default hotkey: **Ctrl+Alt+A** on Windows, **Ctrl+Cmd+A** on macOS. Use **Edit Settings…** to change the shortcut or the default save folder.
+Default hotkeys: **Ctrl+Alt+A** (Windows) / **Ctrl+Cmd+A** (macOS) to capture, and **Ctrl+Alt+E** / **Ctrl+Cmd+E** to open a new Editor window. If a shortcut is already taken on startup, bluesnap opens an interactive **Shortcut Setup** dialog where you can record a replacement, pick a suggested alternative, or retry right away. Use **Edit Settings…** to change shortcuts or the default save folder anytime.
 Click the shortcut and press the new combination to activate it immediately. Esc cancels recording. The folder takes effect on save.
 Both settings are stored in `config.toml`, created on first run in the OS config directory
 (`%APPDATA%\bluesnap\` on Windows, `~/Library/Application Support/bluesnap/` on macOS).
