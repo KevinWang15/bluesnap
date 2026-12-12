@@ -29,20 +29,50 @@ pub(super) enum Quality {
     Full,
 }
 
-pub fn ffmpeg() -> Result<Command> {
+/// Only resolve FFmpeg when a recording operation needs it. Do not cache
+/// misses: a user can install it while the tray app is running.
+pub(super) fn ffmpeg_path() -> Option<PathBuf> {
     let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-    let exe = if let Some(path) = std::env::var_os("BLUESNAP_FFMPEG") {
-        PathBuf::from(path)
-    } else {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let sidecar = std::env::current_exe()?.with_file_name(name);
-        let extra = if cfg!(target_os = "macos") { &["/opt/homebrew/bin", "/usr/local/bin"][..] } else { &[] };
-        std::iter::once(sidecar)
-            .chain(extra.iter().map(|p| Path::new(p).join(name)))
-            .chain(std::env::split_paths(&path).filter(|p| p.is_absolute()).map(|p| p.join(name)))
-            .find(|p| p.is_file())
-            .context("Install FFmpeg with libx264 to record MP4 or GIF. Put it on PATH or set BLUESNAP_FFMPEG to the executable, then restart BlueSnap.")?
+    let sidecar = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    // The tray app may have inherited PATH before WinGet or Homebrew ran.
+    #[cfg(windows)]
+    let extra = [
+        dirs::data_local_dir().map(|p| p.join("Microsoft/WinGet/Links")),
+        std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("WinGet/Links")),
+    ]
+    .into_iter()
+    .flatten();
+    #[cfg(target_os = "macos")]
+    let extra = ["/opt/homebrew/bin", "/usr/local/bin"].into_iter().map(PathBuf::from);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let extra = std::iter::empty();
+    let dirs = sidecar.into_iter().chain(extra).chain(std::env::split_paths(&path));
+    find_ffmpeg(std::env::var_os("BLUESNAP_FFMPEG").map(PathBuf::from), dirs, name)
+}
+
+fn find_ffmpeg(custom: Option<PathBuf>, dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
+    let usable = |path: &PathBuf| {
+        let Ok(meta) = path.metadata() else { return false };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+        meta.is_file()
     };
+    // An explicit override is authoritative, including when it is broken.
+    if let Some(file) = custom {
+        return Some(file).filter(usable);
+    }
+    dirs.into_iter().filter(|p| p.is_absolute()).map(|p| p.join(name)).find(usable)
+}
+
+pub fn ffmpeg() -> Result<Command> {
+    let exe =
+        ffmpeg_path().context("FFmpeg is unavailable. See the FFmpeg installation guide in the BlueSnap README.")?;
     let mut command = Command::new(exe);
     #[cfg(windows)]
     {
@@ -412,6 +442,26 @@ fn with_extension(path: PathBuf, format: Format) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffmpeg_can_be_installed_between_checks_and_an_override_never_falls_back() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let binary = folder.path().join("ffmpeg");
+        let lookup = |custom| find_ffmpeg(custom, [folder.path().to_owned()], "ffmpeg");
+        assert!(lookup(None).is_none());
+        std::fs::write(&binary, b"test")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(lookup(None).is_none());
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))?;
+        }
+        assert_eq!(lookup(None).as_ref(), Some(&binary));
+        assert_eq!(find_ffmpeg(Some(binary), [], "ffmpeg"), lookup(None));
+        assert!(lookup(Some(folder.path().to_owned())).is_none());
+        assert!(lookup(Some(folder.path().join("missing"))).is_none());
+        Ok(())
+    }
 
     #[test]
     fn full_quality_is_the_default_for_every_clip() {

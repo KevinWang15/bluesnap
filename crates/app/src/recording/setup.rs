@@ -2,10 +2,11 @@
 //! panels are transient, so resizing and switching back keep the same region.
 use bluesnap_core::{Editor, Rect};
 use gpui::prelude::*;
-use gpui::{App, Context, Div, FontWeight, MouseButton, Stateful, Window, div, px, rgb, rgba, white};
+use gpui::{App, ClipboardItem, Context, Div, FontWeight, MouseButton, Stateful, Window, div, px, rgb, rgba, white};
 
 use super::widgets::{self, icon as glyph, row};
 use super::{AudioSource, CameraShape, Click, Cursor, Options, Position, Target, controls, media};
+use crate::output::Finish;
 use crate::theme::{BLUE, DANGER, INK, LINE, LINK, MUTED, SELECTED, SOFT};
 use crate::{AppState, canvas_view::CanvasView, toolbar};
 
@@ -44,39 +45,40 @@ fn bar_size(viewport: f32) -> (f32, f32) {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Menu {
+enum Panel {
     Camera,
     Pointer,
     Keys,
     Settings,
+    TooSmall,
+    Install,
+    StillMissing,
+    Ready,
 }
 
 pub(crate) struct Setup {
-    menu: Option<Menu>,
+    panel: Option<Panel>,
     options: Options,
-    error: Option<String>,
 }
 
 impl Setup {
     pub fn new(cx: &App) -> Self {
-        Self { menu: None, options: cx.global::<AppState>().recorder.options, error: None }
+        Self { panel: None, options: cx.global::<AppState>().recorder.options }
     }
 
     pub fn dismiss(&mut self) -> bool {
-        let open = self.menu.is_some() || self.error.is_some();
-        self.menu = None;
-        self.error = None;
-        open
+        self.panel.take().is_some()
     }
 
     pub fn start(&mut self, target: Target, cx: &mut Context<CanvasView>) -> bool {
-        self.dismiss();
-        if target.rect.width < 2 || target.rect.height < 2 {
-            self.error = Some("Select an area of at least 2 × 2 pixels.".into());
-        } else if let Err(e) = media::ffmpeg() {
-            self.error = Some(format!("{e:#}"));
-        }
-        if self.error.is_some() {
+        self.panel = if target.rect.width < 2 || target.rect.height < 2 {
+            Some(Panel::TooSmall)
+        } else if media::ffmpeg_path().is_none() {
+            Some(Panel::Install)
+        } else {
+            None
+        };
+        if self.panel.is_some() {
             cx.notify();
             return false;
         }
@@ -90,10 +92,15 @@ impl Setup {
         true
     }
 
-    fn panel(&self, menu: Menu, window_source: bool, cx: &mut Context<CanvasView>) -> Div {
+    fn panel_content(&self, panel: Panel, window_source: bool, cx: &mut Context<CanvasView>) -> Div {
         let o = self.options;
-        match menu {
-            Menu::Camera => group()
+        match panel {
+            Panel::TooSmall => div().text_color(rgb(DANGER)).child("Select an area of at least 2 × 2 pixels."),
+            Panel::Install | Panel::StillMissing => installation_help(panel == Panel::StillMissing, cx),
+            Panel::Ready => group()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("FFmpeg is ready"))
+                .child(note("Click Record or press Enter to start.")),
+            Panel::Camera => group()
                 .child(choice(
                     "Camera",
                     o.camera,
@@ -122,7 +129,7 @@ impl Setup {
                 } else {
                     "Use the default camera for a picture-in-picture overlay."
                 })),
-            Menu::Keys => group()
+            Panel::Keys => group()
                 .when(o.camera != CameraShape::Full, |d| {
                     d.child(choice("Show shortcuts", o.shortcuts, TOGGLE, |o, v| o.shortcuts = v, cx))
                 })
@@ -140,7 +147,7 @@ impl Setup {
                 } else {
                     "Shortcuts appear in the video across apps. Ordinary typing stays hidden."
                 })),
-            Menu::Pointer => group()
+            Panel::Pointer => group()
                 .child(choice(
                     "Pointer",
                     o.cursor,
@@ -174,7 +181,7 @@ impl Setup {
                     ))
                     .child(choice("Animate clicks", o.animate, TOGGLE, |o, v| o.animate = v, cx))
                 }),
-            Menu::Settings => group()
+            Panel::Settings => group()
                 .child(choice(
                     "Countdown",
                     o.countdown,
@@ -230,8 +237,8 @@ impl Setup {
         let Rect { x, y, w: width, h: bar_height } = Self::toolbar_bounds(rect, window);
         let narrow = bar_height > SINGLE_ROW;
         let menu = |kind, label, icon, enabled, cx: &Context<CanvasView>| {
-            let active = self.menu == Some(kind) || enabled;
-            let arrow = kind == Menu::Keys;
+            let active = self.panel == Some(kind) || enabled;
+            let arrow = kind == Panel::Keys;
             button(label, active && !arrow)
                 .w(px(if arrow { ARROW } else { BUTTON }))
                 .child(glyph(icon, if arrow { 14. } else { 19. }, if active { BLUE } else { INK }))
@@ -240,8 +247,7 @@ impl Setup {
                     cx.listener(move |v, _, _, cx| {
                         cx.stop_propagation();
                         if let Some(rec) = &mut v.recording {
-                            rec.error = None;
-                            rec.menu = (rec.menu != Some(kind)).then_some(kind);
+                            rec.panel = (rec.panel != Some(kind)).then_some(kind);
                         }
                         cx.notify();
                     }),
@@ -298,20 +304,20 @@ impl Setup {
             .child(audio(AudioSource::Mic, cx))
             .child(audio(AudioSource::Computer, cx))
             .child(menu(
-                Menu::Camera,
+                Panel::Camera,
                 "Camera",
                 if o.camera == CameraShape::Off { "icons/webcam-off.svg" } else { "icons/webcam.svg" },
                 o.camera != CameraShape::Off,
                 cx,
             ))
             .child(menu(
-                Menu::Pointer,
+                Panel::Pointer,
                 "Pointer and clicks",
                 "icons/clicks.svg",
                 o.cursor != Cursor::Normal || o.smooth || o.zoom || o.click != Click::Off,
                 cx,
             ))
-            .child(menu(Menu::Settings, "Recording options", "icons/adjust.svg", false, cx));
+            .child(menu(Panel::Settings, "Recording options", "icons/adjust.svg", false, cx));
         let keys = div()
             .flex()
             .items_center()
@@ -364,7 +370,7 @@ impl Setup {
                 ),
             )
             .child(div().flex_none().w(px(1.)).h(px(18.)).bg(rgb(LINE)))
-            .child(menu(Menu::Keys, "Shortcut appearance", "icons/down.svg", shortcuts, cx));
+            .child(menu(Panel::Keys, "Shortcut appearance", "icons/down.svg", shortcuts, cx));
         let actions = div().flex().items_center().flex_none().gap(px(GROUP_GAP)).child(keys).child(
             button_base(if cfg!(target_os = "macos") { "Record  ·  ↩" } else { "Record  ·  Enter" })
                 .w(px(RECORD))
@@ -421,16 +427,17 @@ impl Setup {
         }
         result = result.child(bar);
         let warning = editor.has_shapes() && o.camera != CameraShape::Full;
-        if self.menu.is_some() || self.error.is_some() || warning {
+        if self.panel.is_some() || warning {
             let panel_w = 352_f32.min(sw - 16.);
             let inputs = input_width(sw);
             let last_input = if narrow { (width + inputs) / 2. } else { EDGE + inputs } - BUTTON / 2.;
-            let pivot = match self.menu {
-                Some(Menu::Camera) => last_input - 2. * STEP,
-                Some(Menu::Pointer) => last_input - STEP,
-                Some(Menu::Keys) => width - EDGE - RECORD - GROUP_GAP - ARROW / 2.,
-                Some(Menu::Settings) => last_input,
-                None => width / 2.,
+            let pivot = match self.panel {
+                Some(Panel::Camera) => last_input - 2. * STEP,
+                Some(Panel::Pointer) => last_input - STEP,
+                Some(Panel::Keys) => width - EDGE - RECORD - GROUP_GAP - ARROW / 2.,
+                Some(Panel::Settings) => last_input,
+                Some(Panel::Install | Panel::StillMissing | Panel::Ready) => width - EDGE - RECORD / 2.,
+                Some(Panel::TooSmall) | None => width / 2.,
             };
             let left = (x + pivot - panel_w / 2.).clamp(8., (sw - panel_w - 8.).max(8.));
             let above = y > sh - y - bar_height;
@@ -445,11 +452,8 @@ impl Setup {
                 .left(px(left))
                 .when(above, |d| d.bottom(px(sh - y + 8.)))
                 .when(!above, |d| d.top(px(y + bar_height + 8.)));
-            if let Some(menu) = self.menu {
-                panel = panel.child(self.panel(menu, is_window, cx));
-            }
-            if let Some(error) = &self.error {
-                panel = panel.child(div().text_color(rgb(DANGER)).child(error.clone()));
+            if let Some(kind) = self.panel {
+                panel = panel.child(self.panel_content(kind, is_window, cx));
             }
             if warning {
                 panel = panel.child(note("Screenshot annotations and redactions are excluded from live video."));
@@ -458,6 +462,74 @@ impl Setup {
         }
         result
     }
+}
+
+/// The capture overlay sits above ordinary applications. Explicitly close
+/// it when handing off to the browser or the user's terminal.
+fn installation_help(rechecked: bool, cx: &Context<CanvasView>) -> Div {
+    let custom = std::env::var_os("BLUESNAP_FFMPEG").is_some();
+    let (hint, command) = if custom {
+        (
+            "The file set in BLUESNAP_FFMPEG is missing or cannot run. Fix or remove this setting, then restart BlueSnap.",
+            None,
+        )
+    } else if cfg!(windows) {
+        ("Run this in PowerShell to record MP4s and GIFs.", Some("winget install -e --id Gyan.FFmpeg.Essentials"))
+    } else if cfg!(target_os = "macos") {
+        ("Use Homebrew in Terminal to record MP4s and GIFs.", Some("brew install ffmpeg"))
+    } else {
+        ("Install FFmpeg with libx264 to enable MP4 and GIF recording.", None)
+    };
+    let check = div()
+        .id("check-ffmpeg")
+        .text_color(rgb(LINK))
+        .text_size(px(12.))
+        .cursor_pointer()
+        .child("Check again")
+        .on_click(cx.listener(|v, _, _, cx| {
+            if let Some(setup) = &mut v.recording {
+                setup.panel = Some(if media::ffmpeg_path().is_some() { Panel::Ready } else { Panel::StillMissing });
+                cx.notify();
+            }
+        }));
+    let title = if rechecked { "FFmpeg still unavailable" } else { "Set up FFmpeg to record" };
+    let mut help = group()
+        .gap(px(9.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(check),
+        )
+        .child(div().child(hint));
+    let mut actions = div().flex().flex_wrap().gap(px(8.)).child(
+        widgets::action("Open setup guide", command.is_none()).flex_grow(1.).child("Open setup guide").on_click(
+            cx.listener(|view, _, window, cx| {
+                view.finish(Finish::Cancel, window, cx);
+                cx.open_url("https://github.com/KevinWang15/bluesnap#install-ffmpeg");
+            }),
+        ),
+    );
+    if let Some(command) = command {
+        help = help.child(div().rounded(px(6.)).bg(rgb(SOFT)).p(px(8.)).text_size(px(12.)).child(command));
+        actions = actions.child(
+            widgets::action("Copy command", true)
+                .flex_grow(1.)
+                .child(glyph("icons/copy.svg", 15., 0xffffff))
+                .child("Copy command")
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()));
+                    view.finish(Finish::Cancel, window, cx);
+                })),
+        );
+    }
+    help.child(actions).child(note(if command.is_some() {
+        "Either button closes this capture. After setup, choose Record Screen again."
+    } else {
+        "Opening the guide closes this capture."
+    }))
 }
 
 fn bar_position(r: Rect, width: f32, height: f32, bar_width: f32, bar_height: f32) -> (f32, f32) {
