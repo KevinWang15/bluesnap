@@ -61,7 +61,7 @@ jobs:
           cp target/release/bluesnap "$app/Contents/MacOS/"
           cp packaging/macos/Info.plist "$app/Contents/"
           cp packaging/macos/AppIcon.icns "$app/Contents/Resources/"
-          codesign --force --sign - "$app"
+          codesign --force --entitlements packaging/macos/bluesnap.entitlements --sign - "$app"
           codesign --verify --strict "$app"
           ditto -c -k --keepParent "$app" target/release/bluesnap-macos.zip
 
@@ -71,19 +71,38 @@ jobs:
           path: ${{ matrix.artifact }}
           if-no-files-found: error
 
+  # Manual dispatch only signs. To publish, the owner pushes main with the
+  # exact subject "[publish] Release BlueSnap vX.Y.Z" and docs/releases/vX.Y.Z.md.
   notarize:
     name: Sign and notarize macOS download
-    if: github.event_name == 'workflow_dispatch' && inputs.notarize_macos && github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.notarize_macos) ||
+       (github.event_name == 'push' && github.actor == github.repository_owner &&
+        startsWith(github.event.head_commit.message, '[publish] Release BlueSnap v')))
     needs: build
     runs-on: macos-latest
     timeout-minutes: 45
     environment: macos-signing
     permissions:
       contents: read
+    outputs:
+      release_tag: ${{ steps.request.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Verify explicit release request
+        id: request
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          version=$(plutil -extract CFBundleShortVersionString raw packaging/macos/Info.plist)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git log -1 --format=%s)" = "[publish] Release BlueSnap v$version"
+          grep -Fx "version = \"$version\"" Cargo.toml
+          test -s "docs/releases/v$version.md"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           name: bluesnap-macos-arm64
@@ -102,3 +121,39 @@ jobs:
           path: signed/bluesnap-macos.zip
           if-no-files-found: error
           compression-level: 0
+
+  publish:
+    name: Publish verified Windows and macOS downloads
+    needs: notarize
+    if: github.event_name == 'push' && needs.notarize.outputs.release_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: bluesnap-windows-x64
+          path: windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: bluesnap-macos-arm64-notarized
+          path: macos
+      - name: Validate both packages and publish the tested revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.notarize.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mv windows/bluesnap.exe BlueSnap-windows-x64.exe
+          mv macos/bluesnap-macos.zip BlueSnap-macos-arm64.zip
+          file BlueSnap-windows-x64.exe | grep -E 'PE32\+.*x86-64'
+          unzip -tq BlueSnap-macos-arm64.zip
+          sha256sum BlueSnap-windows-x64.exe BlueSnap-macos-arm64.zip
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          test -z "$(git ls-remote --tags origin "refs/tags/$TAG")"
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "BlueSnap ${TAG#v}" \
+            --notes-file "docs/releases/$TAG.md" --draft BlueSnap-windows-x64.exe BlueSnap-macos-arm64.zip
+          gh release edit "$TAG" --draft=false --latest
