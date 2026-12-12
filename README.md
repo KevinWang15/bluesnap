@@ -1,159 +1,258 @@
-# bluesnap
+# BlueSnap
 
-A fast screenshot and [screen recording](#screen-recording) tool for Windows and macOS, written in Rust with [GPUI](https://github.com/KevinWang15/gpui).
+Capture a window, a region or a whole display on Windows and macOS. Annotate
+a [screenshot](#screenshots), stitch a scrolling page, or [record a walkthrough](#screen-recording)
+and share it as an MP4 or an animated GIF.
+
+[Download BlueSnap](https://github.com/KevinWang15/bluesnap/releases/latest) ·
+[Shortcuts and settings](#shortcuts-and-settings) · [Build from source](#building)
+
+## Choose what to capture
+
+Press **Ctrl+Alt+A** on Windows or **Ctrl+Cmd+A** on macOS. Click a window,
+drag a region, or press **F** to select the display under the pointer.
+The same selection works for a screenshot or a recording.
 
 | | |
 |---|---|
-| **Pick a window** under the cursor<br>![Picking a window](docs/demo/pick-window.gif) | **Drag a region**, then resize or move it<br>![Selecting a region](docs/demo/select-region.gif) |
-| **Loupe**: magnified pixels, position, size and color<br>![The loupe](docs/demo/loupe.gif) | **Shapes**: rectangle, ellipse, arrows (straight, elbow, curved), pen<br>![Drawing shapes](docs/demo/shapes.gif) |
-| **Text** in seven styles<br>![Text styles](docs/demo/text-styles.gif) | **Highlighter** with a chisel nib<br>![The highlighter](docs/demo/highlighter.gif) |
-| **Counter**: numbered markers<br>![Counter markers](docs/demo/counter.gif) | **Spotlight**: dim everything outside one or more focus areas<br>![Spotlight tool](docs/demo/spotlight.gif) |
-| **Redact** with mosaic, blur or gray<br>![Redacting](docs/demo/redact.gif) | **Auto redact** with AI<br>![Auto redaction](docs/demo/auto-redact.gif) |
-| **Scrolling screenshots**<br>![A scrolling screenshot](docs/demo/scrolling.gif) | **To text**: copy the text in the selection<br>![To text](docs/demo/to-text.gif) |
-| **Composition Editor**: combine captures, resize & reorder layers<br>![Composition Editor](docs/demo/composition-editor.gif) | **Backgrounds & wallpapers**: gradients, wallpapers, blur, padding, corners & shadow<br>![Backgrounds and wallpapers](docs/demo/backgrounds.gif) |
-| **Canvas & background**: resize workspace, `#HEX` color or transparent fill<br>![Canvas and background](docs/demo/canvas-background.gif) | **Auto-extending canvas**: drag elements past the edge to expand live<br>![Auto-extending canvas](docs/demo/auto-extend.gif) |
-| **Copy & paste**: duplicate live annotations, paste images or text<br>![Copy and paste](docs/demo/copy-paste.gif) | **Multi-select & multi-window**: `Shift+drag` marquee, Cut & multiple editors<br>![Multi-select and multi-window](docs/demo/multi-select.gif) |
+| **Click a window** to capture its edges and corners<br>![BlueSnap highlighting each window under the pointer](docs/demo/pick-window.gif) | **Drag a region** and adjust it with the handles<br>![Moving and resizing a rectangular capture](docs/demo/select-region.gif) |
+| **Press F, then Enter** to copy the entire display<br>![Switching from window selection to full screen and copying it](docs/demo/full-screen.gif) | **Press I** to copy the color under the loupe<br>![Inspecting individual pixels and copying a hex color](docs/demo/loupe.gif) |
 
-These are recorded from the real app by `demo/record.sh` (see
-[Demo recordings](#demo-recordings)).
+Press **Enter** to copy the screenshot, use the toolbar to annotate it, or
+press **R** to open the recording controls. **Esc** cancels the capture.
+
+## Screen recording
+
+Record at native resolution with a target of 60 fps. BlueSnap captures
+full-quality H.264 video and adds stereo AAC when you enable sound. You
+choose the file type when you save.
+
+**First recording?** [Install FFmpeg](#install-ffmpeg) or follow the setup
+instructions that appear when you click **Record**. Screenshots and the
+Composition Editor work without it.
+
+### Start and stop
+
+1. Choose **Record Screen…** from the tray or menu bar and select a window,
+   region or display. From a screenshot, click the red camera or press **R**
+   to keep your selection. Pressing **R** before selecting anything uses
+   the whole display.
+2. Pick the inputs you want on the floating toolbar. Click **Record** or
+   press **Enter**. The default countdown gives you three seconds to get ready.
+3. Pause and resume with the floating controls or the [pause shortcut](#shortcuts-and-settings).
+   Click the red square or press the capture shortcut to stop. Restart and
+   discard both ask for confirmation.
+
+| | |
+|---|---|
+| **Show shortcuts** and choose where the labels appear<br>![Enabling shortcut labels and moving the sample Ctrl+C label to another corner](docs/demo/recording-setup.gif) | **Pause between steps**, then stop to review the clip<br>![Pausing while scrolling a page, resuming and opening the recording preview](docs/demo/recording-controls.gif) |
+
+A window recording follows the window as it moves. Closing or resizing it
+can end the recording early. Drag a region if you want a fixed frame.
+
+### Inputs and privacy
+
+**Video captures the live screen.** Screenshot annotations and redactions
+do not cover it. Grant screen, camera, microphone and input monitoring
+permissions as needed.
+
+- **Mic** records your voice. **Computer audio** includes sound from all
+  apps, even when recording a single window. Turn on either or both and
+  click their audio buttons to mute them independently. Computer audio on
+  Mac requires macOS 13 or newer.
+- **Show shortcuts** previews a label in the bottom left. Open the arrow
+  beside the switch to change the corner, size or style. Viewers see
+  combinations such as Ctrl+C or Cmd+C and navigation keys. Ordinary typing
+  stays hidden. You can turn labels on or off during a recording.
+- **Camera** adds a circle or square in a corner. **Full** fills the frame
+  with the camera feed and hides shortcut labels.
+- **Pointer** lets you hide or enlarge the cursor, smooth its movement,
+  highlight clicks or zoom in when you click.
+
+Mic, computer audio, camera and shortcut labels start off for every new
+recording. BlueSnap remembers your countdown and presentation choices,
+including label style and pointer effects, until you quit.
+
+### Preview, trim and save
+
+The preview appears in the corner when you stop. **Play** opens the
+original in your system player. **Save…** opens the system save dialog
+where you choose the name, folder and file type. Keep **MP4** for video
+with sound or choose **Animated GIF** for a silent loop. Canceling the
+dialog keeps the preview open.
+
+Click the scissors to open **Trim & Edit**.
+
+![Trimming a clip, moving a square crop over a chart and selecting Balanced quality](docs/demo/trim-and-edit.gif)
+
+- **Trim** the beginning and end with the blue handles. Drag inside the
+  filmstrip to inspect a frame. Select **Start** or **End** and use the
+  left and right arrow keys to move one frame at a time.
+- **Crop** to **16:9**, **1:1** or **9:16**. Drag the blue frame over what
+  you want to keep. The shaded area stays out of the entire export.
+  **Original** clears the crop and keeps your trim.
+- **Volume** adjusts or mutes a clip with sound.
+- **Quality** defaults to **Full**. For a smaller file, try **Balanced**
+  or **Compact**, lower **Max height** or reduce the frame rate. MP4 keeps
+  the original frame rate by default. GIF defaults to 15 fps.
+
+**Save…** exports your edits. **Reset** clears them and **Back** returns
+to the original preview. These choices apply only to this clip. Saving
+an unchanged MP4 skips re-encoding. Changing only the volume preserves
+the video stream.
+
+### Where unsaved recordings go
+
+Before you save, playback uses a temporary MP4 in your save folder. Copying
+the file or starting another capture with an unsaved preview keeps the
+original MP4 there. Use the trash button to discard it.
+
+After a crash or power loss, unsaved files may be removed on the next launch.
+At startup and every five minutes, BlueSnap checks for abandoned files.
+It skips active recordings and retries files still open in a player.
+
+### Install FFmpeg
+
+BlueSnap needs FFmpeg only for recording and video processing. If you
+click **Record** without it, the toolbar shows setup instructions for your
+computer. **Copy command** closes the capture and puts the command on your
+clipboard. You decide when to run it. **Open setup guide** closes the
+capture and opens this section in your browser.
+
+**Windows**
+
+Open PowerShell, paste the following [WinGet command](https://learn.microsoft.com/en-us/windows/package-manager/winget/install) and press Enter.
+
+```powershell
+winget install -e --id Gyan.FFmpeg.Essentials
+```
+
+If you don’t use WinGet, download the **release essentials ZIP** from
+[Gyan’s Windows builds](https://www.gyan.dev/ffmpeg/builds/), extract it
+and place `bin/ffmpeg.exe` next to `BlueSnap-windows-x64.exe`.
+
+**macOS**
+
+Open Terminal and run the [Homebrew command](https://formulae.brew.sh/formula/ffmpeg)
+below. If you don’t have Homebrew, follow the [Homebrew installation
+instructions](https://brew.sh/) first.
+
+```sh
+brew install ffmpeg
+```
+
+**After installation**, choose **Record Screen…** again. If the toolbar is
+still open, **Check again** looks for FFmpeg without starting a recording.
+BlueSnap checks beside its executable, in the standard WinGet or Homebrew
+locations and on `PATH`. If you changed `PATH`, quit and reopen BlueSnap.
+
+For a custom [FFmpeg build](https://ffmpeg.org/download.html), include
+libx264, AAC and the GIF palette filters. Set `BLUESNAP_FFMPEG` to the full
+path of the executable and restart BlueSnap. This setting takes priority
+over automatic detection. If the file moves, update or remove the setting.
 
 ## Screenshots
 
-Start a screenshot with **Ctrl+Alt+A** on Windows or **Ctrl+Cmd+A** on macOS.
+After selecting an area, use the floating toolbar to mark it up, extract
+text or capture a scrolling page. **Add to editor** opens the Composition
+Editor, where you can combine images and keep annotations editable.
 
-- move the mouse: the window under the cursor is highlighted (blue border, size label)
-- a loupe beside the crosshair magnifies the pixels under it (17 × 17, each
-  8 px wide, the center one outlined) and shows the position in screen pixels, the
-  size of what would be selected (the window under the cursor, or the region being
-  dragged) and the color under the cursor. Press **I** to copy that color as
-  `#RRGGBB`. The loupe stays on screen, flipping to the other side of the cursor
-  near an edge, and goes away once a selection is made.
-- press **F** while picking to select the full display. Press **Enter** to
-  copy it, annotate it first, or press **R** to [record it](#screen-recording).
-- click to select the window under the pointer, or drag to select a region.
-  On macOS, bluesnap uses the window’s own corner pixels to preserve its shape
-  and anti-aliased transparency. On Windows 11, it clips rounded corners and
-  omits the translucent 1 px frame border. Moving or resizing a snapped
-  selection turns it back into a rectangular crop.
-- drag the 8 handles to resize the selection, or drag inside it to move it
-- annotate with rectangle, ellipse, arrow, pen, highlighter, counter, redact,
-  spotlight and text. Click an existing
-  annotation to select it, then drag it, drag its handles, change its size/color in
-  the style bar, or press Delete. Ctrl/Cmd+Z undoes and Ctrl/Cmd+Shift+Z (or Ctrl+Y on Windows) redoes.
-- **arrows** come in three styles, picked in the arrow style bar: **straight**,
-  **elbow** (horizontal and vertical segments with rounded corners, like an elbow
-  connector in a diagram: three segments along the longer side, such as left, up,
-  left, turning halfway; an arrow whose jog or end segments would be too short to
-  look right is drawn straight) and **curved** (an S curve that leaves the start
-  and reaches the tip along the same axis). Changing the style of a selected arrow
-  is one undo step.
-- hold **Shift** while drawing, as in Paint: arrows and pen, highlighter and redact
-  brush strokes become straight lines locked to one of eight directions (every
-  45°), and rectangles, ellipses and redact areas become squares and circles.
-  Pressing or releasing Shift mid-drag takes effect at once.
-- the **highlighter** draws translucent strokes (yellow by default) with an upright
-  chisel nib, like a real highlighter: narrower than tall, so horizontal strokes
-  are full height and vertical ones thin, with squarish rounded ends. Strokes don't
-  get darker where they cross; hold Shift for a straight line, handy for a line of
-  text. The nib's outline under the pointer shows its size.
-- **text** comes in the seven styles CleanShot X offers, picked in the text style
-  bar (each shown as a preview in the current color): Standard, Rounded,
-  Monospaced, Outlined (a contrasting outline, readable on any background), Boxed
-  (on a box of the text color), Rounded Boxed (on a pill) and Monospaced Boxed (on
-  a bordered card, like a code chip). Text is bold-ish, in SF Pro / SF Pro Rounded /
-  SF Mono on macOS and Segoe UI Semibold / Nunito / Consolas on Windows. Changing
-  the style of selected text is one undo step.
-- the **counter** places numbered markers with a click (drag to position before
-  releasing): 1, 2, 3 … or A, B, C …, I, II, III … or a, b, c …, chosen in its
-  style bar for the whole sequence. Deleting one renumbers the rest; drag a
-  marker to move it. Labels are dark on light colors.
-- the **Spotlight** tool dims everything outside one or more rounded spotlight
-  areas so important details stand out immediately. Drag out as many spotlight
-  regions as you need, adjust the dim darkness live with the slider (`15%–90%`),
-  and draw callout annotations (arrows, text, shapes, counters) on top — they
-  always stay bright and undimmed.
-- the Redact tool's style bar picks how to hide things: paint with a **brush** (a
-  ring under the pointer shows its size) or drag an **area**; then **mosaic**,
-  **blur** or a solid **gray** block. The slider sets the mosaic block size or
-  the blur strength, and dragging it updates the selected redaction live (one
-  undo step per drag). Select an existing redaction to change its effect or
-  strength; area redactions can be resized with their handles. Effects always
-  read the original screenshot, and mosaic blocks line up across strokes.
-- the Redact bar's **Auto** button finds passwords, keys, tokens, contact details,
-  IDs and card numbers in the selection with AI (see [AI features](#ai-features))
-  and covers each with an area redaction in the current effect, in about a second.
-  One undo removes them all. A toast shows each step (reading the text, checking
-  it with AI, the result) and any error; without a model set up, it offers to
-  open AI Settings.
-- the "To text" button (left of Save; text lines inside scan corners) recognizes the text in the selection,
-  copies it to the clipboard as plain text and closes. Redacted areas stay unreadable
-  because recognition runs on the image as shown.
-- **Add to editor** (next to Save) sends the captured image and its unflattened
-  annotations into the **Composition Editor** — opening a new editor window sized to
-  the first image if none is open, or appending into the existing editor session. In
-  the editor:
-  - every placed screenshot and every annotation from earlier steps stays live: use
-    the unified **Pointer (`V`)** tool to click any image or shape to move it, resize
-    it with its 8 handles (hold **Shift** on a corner handle to lock an image's
-    aspect ratio), restyle it, reorder it forward or backward, or delete it
-  - hold **Shift** and drag with the Pointer tool to marquee-select multiple
-    elements at once (or press **Ctrl/Cmd+A** to select all), then move them
-    together, **Cut (`Ctrl/Cmd+X`)**, or bulk **Delete** with full undo/redo. Press
-    **Ctrl/Cmd+N** (or the global **Ctrl+Alt+E** / **Ctrl+Cmd+E** shortcut) to open
-    multiple simultaneous Editor windows and copy/cut/paste live layers between them
-  - click **Background (`B`)** in the toolbar to open the **Background & Wallpaper**
-    sidebar: frame your capture with 15 curated mesh gradients, 6 studio wallpapers,
-    5 blurred variants, a custom image (`+`), or plain/transparent/custom colors,
-    and tune **Padding**, **Corners**, and **Shadow** live — saved in `.bs`
-  - moving or resizing an element past the edge of the canvas **automatically
-    extends** the workspace live to cover it (with single-step undo), while you can
-    still drag any canvas edge or corner manually to expand or crop. Right-click
-    exposed canvas background to pick a **Background color** (solid swatches, direct
-    editable `#HEX` input, transparent checkerboard, or native OS color picker),
-    saved in `.bs`
-  - click **Add image** on the far left of the toolbar to hide the editor temporarily
-    and capture another screenshot; **✓** adds that capture straight into the editor
-  - **Ctrl/Cmd+C** copies and **Ctrl/Cmd+X** cuts the selected image(s) or
-    annotation(s). With nothing selected, **Ctrl/Cmd+C** copies the whole canvas.
-    **Ctrl/Cmd+V** pastes editable BlueSnap layers, an image from another app, or
-    plain text. **Ctrl/Cmd+Z** removes the pasted layer in one step.
-    Copying an item covered by a redaction gives you the visible, flattened pixels.
-  - click **Open** (next to Add image) to load a saved `.bs` composition or image file,
-    or double-click any `.bs` file in Explorer / Finder (`bluesnap <file.bs>` opens a
-    standalone editor session without conflicting with a running tray instance)
-- the scrolling-screenshot button (a page with a down arrow) captures more than fits
-  on screen: the overlay closes, a blue frame marks the selection, a live preview
-  beside its bottom edge grows upward (shrinking in width once it nears the top of
-  the screen) to show the stitched result so far, and a bar shows progress. Scroll
-  the window under the frame (mouse wheel or trackpad; input passes
-  through the frame) and bluesnap captures it about 16 times a second, stitching the
-  frames into one tall image. Sticky headers and footers appear once. The bar
-  next to the region has Add to editor, Save, ✕ and ✓: ✓ (or the hotkey again) copies the
-  image, Save writes a `.png` or `.bs` file, ✕ cancels, and Add to editor sends the
-  stitched image and annotations into the Composition Editor, scrolled with the mouse
-  wheel (Ctrl/Cmd+wheel zooms). Scroll at a moderate
-  pace: if a frame shares nothing with the previous one the bar says so, and
-  scrolling back a little picks it up again. Content redrawn at fractional pixel
-  offsets (display scaling, trackpads) is matched with sub-pixel accuracy.
-  The stitched image keeps the full width of the selection, including fixed side
-  panels and scrollbars. Annotations made before capture stay on the selected
-  content and remain editable in the editor. The image stops at 30,000 px.
-- In the capture overlay, ✓ (or Enter, Ctrl/Cmd+C, double-click) copies a plain raster image to the
-  clipboard; the download icon (or Ctrl/Cmd+S) saves either a `.png` image or an
-  editable BSON-based **`.bs`** file (storing lossless raw image data, canvas size and
-  all live elements so it can be reopened and edited later); ✕ (or Esc) cancels.
-  Right-click goes back to window picking, or exits when nothing is selected.
+| | |
+|---|---|
+| **Draw shapes and arrows** with straight, elbow or curved lines<br>![Drawing shapes and arrows](docs/demo/shapes.gif) | **Add text** in seven styles<br>![Switching text styles](docs/demo/text-styles.gif) |
+| **Highlight** a line with a chisel tip<br>![Highlighting a message](docs/demo/highlighter.gif) | **Number steps** with counters<br>![Adding numbered markers](docs/demo/counter.gif) |
+| **Spotlight** details by dimming the rest<br>![Marking several focus areas](docs/demo/spotlight.gif) | **Redact** with mosaic, blur or solid gray<br>![Covering private details](docs/demo/redact.gif) |
+| **Auto redact** with optional [AI](#ai-features)<br>![Reviewing automatic redactions](docs/demo/auto-redact.gif) | **To text** copies text from the selection<br>![Extracting text from an image](docs/demo/to-text.gif) |
+| **Scroll** to capture a long page<br>![Stitching a page while scrolling](docs/demo/scrolling.gif) | **Combine screenshots** and reorder layers<br>![Arranging images in the Composition Editor](docs/demo/composition-editor.gif) |
+| **Frame screenshots** with wallpaper, padding and shadows<br>![Choosing a screenshot background](docs/demo/backgrounds.gif) | **Resize the canvas** and set a color or transparency<br>![Changing the canvas and fill](docs/demo/canvas-background.gif) |
+| **Extend the canvas** by dragging past an edge<br>![Auto-extending the workspace](docs/demo/auto-extend.gif) | **Copy and paste** images, text or editable annotations<br>![Duplicating annotations and pasting content](docs/demo/copy-paste.gif) |
 
-bluesnap lives in the system tray (Windows) or menu bar (macOS). Its menu has
-Take Screenshot, Record Screen…, Open Editor, Open .bs File…, Edit Settings…, AI Settings…, a
-start-at-login check item and Quit. On Windows, left-clicking the tray icon also takes a screenshot. The check item,
-**Start with Windows** (a `bluesnap` value in
-`HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`) or **Open at
-Login** on macOS (`~/Library/LaunchAgents/com.kevinwang15.bluesnap.plist`), starts
-bluesnap when you log in. It's off by default. If the app has been moved, the entry
-is pointed at the new location the next time it runs.
+### Picking and annotating
+
+- The loupe shows a 17 × 17 pixel grid, the cursor position, the size of
+  the current target and the color under the pointer. **I** copies the
+  color as `#RRGGBB` while you’re picking.
+- On macOS, BlueSnap uses the window’s own corner pixels to preserve its
+  shape and anti-aliased transparency. On Windows 11, it clips rounded
+  corners and omits the translucent 1 px frame border.
+- Drag a handle to resize the selection or drag inside it to move it.
+  Adjusting a window selection turns it into a rectangular region.
+- Click an annotation to move, resize, restyle or delete it. Use
+  **Ctrl/Cmd+Z** to undo and **Ctrl/Cmd+Shift+Z** to redo. Windows also
+  supports **Ctrl+Y**.
+- Hold **Shift** to draw squares and circles or snap arrows and brush
+  strokes to 45° increments. You can press or release Shift mid-drag.
+
+| Tool | What you can do |
+|---|---|
+| Shapes and arrows | Draw rectangles, ellipses and freehand strokes. Switch arrows between straight, elbow and curved styles. |
+| Highlighter | Mark text with a translucent chisel tip. Overlapping strokes stay the same shade. |
+| Text | Preview Standard, Rounded, Monospaced, Outlined, Boxed, Rounded Boxed and Monospaced Boxed in your chosen color. |
+| Counter | Number steps with digits, letters or Roman numerals. Drag a marker to move it. Deleting one renumbers the rest. |
+| Spotlight | Frame one or more areas and dim the rest by 15–90%. Annotations stay bright. |
+| Redact | Brush over details or draw an area. Choose mosaic, blur or solid gray. Adjust the effect or resize the area after drawing. |
+| Auto redact | Use optional [AI](#ai-features) to find sensitive information and apply editable redactions. Review the results before sharing. Undo removes the set in one step. |
+| To text | Copy recognized text to the clipboard. Recognition uses the visible image with redactions applied. |
+
+### Scrolling screenshots
+
+Select the part of the page you want to capture and click the page icon
+with the down arrow. Scroll inside the blue frame with the mouse wheel
+or trackpad. The live preview shows the stitched result.
+
+Scroll at a steady pace so consecutive frames overlap. If BlueSnap loses
+its place, scroll back a little to resume. Sticky headers and footers appear
+once. The image keeps the full width of the selection, including sidebars
+and scrollbars, and can reach 30,000 pixels in height.
+
+Click **✓** or press the capture shortcut again to copy. **Add to editor**
+keeps your annotations editable. In the editor, scroll to navigate the image
+and use **Ctrl/Cmd+wheel** to zoom.
+
+### Copy and save
+
+| Action | How |
+|---|---|
+| Copy the image | Click **✓**, double-click the selection, or press **Enter** or **Ctrl/Cmd+C**. |
+| Save | Click the download icon or press **Ctrl/Cmd+S**. Choose `.png` for an image or `.bs` to keep the canvas, images and annotations editable. |
+| Choose again | Right-click to return to window picking. Right-click again to exit. |
+| Cancel | Click **✕** or press **Esc**. |
+
+### Composition Editor
+
+Click **Add to editor** to bring the screenshot and its annotations into
+the Composition Editor. Use **Add image** to take another screenshot.
+The editor hides until you click **✓** or cancel the capture.
+
+![Selecting multiple layers with Shift+drag and moving them between editor windows](docs/demo/multi-select.gif)
+
+- **Arrange layers.** Press **V** for the pointer. Move, resize, reorder
+  or restyle an image or annotation. Hold Shift while dragging a corner
+  to keep an image’s proportions.
+- **Select several layers.** Shift+drag around them or press **Ctrl/Cmd+A**
+  to select all. Move, cut or delete the group in one step.
+- **Work across windows.** Press **Ctrl/Cmd+N** to open another editor.
+  **Ctrl/Cmd+C**, **X** and **V** copy, cut and paste editable layers.
+  With nothing selected, copying takes the whole canvas. An item under a
+  redaction copies as a flattened image of the visible pixels. You can
+  also paste images and plain text from other apps.
+- **Frame a screenshot.** Press **B** to choose a gradient, wallpaper,
+  photo, solid color or transparency. Adjust padding, corners and shadow.
+- **Resize the canvas.** Drag an edge or corner to expand or crop it.
+  Dragging an item past the edge extends the canvas automatically.
+  Right-click the canvas to choose a fill color or enter a hex value.
+- **Continue later.** Save a `.bs` project to keep its layers and
+  background. Click **Open** or double-click the file in Explorer or Finder.
 
 ## Shortcuts and settings
+
+Find BlueSnap in the Windows system tray or Mac menu bar. Its menu opens
+the capture tools, editor, saved projects and settings. On Windows,
+left-clicking the tray icon takes a screenshot.
+
+**Start with Windows** and **Open at Login** are off by default. When
+enabled, the app updates its login entry the next time you run it from
+a new location.
 
 | Action | Windows default | macOS default |
 | --- | --- | --- |
@@ -169,80 +268,6 @@ default save folder here.
 Settings live in `config.toml` under `%APPDATA%\bluesnap` on Windows or
 `~/Library/Application Support/bluesnap` on macOS. Crash reports go to
 `crash.log` in the same folder.
-
-## Screen recording
-
-Install **[FFmpeg](https://ffmpeg.org/download.html)** with libx264, AAC
-and the GIF palette filters. Put `ffmpeg.exe` or `ffmpeg` beside the app or
-on `PATH`, then restart bluesnap. On macOS, bluesnap also checks
-`/opt/homebrew/bin` and `/usr/local/bin`. To choose a specific build, set
-`BLUESNAP_FFMPEG` to its full path. Screenshots work without FFmpeg.
-
-### Start and stop
-
-1. Choose **Record Screen…** from the tray or menu bar. Click a window,
-   drag an area or press **F** for the full display. In the screenshot
-   overlay, **R** opens the recording toolbar for the current selection
-   or the full display if you haven’t selected anything.
-2. Choose your inputs and effects, then click **Record** or press **Enter**.
-   Recording follows a selected window as it moves. Closing or resizing
-   that window can end the recording early. Drag an area for a fixed frame.
-3. Use the floating controls or tray menu to pause, resume or stop.
-   The [capture shortcut](#shortcuts-and-settings) also stops the recording.
-   Restart and discard ask for confirmation.
-
-### Inputs and privacy
-
-**Screenshot redactions and annotations do not cover live video.** Allow
-screen, camera, microphone and input monitoring access as needed.
-
-- **Mic** records your voice. **Computer audio** includes other apps even
-  when you record one window. You can use both and mute each independently
-  by clicking its audio button. Computer audio on Mac requires macOS 13 or newer.
-- **Show shortcuts** displays combinations such as Ctrl+C or Cmd+C and
-  navigation keys in the video. Ordinary typing stays hidden. The arrow
-  beside the switch changes the corner, size and style. You can toggle
-  labels during recording. Camera-only recordings omit them.
-- **Camera** adds a circular or square overlay. **Full** fills the frame
-  with the camera feed. Pointer controls adjust the cursor and click effects.
-
-Mic, computer audio, camera and shortcut labels start off for each new
-recording. Once you start recording, bluesnap remembers the countdown and
-presentation settings until you quit.
-
-### Preview, trim and save
-
-- **Play** opens the original in your system player. **Save…** opens the
-  system dialog where you choose a name, folder and file type. MP4 is the
-  default. Choose **Animated GIF** for a silent loop. Canceling the dialog
-  keeps the preview open.
-- **Trim & Edit** opens from the scissors button. Drag the blue handles to
-  trim or drag inside the filmstrip to inspect a frame. Select **Start** or
-  **End** and use the left or right arrow to adjust by one frame. Use
-  **Volume** to adjust or mute a recording with audio.
-- **Crop** keeps the full frame by default. Choose **16:9**, **1:1** or
-  **9:16** and drag the blue frame to choose what to keep. The shaded
-  area is excluded from the entire exported clip. **Original** clears
-  the crop without changing your trim.
-- **Export** defaults to **Full** quality. For a smaller file, choose
-  **Balanced** or **Compact**, lower **Max height** or reduce the frame
-  rate for your file type. These settings apply only to this clip.
-  **Reset** clears all edits. **Back** returns to the unsaved original.
-  **Save…** exports a separate copy.
-
-Capture uses native resolution and targets 60 fps. MP4 uses H.264 with
-stereo AAC when sound is enabled. Saving an unchanged MP4 copies the file.
-Changing only the volume preserves the video stream.
-
-### Where unsaved recordings go
-
-Before you save, playback uses a temporary MP4 in your save folder. Copying
-the file or starting another capture with an unsaved preview keeps the
-original MP4 there. Use the trash button to discard it.
-
-After a crash or power loss, unsaved files may be removed on the next launch.
-At startup and every five minutes, bluesnap checks for abandoned files.
-It skips active recordings and retries files still open in a player.
 
 ## AI features
 
@@ -338,6 +363,8 @@ Adding Linux means implementing `Platform` in `crates/platform/src/linux.rs`
 
 ## Building
 
+BlueSnap is written in Rust with [GPUI](https://github.com/KevinWang15/gpui).
+
 ```
 cargo run --release -p bluesnap
 ```
@@ -393,15 +420,25 @@ BLUESNAP_DEMO_SCREEN=/path/to/desktop.png cargo test -p bluesnap recording:: -- 
 
 ### Demo recordings
 
-`demo/record.sh [scene ...]` builds the app and re-records the GIFs in
-`docs/demo/` (all of them by default, about 5 minutes). It runs on Linux and
-needs Xvfb, xdotool, ImageMagick, ffmpeg and Python 3 with Pillow, NumPy and
-Tk. The app runs on a private virtual display in demo mode: it "captures" a
-fake desktop drawn by `demo/desktop.py` and reports where its buttons are, so
-the scenes in `demo/scenes.py` click controls by name. The Auto redact scene
-needs `BLUESNAP_DEMO_AI_URL`, `BLUESNAP_DEMO_AI_TOKEN` and
-`BLUESNAP_DEMO_AI_LLM` and/or `BLUESNAP_DEMO_AI_DECISIONS`; without them it's
-skipped. Scratch files go to `demo/out/`.
+Run `demo/record.sh` on Linux to build BlueSnap and record the README GIFs.
+You can also name individual scenes.
+
+```sh
+demo/record.sh full-screen recording-setup recording-controls trim-and-edit
+```
+
+The scripts use Xvfb, xdotool, ImageMagick, FFmpeg, Python 3 with Pillow,
+NumPy and Tk, and the DejaVu fonts. Install xcompmgr for translucent windows.
+The recording scenes use the same FFmpeg build as the app.
+
+The scripts drive the real app on a private display with sample content
+from `demo/desktop.py`. The editing scene records a scrolling page, then
+opens that clip in Trim & Edit. The scripts keep temporary frames, settings
+and recordings under `demo/out/` and write the GIFs to `docs/demo/`.
+
+Auto redact requires `BLUESNAP_DEMO_AI_URL`, `BLUESNAP_DEMO_AI_TOKEN` and
+at least one of `BLUESNAP_DEMO_AI_LLM` or `BLUESNAP_DEMO_AI_DECISIONS`.
+The script skips that scene when no model is configured.
 
 ## Performance
 

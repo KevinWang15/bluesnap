@@ -1,9 +1,9 @@
 """The demo scenes: one function per GIF in docs/demo/, each showing one feature
 with the real app.
 
-Positions come from demo/desktop.py's layout (what's on the fake screen) and
-from the app's control reports (`rec.press("Tool(Redact)")`), not from fixed
-coordinates, so scenes survive UI changes.
+Use the fake desktop's layout and the app's control reports (for example,
+`rec.press("Tool(Redact)")`). In recording windows, positions are relative to
+the toolbar or window in logical pixels.
 """
 
 import subprocess
@@ -36,6 +36,144 @@ def spot(layout, prefix):
     return next(r for name, r in layout.spots.items() if name.startswith(prefix))
 
 
+def full_screen(layout):
+    app, rec = scene("full-screen", layout)
+    rec.mouse((1300, 1250))
+    rec.caption("Press F to select the whole display")
+    rec.goto(spot(layout, "docs:bar2")[:2], 480)
+    rec.pause(1050)
+    rec.caption("Press F to select the whole display", top=True)
+    rec.key("f", 950)
+    rec.rect("selection")
+    rec.cursor("arrow")
+    rec.goto(rec.control("Done"), 600)
+    rec.caption("Press Enter to copy the screenshot", top=True)
+    rec.pause(1150)
+    rec.key("Return", 300)
+    rec.pause(600)
+    rec.save(crop=(0, 0, desktop.W, desktop.H), width=1000)
+    app.close()
+
+
+def logical(x, y):
+    return x * desktop.SCALE, y * desktop.SCALE
+
+
+def recording_setup(layout):
+    app, rec = scene("recording-setup", layout)
+    rec.mouse(spot(layout, "docs:bar1")[:2])
+    rec.caption("Select a window and click Record", top=True)
+    rec.pause(550)
+    rec.click()
+    rec.cursor("arrow")
+    rec.pause(400)
+    rec.press("Record")
+    x, y, w, h = rec.rect("recording-bar")
+    rec.pause(700)
+    rec.caption("Turn on Show shortcuts to preview a label", top=True)
+    rec.click((x + w - 245 * desktop.SCALE, y + h / 2))
+    rec.pause(1100)
+    rec.caption("Choose a corner and a style", top=True)
+    arrow = (x + w - 122 * desktop.SCALE, y + h / 2)
+    rec.click(arrow)
+    # The menu opens below this toolbar, aligned to its right edge.
+    right = x + w - 22 * desktop.SCALE
+    rec.click((right, y + h + 74 * desktop.SCALE))  # bottom right
+    rec.pause(600)
+    rec.click((right - 14 * desktop.SCALE, y + h + 112 * desktop.SCALE))  # light
+    rec.pause(600)
+    rec.click(arrow)
+    rec.caption("Click Record or press Enter to start", top=True)
+    rec.goto((x + w - 54 * desktop.SCALE, y + h / 2))
+    rec.pause(1300)
+    rec.save(crop=(*logical(570, 240), *logical(710, 480)), width=960)
+    app.close()
+
+
+def start_take(app, rec):
+    """Record the scrollable Docs window with the default three-second countdown."""
+    rec.mouse(logical(925, 515))
+    rec.focus_window()
+    run("xdotool", "click", "1", "key", "r")
+    rec.rect("recording-bar")
+    run("xdotool", "key", "Return")
+    bar = app.wait_window(lambda w: w.h == 44 * desktop.SCALE)
+    rec.switch_window(bar)
+    rec.cursor("arrow")
+    time.sleep(4)
+
+
+def stop_take(app, rec):
+    rec.click(logical(70, 22), 360)
+    preview = app.wait_window(lambda w: w.w == 300 * desktop.SCALE and w.h > 150 * desktop.SCALE)
+    rec.switch_window(preview)
+    time.sleep(0.5)
+
+
+def recording_controls(layout):
+    app, rec = scene("recording-controls", layout)
+    start_take(app, rec)
+    rec.caption("Pause while you get ready for the next step", top=True)
+    rec.pause(650)
+    rec.click(logical(21, 22), 520)
+    rec.pause(600)
+    for offset in range(40, 441, 40):
+        app.scroll_file.write_text(str(offset))
+        rec.frame(70)
+    rec.caption("Resume when you’re ready", top=True)
+    rec.pause(700)
+    rec.click()
+    rec.pause(550)
+    rec.caption("Stop to preview the recording", top=True)
+    stop_take(app, rec)
+    rec.pause(800)
+    rec.caption("Play, edit or save the clip", top=True)
+    rec.goto(logical(112, 170), 600)
+    rec.pause(1300)
+    rec.save(crop=(*logical(570, 240), *logical(710, 480)), width=960)
+    app.close()
+
+
+def trim_and_edit(layout):
+    app, rec = scene("trim-and-edit", layout)
+    start_take(app, rec)
+    # Scroll during the take so seeking and trimming reveal different frames.
+    time.sleep(0.9)
+    for offset in range(0, 641, 32):
+        app.scroll_file.write_text(str(offset))
+        time.sleep(0.06)
+    time.sleep(0.7)
+    for offset in range(640, -1, -32):
+        app.scroll_file.write_text(str(offset))
+        time.sleep(0.06)
+    stop_take(app, rec)
+    rec.click(logical(112, 170), 80)
+    editor = app.wait_window(lambda w: "Trim & Edit" in w.name)
+    rec.switch_window(editor)
+    time.sleep(1.2)
+    rec.frames.clear()  # Start the demo in the editor, after the filmstrip loads.
+    rec.mouse(logical(245, 372))
+    rec.caption("Drag the blue handles to trim both ends")
+    rec.pause(700)
+    rec.drag(logical(26, 438), logical(105, 438), 560)
+    rec.pause(450)
+    rec.drag(logical(540, 438), logical(449, 438), 560)
+    rec.pause(550)
+    rec.caption("Choose a square crop and drag it into place")
+    rec.click(logical(850, 135), 680)
+    rec.pause(700)
+    rec.drag(logical(270, 219), logical(184, 219), 720)
+    rec.pause(750)
+    rec.caption("Choose Balanced for a smaller file")
+    rec.click(logical(808, 262), 640)
+    rec.pause(700)
+    rec.caption("Save as MP4 or GIF")
+    rec.goto(logical(862, 550), 440)
+    rec.pause(1300)
+    rec.save(crop=(editor.x, editor.y, editor.w, editor.h), width=1000)
+    app.close()
+
+
 def pick_window(layout):
     app, rec = scene("pick-window", layout)
     chat, term, docs = layout.windows
@@ -66,7 +204,7 @@ def select_region(layout):
     x, y, w, h = rec.rect("selection")
     rec.drag((x + w, y + h), (x + w - 200, y + h + 220), 800)
     rec.pause(300)
-    rec.caption("…or drag it somewhere else")
+    rec.caption("Drag inside the selection to move it", top=True)
     x, y, w, h = rec.rect("selection")
     rec.drag((x + w * 0.5, y + h * 0.4), (x + w * 0.5 - 60, y + h * 0.4 + 480), 900)
     rec.pause(1200)
@@ -87,7 +225,7 @@ def loupe(layout):
     rec.key("i", 700)
     rec.pause(900)
     x, y, w, h = desktop.DOCS
-    rec.save(crop=(x - 60, y - 40, w + 120, h + 80), width=900)
+    rec.save(crop=(x - 60, y - 220, w + 120, h + 320), width=900)
     app.close()
 
 
@@ -644,6 +782,10 @@ def copy_paste(layout):
 
 
 ALL = {
+    "full-screen": full_screen,
+    "recording-setup": recording_setup,
+    "recording-controls": recording_controls,
+    "trim-and-edit": trim_and_edit,
     "pick-window": pick_window,
     "select-region": select_region,
     "loupe": loupe,

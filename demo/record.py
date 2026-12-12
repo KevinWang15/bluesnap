@@ -42,6 +42,7 @@ SCROLL_FILE = WORK / "scroll-offset"
 BIN = Path(os.environ.get("BLUESNAP_BIN", ROOT / "target" / "debug" / "bluesnap"))
 SCALE = desktop.SCALE
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+IMPORT = ("magick", "import") if shutil.which("magick") else ("import",)
 
 
 def private_display():
@@ -148,6 +149,9 @@ class App:
         config = WORK / "config"
         shutil.rmtree(config, ignore_errors=True)
         (config / "bluesnap").mkdir(parents=True)
+        recordings = WORK / "recordings"
+        recordings.mkdir(exist_ok=True)
+        (config / "bluesnap" / "config.toml").write_text(f"save_dir = {json.dumps(str(recordings))}\n")
         if ai:
             path = config / "bluesnap" / "ai.json"
             path.write_text(json.dumps(ai))
@@ -159,6 +163,7 @@ class App:
             os.environ,
             GPUI_X11_SCALE_FACTOR=str(SCALE),
             XDG_CONFIG_HOME=str(config),
+            XDG_DATA_HOME=str(WORK / "data"),
             BLUESNAP_DEMO_SCREEN=str(WORK / "desktop.png"),
             BLUESNAP_DEMO_SCALE=str(SCALE),
             BLUESNAP_DEMO_WINDOWS=";".join(",".join(map(str, w)) for w in layout.windows),
@@ -233,6 +238,7 @@ class Rec:
         self.pos = (desktop.W // 2, desktop.H // 2)
         self.kind = "cross"
         self.text = None
+        self.caption_top = False
         self.focus = []  # rectangles the crop must include
         self.settle = 0.06
         self.mouse(self.pos)
@@ -246,15 +252,16 @@ class Rec:
         """Captures the whole (private) screen: every window, as composed."""
         time.sleep(self.settle)
         path = self.dir / f"{len(self.frames):04d}.bmp"
-        run("magick", "import", "-window", "root", f"bmp:{path}")
+        run(*IMPORT, "-window", "root", f"bmp:{path}")
         absolute = (self.pos[0] + self.win.x, self.pos[1] + self.win.y)
-        self.frames.append(dict(path=path, ms=ms, at=absolute, kind=self.kind, caption=self.text))
+        self.frames.append(dict(path=path, ms=ms, at=absolute, kind=self.kind, caption=self.text, top=self.caption_top))
 
     def pause(self, ms):
         self.frame(ms)
 
-    def caption(self, text):
+    def caption(self, text, *, top=False):
         self.text = text
+        self.caption_top = top
 
     def cursor(self, kind):
         self.kind = kind
@@ -405,7 +412,7 @@ class Rec:
             img.paste(sprite, (int(f["at"][0] - hx), int(f["at"][1] - hy)), sprite)
             img = img.crop((x, y, x + w, y + h)).resize((out_w, out_h), Image.LANCZOS)
             if f["caption"]:
-                draw_caption(img, f["caption"])
+                draw_caption(img, f["caption"], f["top"])
             digest = hashlib.md5(img.tobytes()).hexdigest()
             if digest == last_hash:
                 entries[-1][1] += f["ms"]
@@ -449,13 +456,14 @@ def cursor_sprite(kind):
     return img, (c, c)
 
 
-def draw_caption(img, text):
+def draw_caption(img, text, top):
     d = ImageDraw.Draw(img)
     f = ImageFont.truetype(FONT, max(15, img.width // 52))
     tw = d.textlength(text, font=f)
     pad_x, pad_y = f.size * 0.9, f.size * 0.55
     w, h = tw + 2 * pad_x, f.size + 2 * pad_y
-    x, y = (img.width - w) / 2, img.height - h - f.size * 0.8
+    x = (img.width - w) / 2
+    y = f.size * 0.8 if top else img.height - h - f.size * 0.8
     overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
     ImageDraw.Draw(overlay).rounded_rectangle((x, y, x + w, y + h), h / 2, fill=(15, 15, 20, 215))
     img.paste(overlay, (0, 0), overlay)
