@@ -139,7 +139,7 @@ fn dim_and_border_rects(
 /// preview beside it. The platform makes the entire dim layer click-through so
 /// clicking anywhere outside (or inside) the hole passes straight through
 /// without raising it above the bar.
-struct Dim {
+pub(crate) struct Dim {
     screen_px: (i32, i32),
     hole_px: PixelRect,
     preview: Option<(PxRect, Arc<RenderImage>)>,
@@ -147,6 +147,10 @@ struct Dim {
 }
 
 impl Dim {
+    pub(crate) fn new(screen: (i32, i32), hole: PixelRect) -> Self {
+        Self { screen_px: screen, hole_px: hole, preview: None, session: None }
+    }
+
     fn set_preview(&mut self, next: Option<(PxRect, Arc<RenderImage>)>, window: &mut Window) {
         if let Some((_, old)) = std::mem::replace(&mut self.preview, next) {
             window.drop_image(old).ok();
@@ -223,21 +227,21 @@ pub struct ScrollingCapture {
 
 fn bar_groups(mode: CaptureMode) -> &'static [&'static [Action]] {
     match mode {
-        CaptureMode::Standard => toolbar::SCROLLING_BAR,
+        CaptureMode::Standard | CaptureMode::Record => toolbar::SCROLLING_BAR,
         CaptureMode::ForEditor => toolbar::SCROLLING_FOR_EDITOR_BAR,
     }
 }
 
 /// Device-pixel rectangle -> gpui bounds (logical, in gpui's coordinate space
 /// for windows on that display).
-fn logical_bounds(display_origin: gpui::Point<gpui::Pixels>, r: PixelRect, scale: f32) -> Bounds<gpui::Pixels> {
+pub(crate) fn logical_bounds(display_origin: gpui::Point<gpui::Pixels>, r: PixelRect, scale: f32) -> Bounds<gpui::Pixels> {
     Bounds::new(
         point(display_origin.x + px(r.x as f32 / scale), display_origin.y + px(r.y as f32 / scale)),
         size(px(r.width as f32 / scale), px(r.height as f32 / scale)),
     )
 }
 
-fn helper_window_options(bounds: Bounds<gpui::Pixels>, display: gpui::DisplayId, transparent: bool) -> WindowOptions {
+pub(crate) fn helper_window_options(bounds: Bounds<gpui::Pixels>, display: gpui::DisplayId, transparent: bool) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
@@ -314,7 +318,7 @@ pub fn start(
                     }
                 })
                 .detach();
-                Dim { screen_px: screen, hole_px: rect, preview: None, session: None }
+                Dim::new(screen, rect)
             })
         },
     )?;
@@ -689,7 +693,7 @@ impl Render for ScrollingCapture {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let groups = bar_groups(self.mode);
         let toolbar_mode = match self.mode {
-            CaptureMode::Standard => toolbar::ToolbarMode::Capture,
+            CaptureMode::Standard | CaptureMode::Record => toolbar::ToolbarMode::Capture,
             CaptureMode::ForEditor => toolbar::ToolbarMode::CaptureForEditor,
         };
         if crate::demo::enabled() {

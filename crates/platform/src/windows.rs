@@ -1,5 +1,7 @@
 //! Windows backend: GDI capture, `EnumWindows` + DWM for window bounds.
 
+mod audio;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -270,6 +272,72 @@ impl Platform for Native {
             // No CAPTUREBLT: with DWM it isn't needed, and it makes the cursor flicker
             // when called many times a second.
             capture_rect(&rc, SRCCOPY)
+        })
+    }
+
+    fn record_window(&self, display: &DisplayInfo, window: CapturedWindow) -> anyhow::Result<(Image, PixelRect)> {
+        use windows_sys::Win32::Graphics::Gdi::SetWindowOrgEx;
+        use windows_sys::Win32::Storage::Xps::PrintWindow;
+        with_per_monitor_dpi(|| unsafe {
+            let hwnd = window.hwnd as HWND;
+            let mut outer: RECT = zeroed();
+            anyhow::ensure!(IsIconic(hwnd) == FALSE && IsWindowVisible(hwnd) != FALSE
+                && GetWindowRect(hwnd, &mut outer) != FALSE, "The recorded window closed or was minimized");
+            let frame = frame_bounds(hwnd).context("Could not read the window frame")?;
+            let b = window.border;
+            let rect = PixelRect {
+                x: frame.left + b - display.bounds.x as i32,
+                y: frame.top + b - display.bounds.y as i32,
+                width: frame.right - frame.left - b * 2,
+                height: frame.bottom - frame.top - b * 2,
+            };
+            anyhow::ensure!((rect.width, rect.height) == (window.bounds.width, window.bounds.height),
+                "The recorded window changed size");
+            let image = capture_dib(rect.width, rect.height, |mem, _| {
+                // Print the window itself, excluding the invisible resize frame.
+                SetWindowOrgEx(mem, frame.left + b - outer.left, frame.top + b - outer.top, null_mut());
+                PrintWindow(hwnd, mem, 2) // PW_RENDERFULLCONTENT
+            })?;
+            Ok((image, rect))
+        })
+    }
+
+    fn recording_input(&self, display: &DisplayInfo, shortcuts: bool) -> crate::recording::Input {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        let down = |vk| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 };
+        let shortcut = if shortcuts {
+            crate::recording::shortcut(
+                &[(down(VK_CONTROL), "Ctrl"), (down(VK_MENU), "Alt"),
+                  (down(VK_LWIN) || down(VK_RWIN), "Win"), (down(VK_SHIFT), "Shift")],
+                &std::array::from_fn(|i| VK_A + i as u16),
+                &[(VK_RETURN, "Enter"), (VK_TAB, "Tab"), (VK_ESCAPE, "Esc"), (VK_LEFT, "Left"),
+                  (VK_RIGHT, "Right"), (VK_UP, "Up"), (VK_DOWN, "Down"), (VK_BACK, "Backspace")],
+                down,
+            )
+        } else { None };
+        let pointer = with_per_monitor_dpi(|| {
+            let mut p = POINT { x: 0, y: 0 };
+            (unsafe { GetCursorPos(&mut p) } != FALSE).then_some((p.x - display.bounds.x as i32, p.y - display.bounds.y as i32))
+        });
+        crate::recording::Input { pointer, pressed: down(VK_LBUTTON) || down(VK_RBUTTON), shortcut }
+    }
+
+    fn recording_audio(&self, system: bool) -> anyhow::Result<Box<dyn crate::recording::Audio>> {
+        audio::open(system)
+    }
+
+    fn place_recording_backdrop(&self, window: WindowRef, display: &DisplayInfo) -> anyhow::Result<()> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::HWND_BOTTOM;
+        let hwnd = raw_win32_hwnd(window.0)?;
+        let b = display.bounds;
+        with_per_monitor_dpi(|| unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW) as isize;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
+            if SetWindowPos(hwnd, HWND_BOTTOM, b.x as i32, b.y as i32, b.width as i32, b.height as i32,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW) == FALSE {
+                bail!("Could not place recording backdrop. {}", std::io::Error::last_os_error());
+            }
+            Ok(())
         })
     }
 
@@ -805,8 +873,16 @@ fn monitor_scale(monitor: HMONITOR) -> f32 {
 /// BitBlt of the desktop into a top-down 32-bit DIB, which is BGRX.
 fn capture_rect(rc: &RECT, rop: ROP_CODE) -> anyhow::Result<Image> {
     let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    capture_dib(w, h, |mem, screen| unsafe { BitBlt(mem, 0, 0, w, h, screen, rc.left, rc.top, rop) })
+}
+
+fn capture_dib(
+    w: i32,
+    h: i32,
+    draw: impl FnOnce(windows_sys::Win32::Graphics::Gdi::HDC, windows_sys::Win32::Graphics::Gdi::HDC) -> i32,
+) -> anyhow::Result<Image> {
     if w <= 0 || h <= 0 {
-        bail!("empty monitor rectangle");
+        bail!("empty capture rectangle");
     }
     unsafe {
         let screen = GetDC(null_mut());
@@ -834,10 +910,10 @@ fn capture_rect(rc: &RECT, rop: ROP_CODE) -> anyhow::Result<Image> {
             Err(anyhow::anyhow!("CreateDIBSection failed"))
         } else {
             let old = SelectObject(mem, bitmap);
-            let ok = BitBlt(mem, 0, 0, w, h, screen, rc.left, rc.top, rop);
+            let ok = draw(mem, screen);
             SelectObject(mem, old);
             if ok == FALSE {
-                Err(anyhow::anyhow!("BitBlt failed: {}", std::io::Error::last_os_error()))
+                Err(anyhow::anyhow!("GDI capture failed: {}", std::io::Error::last_os_error()))
             } else {
                 let len = w as usize * h as usize * 4;
                 let bgrx = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
@@ -889,6 +965,8 @@ fn visible_windows(monitor: &RECT, work: &RECT, scale: f32) -> Vec<CapturedWindo
                 bottom: frame.bottom - border,
             };
             CapturedWindow {
+                hwnd: hwnd as isize,
+                border,
                 bounds: PixelRect {
                     x: r.left - monitor.left,
                     y: r.top - monitor.top,

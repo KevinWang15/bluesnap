@@ -261,7 +261,9 @@ enum Workspace {
     Capture {
         doc: Document,
         /// Candidate windows, topmost first: (bounds clipped to the screenshot, full outline).
-        windows: Vec<(Rect, Box<dyn PickableWindow>)>,
+        windows: Vec<(Rect, Box<dyn PickableWindow>, usize)>,
+        /// Original index in the supplied window list, even for square windows.
+        picked: Option<usize>,
         hover: Option<Rect>,
         /// Outline of the window under the pointer, when `hover` is a window.
         hover_window: Option<usize>,
@@ -334,10 +336,11 @@ impl Editor {
         let bounds = doc.bounds();
         let windows = windows
             .into_iter()
-            .filter_map(|w| Some((w.bounds().intersect(&bounds)?, Box::new(w) as Box<dyn PickableWindow>)))
+            .enumerate()
+            .filter_map(|(i, w)| Some((w.bounds().intersect(&bounds)?, Box::new(w) as Box<dyn PickableWindow>, i)))
             .collect();
         let mut editor = Self::with_workspace(
-            Workspace::Capture { doc, windows, hover: None, hover_window: None, selection: None, snapped: None },
+            Workspace::Capture { doc, windows, picked: None, hover: None, hover_window: None, selection: None, snapped: None },
             Vec::new(),
             fonts,
             scale,
@@ -978,6 +981,13 @@ impl Editor {
         }
     }
 
+    pub fn picked_window(&self) -> Option<usize> {
+        match &self.workspace {
+            Workspace::Capture { picked, .. } => *picked,
+            _ => None,
+        }
+    }
+
     pub fn selection(&self) -> Option<Rect> {
         match &self.workspace {
             Workspace::Capture { selection, .. } => *selection,
@@ -1593,7 +1603,7 @@ impl Editor {
         let p = self.pointer;
         if let Workspace::Capture { doc, windows, hover, hover_window, .. } = &mut self.workspace {
             let bounds = doc.bounds();
-            *hover_window = windows.iter().position(|(clipped, _)| clipped.contains(p));
+            *hover_window = windows.iter().position(|(clipped, _, _)| clipped.contains(p));
             *hover = Some(hover_window.map_or(bounds, |i| windows[i].0));
         }
     }
@@ -1952,12 +1962,16 @@ impl Editor {
                 let screen = self.screen();
                 let r = Rect::from_points(start, p).intersect(&screen);
                 let min = DRAG_THRESHOLD * self.ui_scale;
-                if let Workspace::Capture { selection, hover, hover_window, snapped, windows, .. } = &mut self.workspace {
+                if let Workspace::Capture { selection, hover, hover_window, snapped, windows, picked, .. } = &mut self.workspace {
                     self.content_revision += 1;
-                    (*selection, *snapped) = match r {
-                        Some(r) if moved && r.w >= min && r.h >= min => (Some(r.round()), None),
+                    (*selection, *snapped, *picked) = match r {
+                        Some(r) if moved && r.w >= min && r.h >= min => (Some(r.round()), None, None),
                         // A click picks the window under the pointer, outline and all.
-                        _ => (*hover, hover_window.map(|i| windows[i].1.outline()).filter(WindowOutline::is_rounded)),
+                        _ => (
+                            *hover,
+                            hover_window.map(|i| windows[i].1.outline()).filter(WindowOutline::is_rounded),
+                            hover_window.map(|i| windows[i].2),
+                        ),
                     };
                 }
             }
@@ -1967,12 +1981,13 @@ impl Editor {
                 } else {
                     self.touch();
                 }
-                if let Workspace::Capture { selection, snapped, .. } = &mut self.workspace {
+                if let Workspace::Capture { selection, snapped, picked, .. } = &mut self.workspace {
                     *selection = selection.map(|s| s.round());
                     // Any change to a snapped selection makes it a plain region.
                     if *selection != Some(orig.round()) {
                         self.content_revision += 1;
                         *snapped = None;
+                        *picked = None;
                     }
                 }
             }
@@ -2140,7 +2155,7 @@ impl Editor {
         if !self.elements.is_empty() {
             return RightClick::Handled;
         }
-        let Workspace::Capture { selection, snapped, .. } = &mut self.workspace else {
+        let Workspace::Capture { selection, snapped, picked, .. } = &mut self.workspace else {
             return RightClick::Handled;
         };
         if selection.is_none() {
@@ -2149,6 +2164,7 @@ impl Editor {
         self.content_revision += 1;
         *selection = None;
         *snapped = None;
+        *picked = None;
         self.history.clear();
         self.redo_history.clear();
         self.tool = None;
@@ -3599,6 +3615,17 @@ mod tests {
         assert_eq!(e.active_rect(), Some(e.screen()));
         click(&mut e, 60.0, 60.0);
         assert_eq!(e.selection(), Some(Rect::new(50.0, 50.0, 100.0, 100.0)));
+    }
+
+    #[test]
+    fn window_identity_survives_offscreen_filtering_until_the_selection_moves() {
+        let doc = Document::from_rgba(400, 300, vec![255; 400 * 300 * 4]).unwrap();
+        let windows = [Rect::new(-50., 0., 10., 10.), Rect::new(20., 20., 100., 100.)];
+        let mut e = Editor::new(doc, Arc::new(Fonts::empty()), windows, 1.);
+        click(&mut e, 50., 50.);
+        assert_eq!(e.picked_window(), Some(1));
+        drag(&mut e, (60., 60.), (90., 90.));
+        assert_eq!(e.picked_window(), None);
     }
 
     #[test]

@@ -46,6 +46,8 @@ pub(crate) fn create(
     on_command: Box<dyn Fn(TrayCommand) + Send + Sync>,
 ) -> anyhow::Result<Tray> {
     let capture = MenuItem::with_id("capture", format!("Take Screenshot ({hotkey})"), true, None);
+    let record = MenuItem::with_id("record", "Record Screen…", true, None);
+    let pause = MenuItem::with_id("pause_recording", "Pause Recording", false, None);
     let open_editor = MenuItem::with_id("open_editor", editor_menu_label(editor_hotkey), true, None);
     let open_bs = MenuItem::with_id("open_bs", "Open .bs File…", true, None);
     let settings = MenuItem::with_id("settings", "Edit Settings…", true, None);
@@ -56,6 +58,8 @@ pub(crate) fn create(
     let menu = Menu::new();
     menu.append_items(&[
         &capture,
+        &record,
+        &pause,
         &open_editor,
         &open_bs,
         &PredefinedMenuItem::separator(),
@@ -71,6 +75,8 @@ pub(crate) fn create(
         let on_command = on_command.clone();
         move |event: MenuEvent| match event.id.0.as_str() {
             "capture" => on_command(TrayCommand::Capture),
+            "record" => on_command(TrayCommand::Record),
+            "pause_recording" => on_command(TrayCommand::PauseRecording),
             "open_editor" => on_command(TrayCommand::OpenEditor),
             "open_bs" => on_command(TrayCommand::OpenBsFile),
             "settings" => on_command(TrayCommand::EditSettings),
@@ -100,7 +106,14 @@ pub(crate) fn create(
     let tray = builder.build().context("creating tray icon")?;
     // The menu checks or unchecks the item itself when clicked; the app sets
     // it again once it knows whether the change worked.
+    let recording_tray = tray.clone();
     Ok(Tray {
+        update_recording: Box::new(move |time, paused| {
+            record.set_text(time.map(|t| format!("Stop Recording ({t})")).unwrap_or_else(|| "Record Screen…".into()));
+            pause.set_enabled(time.is_some());
+            pause.set_text(if paused { "Resume Recording" } else { "Pause Recording" });
+            recording_tray.set_title(time);
+        }),
         update_hotkey: Box::new(move |spec| {
             capture.set_text(format!("Take Screenshot ({spec})"));
             if let Err(e) = tray.set_tooltip(Some(format!("bluesnap ({spec})"))) {

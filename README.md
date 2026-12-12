@@ -1,6 +1,6 @@
 # bluesnap
 
-A fast screenshot tool for Windows and macOS, written in Rust with [GPUI](https://github.com/KevinWang15/gpui).
+A fast screenshot and [screen recording](#screen-recording) tool for Windows and macOS, written in Rust with [GPUI](https://github.com/KevinWang15/gpui).
 
 | | |
 |---|---|
@@ -141,9 +141,8 @@ Press the hotkey, then:
   Right-click goes back to window picking, or exits when nothing is selected.
 
 bluesnap lives in the system tray (Windows) or menu bar (macOS). Its menu has
-Take Screenshot, Open Editor, Open .bs File…, Edit Settings…, AI Settings…, a
-start-at-login check item and Quit;
-on Windows, left-clicking the tray icon also takes a screenshot. The check item,
+Take Screenshot, Record Screen…, Open Editor, Open .bs File…, Edit Settings…, AI Settings…, a
+start-at-login check item and Quit. On Windows, left-clicking the tray icon also takes a screenshot. The check item,
 **Start with Windows** (a `bluesnap` value in
 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`) or **Open at
 Login** on macOS (`~/Library/LaunchAgents/com.kevinwang15.bluesnap.plist`), starts
@@ -156,6 +155,62 @@ Both settings are stored in `config.toml`, created on first run in the OS config
 (`%APPDATA%\bluesnap\` on Windows, `~/Library/Application Support/bluesnap/` on macOS).
 If bluesnap ever crashes, the details are appended to `crash.log` in the same
 folder.
+
+## Screen recording
+
+Recording requires a separate **FFmpeg** installation with `libx264`, AAC and
+the GIF palette filters. Camera capture also uses DirectShow on Windows or
+AVFoundation on macOS. Put `ffmpeg.exe` or `ffmpeg` beside the app executable
+or on `PATH`, then restart bluesnap. On macOS, the app also checks
+`/opt/homebrew/bin` and `/usr/local/bin`. Set `BLUESNAP_FFMPEG` to the full
+executable path to override discovery. Screenshots work without FFmpeg.
+
+1. Choose **Record Screen…** in the tray or menu bar. Click a window or drag
+   an area and press **Enter**. Press **F** to record the whole display.
+   You can also press **R** in a regular screenshot session or use the
+   red camera button on a selection. With no selection, **R** uses the full display.
+2. Pick **MP4** (H.264, up to 60 fps) or **GIF** (silent loop, up to 24 fps).
+   Adjust area dimensions, maximum height, quality, countdown and control
+   placement. Window mode follows the selected window. Closing or resizing
+   the window can end the recording early and save the frames captured so far.
+3. Use **Pointer** for cursor size, smoothing, click highlights and click zoom.
+   **Keys** shows modifier shortcuts and navigation keys across apps. Ordinary
+   typing stays hidden. **Camera** supports a circle, square or full-frame
+   camera view. **Desktop** can cover desktop icons with a temporary background
+   and open Focus settings for manually silencing notifications.
+4. Click **Start recording**. Pause, resume or stop from the floating bar
+   or the tray menu. The capture hotkey also stops. When available,
+   **Ctrl+Alt+P** on Windows or **Ctrl+Cmd+P** on macOS toggles pause.
+   Confirm **Discard** on the bar to delete the unfinished take.
+5. Stop saves a timestamped file in the configured save folder (normally
+   Pictures). The review window lets you play, reveal or copy the saved file.
+   Drag either end of the trim range, adjust volume, aspect ratio, background or motion blur,
+   then choose **Export as…** to write a separate MP4 or GIF.
+
+**Quality and file size.** The default is H.264 MP4 at 30 fps with a 1080p
+height limit. Balanced uses x264 at CRF 22. The bitrate varies with the
+content, so a mostly static desktop takes less space than a playing video.
+Choose Compact (CRF 26) for smaller files or High (CRF 15) for fine detail.
+Lower the frame rate to 15 fps for slides or slow walkthroughs to reduce CPU
+use. Sound adds one AAC track at 128 kbps stereo or 96 kbps mono. Changing
+only the volume or muting an MP4 preserves the original H.264 video stream.
+
+**Privacy.** The recording captures live content. Screenshot annotations and
+redactions do not cover the video. Camera, shortcut display, microphone and
+computer audio start off for each take. MP4 can mix the default microphone
+with system-wide audio, including sounds from other apps in window mode.
+Allow screen, camera, microphone and input monitoring access as needed.
+Computer audio requires macOS 13 or newer on Mac. Recordings and temporary
+tracks stay in the chosen save folder. Effects are rendered into the video
+during capture.
+
+To exercise the media pipeline on Linux, install FFmpeg and ffprobe and
+provide a desktop PNG at least 320 × 240 pixels. The test uses the demo
+capture backend and a generated camera feed.
+
+```sh
+BLUESNAP_DEMO_SCREEN=/path/to/desktop.png cargo test -p bluesnap recording:: -- --include-ignored
+```
 
 ## AI features
 
@@ -213,6 +268,8 @@ crates/
               windows.rs  GDI capture, EnumWindows + DWM window bounds, topmost overlay,
                           Win32 `.png` / `.bs` save & open dialogs
               macos.rs    CoreGraphics capture and window list, AppKit overlay & panels
+              recording.rs, windows/audio.rs, recording_audio.m
+                          pointer and shortcut state, WASAPI and macOS audio capture
               linux.rs    stub (builds, capture returns an error) plus demo mode
   ocr/        bluesnap-ocr: embedded PP-OCRv6 models (small det + medium rec) run by tract.
   ai/         bluesnap-ai: optional AI endpoints (settings, Responses / Decisions API
@@ -220,7 +277,8 @@ crates/
   app/        bluesnap: the GPUI frontend.
               canvas_view.rs    first-class canvas view shared by the capture overlay
                                 and the multi-image Composition Editor
-              capture.rs        configurable capture entry point (Standard / ForEditor)
+              capture.rs        configurable capture entry point (Standard / ForEditor / Record)
+              recording/        setup, capture loop, effects, camera, controls, FFmpeg and review
               editor_window.rs  Composition Editor session & `.bs` / image file loader
               scrolling.rs      scrolling capture session (dim layer, bar, stitching loop)
               toolbar.rs        reusable toolbars, style bars, and layer-order controls

@@ -61,6 +61,7 @@ pub enum Action {
     Tool(Tool),
     Undo,
     Redo,
+    Record,
     Scrolling,
     ToText,
     /// Sends the capture (raw image + unflattened annotations) into the Editor.
@@ -88,6 +89,7 @@ impl Action {
             Action::Tool(Tool::Text) => "icons/text.svg",
             Action::Undo => "icons/undo.svg",
             Action::Redo => "icons/redo.svg",
+            Action::Record => "icons/record.svg",
             Action::Scrolling => "icons/scroll.svg",
             Action::ToText => "icons/ocr.svg",
             Action::AddToEditor => "icons/edit.svg",
@@ -132,6 +134,7 @@ impl Action {
                     "Redo (Ctrl+Shift+Z)"
                 }
             }
+            Action::Record => "Record screen (R)",
             Action::Scrolling => "Scrolling screenshot: scroll the window to capture more",
             Action::ToText => "To text: copy the text in the selection",
             Action::AddToEditor => "Add to editor",
@@ -157,7 +160,7 @@ impl Action {
     fn color(self) -> Hsla {
         match self {
             Action::AddImage | Action::Done => hsla(THEME_BLUE),
-            Action::Cancel => hsla(Color::rgb(0xF5222D)),
+            Action::Cancel | Action::Record => hsla(Color::rgb(0xF5222D)),
             _ => hsla(Color::rgb(0x333333)),
         }
     }
@@ -191,7 +194,7 @@ pub const FINISH: [Action; 3] = [Action::Save, Action::Cancel, Action::Done];
 pub const CAPTURE_TOOLBAR: &[&[Action]] = &[
     &TOOLS,
     &[Action::Undo, Action::Redo],
-    &[Action::Scrolling, Action::ToText, Action::AddToEditor, FINISH[0], FINISH[1], FINISH[2]],
+    &[Action::Record, Action::Scrolling, Action::ToText, Action::AddToEditor, FINISH[0], FINISH[1], FINISH[2]],
 ];
 
 /// Capture overlay toolbar when capturing a new image from inside the Editor:
@@ -1262,10 +1265,10 @@ mod tests {
     #[test]
     fn panel_size_counts_buttons_separators_and_gaps() {
         let frame = 2.0 * (BORDER + PAD);
-        // CAPTURE_TOOLBAR: 9 tools | Undo, Redo | Scrolling, ToText, AddToEditor, Save, Cancel, Done = 17 buttons, 2 separators, 18 gaps.
-        assert_eq!(panel_size(CAPTURE_TOOLBAR, 0.0), (frame + 17.0 * BUTTON + 2.0 * SEP + 18.0 * GAP, 42.0));
-        // CAPTURE_FOR_EDITOR_TOOLBAR hides AddToEditor: one button + gap narrower.
-        assert_eq!(panel_size(CAPTURE_TOOLBAR, 0.0).0 - panel_size(CAPTURE_FOR_EDITOR_TOOLBAR, 0.0).0, BUTTON + GAP);
+        // CAPTURE_TOOLBAR: 9 tools | Undo, Redo | Record, Scrolling, ToText, AddToEditor, Save, Cancel, Done = 18 buttons, 2 separators, 19 gaps.
+        assert_eq!(panel_size(CAPTURE_TOOLBAR, 0.0), (frame + 18.0 * BUTTON + 2.0 * SEP + 19.0 * GAP, 42.0));
+        // CAPTURE_FOR_EDITOR_TOOLBAR hides Record and AddToEditor.
+        assert_eq!(panel_size(CAPTURE_TOOLBAR, 0.0).0 - panel_size(CAPTURE_FOR_EDITOR_TOOLBAR, 0.0).0, 2.0 * (BUTTON + GAP));
         // EDITOR_TOOLBAR starts with AddImage and includes Background (editor-only).
         assert_eq!(EDITOR_TOOLBAR[0][0], Action::AddImage);
         assert!(EDITOR_TOOLBAR.iter().flat_map(|g| g.iter()).any(|&a| a == Action::Background));

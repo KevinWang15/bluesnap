@@ -48,6 +48,12 @@
     <!-- Menu bar app by default; standalone .bs editor switches to Regular at runtime. -->
     <key>LSUIElement</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Include microphone audio in screen recordings when you turn it on.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Include your camera in screen recordings when you turn it on.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Include computer audio in screen recordings when you turn it on.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>UTExportedTypeDeclarations</key>

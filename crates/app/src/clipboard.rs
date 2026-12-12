@@ -60,6 +60,10 @@ impl EditorClipboard {
         async move { rx.await.context("Clipboard worker stopped")? }
     }
 
+    pub fn copy_file(&self, path: String) -> impl Future<Output = Result<()>> + use<> {
+        self.run(move |clipboard| clipboard.set_files(vec![path]).map_err(anyhow::Error::from_boxed))
+    }
+
     pub fn copy(&self, content: CopyContent) -> impl Future<Output = Result<()>> + use<> {
         self.run(move |clipboard| match content {
             CopyContent::Text(text) => clipboard.set_text(text).map_err(anyhow::Error::from_boxed),

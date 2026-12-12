@@ -15,6 +15,7 @@ mod editor_window;
 mod gpu_image;
 mod loupe;
 mod output;
+mod recording;
 mod run_mode;
 mod scrolling;
 mod text_field;
@@ -73,6 +74,7 @@ pub struct AppState {
     pub(crate) hidden_editor: Option<gpui::WindowHandle<canvas_view::CanvasView>>,
     /// The running scrolling capture, if any.
     pub scrolling: Option<gpui::WeakEntity<scrolling::ScrollingCapture>>,
+    pub(crate) recorder: recording::Recorder,
     /// The 3-second launch corner toast, if still visible.
     pub(crate) startup_toast: Option<AnyWindowHandle>,
     /// Global hotkey manager; kept alive for the lifetime of the app and shared
@@ -164,6 +166,7 @@ fn main() {
             editors: Vec::new(),
             hidden_editor: None,
             scrolling: None,
+            recorder: Default::default(),
             startup_toast: None,
             hotkeys,
             capture_hotkey,
@@ -385,6 +388,8 @@ fn init_hotkeys(
                     capture::start_capture(cx);
                 } else if state.editor_hotkey.is_some_and(|key| key.id() == event.id) {
                     editor_window::open_new_empty(cx);
+                } else if recording::is_pause_shortcut(event.id, cx) {
+                    recording::pause(cx);
                 } else if event.id == escape_id {
                     scrolling::cancel_active(cx);
                 }
@@ -409,6 +414,13 @@ fn create_tray(platform: &Native, hotkey: &str, editor_hotkey: &str, cx: &mut Ap
                     cx.background_executor().timer(Duration::from_millis(200)).await;
                     cx.update(capture::start_capture);
                 }
+                TrayCommand::Record => {
+                    if !cx.update(recording::stop) {
+                        cx.background_executor().timer(Duration::from_millis(200)).await;
+                        cx.update(|cx| capture::start_with_mode(capture::CaptureMode::Record, cx));
+                    }
+                }
+                TrayCommand::PauseRecording => cx.update(recording::pause),
                 TrayCommand::OpenEditor => {
                     cx.update(editor_window::open_new_empty);
                 }
@@ -436,7 +448,13 @@ fn create_tray(platform: &Native, hotkey: &str, editor_hotkey: &str, cx: &mut Ap
                     });
                 }
                 TrayCommand::Quit => {
-                    cx.update(|cx| cx.quit());
+                    cx.update(|cx| {
+                        if recording::stop(cx) {
+                            cx.global_mut::<AppState>().recorder.quit_after_stop = true;
+                        } else {
+                            cx.quit();
+                        }
+                    });
                 }
             }
         }

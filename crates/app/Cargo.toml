@@ -1,6 +1,6 @@
 [package]
 name = "bluesnap"
-description = "Fast screenshot tool with window picking and annotations"
+description = "Screenshot and screen recording tool with window picking and annotations"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -24,6 +24,8 @@ gpui_platform = { git = "https://github.com/KevinWang15/gpui", rev = "978bac0ffc
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
+tiny-skia = "0.12"
 toml = "0.9"
 toml_edit = "0.25"
 

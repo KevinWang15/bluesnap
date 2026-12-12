@@ -37,7 +37,7 @@ identity=$(security find-identity -v -p codesigning "$keychain" |
     awk -v team="(${MAC_TEAM_ID:?})\"" '/"Developer ID Application: / && index($0, team) {print $2}')
 [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]] || { echo 'Expected exactly one Developer ID Application identity for this team.' >&2; exit 1; }
 
-codesign --force --options runtime --timestamp --sign "$identity" "$app"
+codesign --force --options runtime --timestamp --entitlements "$(dirname "$0")/bluesnap.entitlements" --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
 ditto -c -k --keepParent "$app" "$work/submit.zip"
 xcrun notarytool store-credentials signing --keychain "$keychain" \

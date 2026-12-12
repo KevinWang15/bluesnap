@@ -22,6 +22,8 @@ pub enum CaptureMode {
     /// `Cancel`, and `Done` (copy to clipboard).
     #[default]
     Standard,
+    /// Recording picker opened from the resident menu.
+    Record,
     /// Triggered by the Editor's `"Add image"` button: hides `Add to editor`,
     /// overrides `Done` ("Tick") to append the captured slice to the Editor,
     /// and restores the hidden Editor window when finished or cancelled.
@@ -39,6 +41,7 @@ pub struct CapturedSlice {
 /// Default hotkey / tray action: start a standalone capture, or finish a
 /// running scrolling capture.
 pub fn start_capture(cx: &mut App) {
+    if crate::recording::stop(cx) { return }
     if let Some(session) = cx.global_mut::<AppState>().scrolling.take() {
         session.update(cx, |s, cx| s.finish(Finish::Copy, cx)).ok();
         return;
@@ -48,7 +51,7 @@ pub fn start_capture(cx: &mut App) {
 
 /// Starts a screenshot capture in `mode`.
 pub fn start_with_mode(mode: CaptureMode, cx: &mut App) {
-    if cx.global::<AppState>().overlay.is_some() {
+    if crate::recording::busy(cx) || cx.global::<AppState>().overlay.is_some() || cx.global::<AppState>().scrolling.is_some() {
         log::debug!("capture ignored: an overlay is already open");
         if mode == CaptureMode::ForEditor {
             crate::editor_window::restore_if_hidden(cx);
@@ -68,11 +71,14 @@ pub fn start_with_mode(mode: CaptureMode, cx: &mut App) {
 }
 
 fn launch_overlay(mode: CaptureMode, cx: &mut App) {
-    if cx.global::<AppState>().overlay.is_some() {
+    if cx.global::<AppState>().overlay.is_some() || crate::recording::busy(cx) {
         return;
     }
     if let Err(e) = open_overlay(mode, cx) {
         log::error!("capture failed: {e:#}");
+        if mode == CaptureMode::Record {
+            crate::show_error(format!("Cannot select a recording area. {e:#}"), cx);
+        }
         if mode == CaptureMode::ForEditor {
             crate::editor_window::restore_if_hidden(cx);
         }
@@ -101,11 +107,12 @@ fn open_overlay(mode: CaptureMode, cx: &mut App) -> anyhow::Result<()> {
     let scale = capture.display.scale_factor;
     let doc = Document::from_rgba(width, height, rgba).context("bad capture buffer")?;
     let fonts = cx.global::<AppState>().fonts.clone();
-    let editor = Editor::new(doc, fonts, capture.windows, scale);
+    let editor = Editor::new(doc, fonts, capture.windows.iter().copied(), scale);
     let permission_url = capture.permission_missing.then(|| platform.permission_settings_url()).flatten();
     let surface = Surface::Capture {
         display: capture.display.clone(),
         gpui_display: display.id(),
+        windows: capture.windows,
         permission_url,
         mode,
         screenshot,

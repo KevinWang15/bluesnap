@@ -91,6 +91,7 @@ pub enum Surface {
     Capture {
         display: DisplayInfo,
         gpui_display: DisplayId,
+        windows: Vec<bluesnap_platform::CapturedWindow>,
         permission_url: Option<&'static str>,
         mode: CaptureMode,
         screenshot: ImageTiles,
@@ -364,6 +365,7 @@ impl CanvasView {
     fn toolbar_groups(&self) -> &'static [&'static [Action]] {
         match &self.surface {
             Surface::Capture { mode: CaptureMode::Standard, .. } => toolbar::CAPTURE_TOOLBAR,
+            Surface::Capture { mode: CaptureMode::Record, .. } => &[&[Action::Record, Action::Cancel]],
             Surface::Capture { mode: CaptureMode::ForEditor, .. } => toolbar::CAPTURE_FOR_EDITOR_TOOLBAR,
             Surface::Editor { .. } => toolbar::EDITOR_TOOLBAR,
         }
@@ -371,7 +373,7 @@ impl CanvasView {
 
     fn toolbar_mode(&self) -> toolbar::ToolbarMode {
         match &self.surface {
-            Surface::Capture { mode: CaptureMode::Standard, .. } => toolbar::ToolbarMode::Capture,
+            Surface::Capture { mode: CaptureMode::Standard | CaptureMode::Record, .. } => toolbar::ToolbarMode::Capture,
             Surface::Capture { mode: CaptureMode::ForEditor, .. } => toolbar::ToolbarMode::CaptureForEditor,
             Surface::Editor { .. } => toolbar::ToolbarMode::Editor,
         }
@@ -655,6 +657,7 @@ impl CanvasView {
             Action::Redo => {
                 self.editor.redo();
             }
+            Action::Record => self.record(false, window, cx),
             Action::Scrolling => self.start_scrolling_capture(window, cx),
             Action::ToText => self.extract_text(window, cx),
             Action::AddToEditor => self.send_capture_to_editor(window, cx),
@@ -704,6 +707,9 @@ impl CanvasView {
     }
 
     pub fn finish(&mut self, how: Finish, window: &mut Window, cx: &mut Context<Self>) {
+        if self.capture_mode() == Some(CaptureMode::Record) && how != Finish::Cancel {
+            return self.record(false, window, cx);
+        }
         // In the Composition Editor, `Save` keeps the session open so the user
         // can save a `.bs` project and continue editing or click `Tick` to copy.
         if !self.is_capture() && how == Finish::Save {
@@ -767,7 +773,7 @@ impl CanvasView {
             Finish::Cancel => {
                 self.drop_gpu_images(window);
                 window.remove_window();
-                if mode == Some(CaptureMode::Standard) {
+                if matches!(mode, Some(CaptureMode::Standard | CaptureMode::Record)) {
                     bluesnap_platform::native().restore_previous_app();
                 }
             }
@@ -775,7 +781,7 @@ impl CanvasView {
                 let image = self.editor.export();
                 self.drop_gpu_images(window);
                 window.remove_window();
-                if mode == Some(CaptureMode::Standard) {
+                if matches!(mode, Some(CaptureMode::Standard | CaptureMode::Record)) {
                     bluesnap_platform::native().restore_previous_app();
                 }
                 if let Some(image) = image {
@@ -807,11 +813,40 @@ impl CanvasView {
                             cx,
                         );
                     });
-                } else if mode == Some(CaptureMode::Standard) {
+                } else if matches!(mode, Some(CaptureMode::Standard | CaptureMode::Record)) {
                     bluesnap_platform::native().restore_previous_app();
                 }
             }
         }
+    }
+
+    fn record(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Surface::Capture { display, windows, mode, permission_url, .. } = &self.surface else { return };
+        if *mode == CaptureMode::ForEditor || self.finished || permission_url.is_some() {
+            return;
+        }
+        let screen = self.editor.screen();
+        let selection = if full { None } else { self.editor.selection() };
+        let region = selection.unwrap_or(screen).round();
+        let target = crate::recording::Target {
+            display: display.clone(),
+            screen: (screen.w as i32, screen.h as i32),
+            rect: bluesnap_platform::PixelRect {
+                x: region.x as i32, y: region.y as i32, width: region.w as i32, height: region.h as i32,
+            },
+            window: selection.and_then(|_| self.editor.picked_window()).and_then(|i| windows.get(i)).copied(),
+        };
+        self.close_for_live_capture(window);
+        cx.defer(move |cx| crate::recording::setup(target, cx));
+    }
+
+    fn close_for_live_capture(&mut self, window: &mut Window) {
+        self.finished = true;
+        if let Ok(win_ref) = bluesnap_platform::window_ref(window) {
+            let _ = bluesnap_platform::native().set_window_visible(win_ref, false);
+        }
+        self.drop_gpu_images(window);
+        window.remove_window();
     }
 
     fn start_scrolling_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -829,14 +864,7 @@ impl CanvasView {
         let shapes = self.editor.shapes_in_selection();
         // Mark `finished = true` so `on_release` doesn't un-hide the Editor
         // prematurely while scrolling capture takes over the `ForEditor` session.
-        self.finished = true;
-        // Hide without DWM/AppKit close animations before destroying the window so
-        // the capture overlay's blue selection border cannot linger into frame 0.
-        if let Ok(win_ref) = bluesnap_platform::window_ref(window) {
-            let _ = bluesnap_platform::native().set_window_visible(win_ref, false);
-        }
-        self.drop_gpu_images(window);
-        window.remove_window();
+        self.close_for_live_capture(window);
         bluesnap_platform::native().restore_previous_app();
         cx.defer(move |cx| {
             if let Err(e) = crate::scrolling::start(display, screen, rect, shapes, mode, cx) {
@@ -1632,6 +1660,8 @@ impl CanvasView {
         }
         let key = ks.key.to_ascii_lowercase();
         match key.as_str() {
+            "r" if !editing && !cmd && !alt && self.is_capture() => return self.record(false, window, cx),
+            "f" if self.capture_mode() == Some(CaptureMode::Record) => return self.record(true, window, cx),
             "escape" if self.text_menu => self.text_menu = false,
             "escape" if self.bg_menu.is_some() => self.bg_menu = None,
             "i" if !editing && self.loupe_target(window).is_some() => self.copy_color(window, cx),
@@ -1969,6 +1999,12 @@ impl Render for CanvasView {
                 .size_full(),
             );
 
+        if self.capture_mode() == Some(CaptureMode::Record) && self.editor.is_picking() {
+            root = root.child(overlay(OverlayLayer::Toolbar,
+                div().absolute().top(px(24.)).left(px((f32::from(window.viewport_size().width) / 2. - 227.).max(0.)))
+                    .rounded(px(10.)).bg(rgba(0x171b24ed)).text_color(white()).text_size(px(14.))
+                    .px(px(16.)).py(px(10.)).child("Record screen    ·    Click a window, drag an area or press F for full screen")));
+        }
         // Size badge: shown on Capture selection, or while resizing the Editor canvas.
         let show_size_badge = self.is_capture() || self.editor.is_resizing_canvas();
         if show_size_badge

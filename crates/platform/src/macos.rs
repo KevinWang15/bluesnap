@@ -229,6 +229,70 @@ impl Platform for Native {
         to_bgrx(&image)
     }
 
+    fn record_window(&self, display: &DisplayInfo, window: CapturedWindow) -> anyhow::Result<(Image, PixelRect)> {
+        let (image, origin) = quartz_window_image(&window)
+            .context("Could not capture the window. It may have closed or changed size.")?;
+        let scale = display.scale_factor as f64;
+        let rect = PixelRect {
+            x: ((origin.x - display.bounds.x) * scale).round() as i32,
+            y: ((origin.y - display.bounds.y) * scale).round() as i32,
+            ..window.bounds
+        };
+        let (w, h) = (rect.width as usize, rect.height as usize);
+        let mut bgrx = vec![0; w * h * 4];
+        let info = CGImageAlphaInfo::NoneSkipFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+        draw_srgb(&image, &mut bgrx, w, h, info)?;
+        Ok((Image { width: w as u32, height: h as u32, bgrx }, rect))
+    }
+
+    fn recording_input(&self, display: &DisplayInfo, shortcuts: bool) -> crate::recording::Input {
+        use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGMouseButton};
+        let state = CGEventSourceStateID::CombinedSessionState;
+        let p = CGEvent::location(CGEvent::new(None).as_deref());
+        let scale = display.scale_factor as f64;
+        let pointer = Some((((p.x - display.bounds.x) * scale).round() as i32,
+                            ((p.y - display.bounds.y) * scale).round() as i32));
+        let pressed = CGEventSource::button_state(state, CGMouseButton::Left)
+            || CGEventSource::button_state(state, CGMouseButton::Right);
+        let shortcut = if shortcuts {
+            let down = |code| unsafe { CGEventSourceKeyState(0, code) };
+            crate::recording::shortcut(
+                &[(down(55) || down(54), "Cmd"), (down(59) || down(62), "Ctrl"),
+                  (down(58) || down(61), "Opt"), (down(56) || down(60), "Shift")],
+                &[0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6],
+                &[(36, "Return"), (48, "Tab"), (53, "Esc"), (123, "Left"), (124, "Right"),
+                  (126, "Up"), (125, "Down"), (51, "Delete")],
+                down,
+            )
+        } else { None };
+        crate::recording::Input { pointer, pressed, shortcut }
+    }
+
+    fn recording_audio(&self, system: bool) -> anyhow::Result<Box<dyn crate::recording::Audio>> {
+        let mut rate = 0;
+        let handle = NonNull::new(unsafe { bluesnap_audio_open(system, &mut rate) })
+            .context(if system { "Computer audio needs macOS 13 or later and Screen Recording permission" }
+                      else { "Check Microphone access in System Settings" })?;
+        Ok(Box::new(MacAudio { handle, rate }))
+    }
+
+    fn place_recording_backdrop(&self, window: WindowRef, display: &DisplayInfo) -> anyhow::Result<()> {
+        use objc2_core_graphics::kCGDesktopIconWindowLevel;
+        let backdrop = raw_ns_window(window.0)?;
+        let b = display.bounds;
+        let y = CGDisplayBounds(CGMainDisplayID()).size.height - b.y - b.height;
+        backdrop.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel);
+        backdrop.setHidesOnDeactivate(false);
+        backdrop.setHasShadow(false);
+        backdrop.setIgnoresMouseEvents(true);
+        backdrop.setLevel(kCGDesktopIconWindowLevel as isize + 1);
+        backdrop.setFrame_display(CGRect {
+            origin: CGPoint { x: b.x, y }, size: CGSize { width: b.width, height: b.height },
+        }, true);
+        backdrop.orderFrontRegardless();
+        Ok(())
+    }
+
     fn place_floating_window(
         &self,
         window: WindowRef,
@@ -724,7 +788,7 @@ pub(super) fn window_image(window: &CapturedWindow) -> Option<bluesnap_core::Pix
     let points = CGSize { width: window.point_size.0, height: window.point_size.1 };
     // SAFETY: the bridge returns a retained CGImage on success.
     let capture = unsafe { bluesnap_copy_window_image(window.window_id, points, w as usize, h as usize) };
-    let image = capture.map(|p| unsafe { CFRetained::from_raw(p) }).or_else(|| quartz_window_image(window))?;
+    let image = capture.map(|p| unsafe { CFRetained::from_raw(p) }).or_else(|| quartz_window_image(window).map(|v| v.0))?;
     let mut pixmap = bluesnap_core::Pixmap::new(w, h)?;
     let format = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
     draw_srgb(&image, pixmap.data_mut(), w as usize, h as usize, format).ok()?;
@@ -733,7 +797,7 @@ pub(super) fn window_image(window: &CapturedWindow) -> Option<bluesnap_core::Pix
 }
 
 /// Synchronous fallback for macOS 11–13 and unavailable ScreenCaptureKit services.
-fn quartz_window_image(window: &CapturedWindow) -> Option<CFRetained<CGImage>> {
+fn quartz_window_image(window: &CapturedWindow) -> Option<(CFRetained<CGImage>, CGPoint)> {
     use objc2_core_graphics::{CGRectNull, CGWindowImageOption};
     let which = CGWindowListOption::OptionIncludingWindow;
     let list = CGWindowListCopyWindowInfo(which, window.window_id)?;
@@ -741,7 +805,7 @@ fn quartz_window_image(window: &CapturedWindow) -> Option<CFRetained<CGImage>> {
         return None;
     }
     let dict = unsafe { &*list.value_at_index(0).cast::<CFDictionary>() };
-    let size = window_bounds(dict)?.size;
+    let CGRect { origin, size } = window_bounds(dict)?;
     if (size.width, size.height) != window.point_size {
         return None;
     }
@@ -750,7 +814,7 @@ fn quartz_window_image(window: &CapturedWindow) -> Option<CFRetained<CGImage>> {
     objc2_core_graphics::CGWindowListCreateImage(
         unsafe { CGRectNull }, which, window.window_id,
         CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
-    )
+    ).map(|image| (image, origin))
 }
 
 /// On-screen windows of other apps in front-to-back order, relative to
@@ -820,5 +884,37 @@ mod tests {
         assert_eq!((width, height), (1000, 180));
         assert_eq!(rgba.len(), width as usize * height as usize * 4);
         assert!(rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+    }
+}
+
+unsafe extern "C" {
+    fn bluesnap_audio_open(system: bool, rate: *mut u32) -> *mut c_void;
+    fn bluesnap_audio_read(handle: *mut c_void, dst: *mut i16, capacity: usize) -> i32;
+    fn bluesnap_audio_close(handle: *mut c_void);
+}
+
+struct MacAudio {
+    handle: NonNull<c_void>,
+    rate: u32,
+}
+
+impl crate::recording::Audio for MacAudio {
+    fn sample_rate(&self) -> u32 { self.rate }
+
+    fn drain(&mut self, samples: &mut Vec<i16>) -> anyhow::Result<()> {
+        samples.clear();
+        samples.reserve(384000);
+        // The bridge writes at most capacity initialized i16s and retains
+        // no pointer into the vector after the call.
+        let n = unsafe { bluesnap_audio_read(self.handle.as_ptr(), samples.as_mut_ptr(), samples.capacity()) };
+        anyhow::ensure!(n >= 0, "Audio capture interrupted");
+        unsafe { samples.set_len(n as usize) };
+        Ok(())
+    }
+}
+
+impl Drop for MacAudio {
+    fn drop(&mut self) {
+        unsafe { bluesnap_audio_close(self.handle.as_ptr()) };
     }
 }

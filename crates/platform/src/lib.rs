@@ -6,6 +6,8 @@
 //! into the `cfg` list at the bottom of this file.
 
 
+pub mod recording;
+
 pub use bluesnap_core::{FontFamily, FontSource};
 use raw_window_handle::HasWindowHandle;
 
@@ -83,6 +85,10 @@ pub struct CapturedWindow {
     pub bounds: PixelRect,
     /// Geometric corner radius in image pixels for platforms that supply one.
     pub corner_radius: f32,
+    #[cfg(windows)]
+    hwnd: isize,
+    #[cfg(windows)]
+    border: i32,
     #[cfg(target_os = "macos")]
     window_id: u32,
     #[cfg(target_os = "macos")]
@@ -118,6 +124,8 @@ pub struct Capture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
     Capture,
+    Record,
+    PauseRecording,
     OpenEditor,
     OpenBsFile,
     EditSettings,
@@ -162,12 +170,17 @@ pub enum AppRole {
 
 /// Keeps the tray / menu bar icon alive; dropping it removes the icon.
 pub struct Tray {
+    update_recording: Box<dyn Fn(Option<&str>, bool)>,
     update_hotkey: Box<dyn Fn(&str)>,
     update_editor_hotkey: Box<dyn Fn(&str)>,
     show_start_at_login: Box<dyn Fn(bool)>,
 }
 
 impl Tray {
+    pub fn recording(&self, time: Option<&str>, paused: bool) {
+        (self.update_recording)(time, paused);
+    }
+
     /// Updates the capture menu label and tray tooltip after recording a shortcut.
     pub fn show_hotkey(&self, spec: &str) {
         (self.update_hotkey)(spec);
@@ -244,6 +257,27 @@ pub trait Platform {
     /// scrolling screenshots. Called repeatedly, so it avoids anything that
     /// flickers the cursor.
     fn capture_region(&self, display: &DisplayInfo, rect: PixelRect) -> anyhow::Result<Image>;
+
+    /// Isolated window pixels and current display-local origin. The demo OS
+    /// has only synthetic screen pixels. Native backends never silently fall
+    /// back to the desktop if a window goes away.
+    fn record_window(&self, display: &DisplayInfo, window: CapturedWindow) -> anyhow::Result<(Image, PixelRect)> {
+        Ok((self.capture_region(display, window.bounds)?, window.bounds))
+    }
+
+    fn recording_input(&self, _display: &DisplayInfo, _shortcuts: bool) -> recording::Input {
+        recording::Input::default()
+    }
+
+    fn recording_audio(&self, _system: bool) -> anyhow::Result<Box<dyn recording::Audio>> {
+        anyhow::bail!("Audio capture is unavailable on this platform")
+    }
+
+    /// Show a temporary solid backdrop behind application windows without
+    /// changing the user's desktop settings or moving desktop files.
+    fn place_recording_backdrop(&self, _window: WindowRef, _display: &DisplayInfo) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     /// Places a helper window (the scrolling-capture dim layer or bar) exactly at
     /// `rect` (in `display`'s image pixels), above normal windows, without taking
