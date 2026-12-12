@@ -5,33 +5,36 @@ mod controls;
 mod effects;
 mod engine;
 mod media;
+mod preview;
 mod review;
+mod save;
+mod scratch;
 mod setup;
+mod widgets;
 
 use bluesnap_platform::{CapturedWindow, DisplayInfo, PixelRect};
 use global_hotkey::hotkey::HotKey;
-use gpui::prelude::*;
-use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Div, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, div, px,
-    rgb, size,
-};
+use gpui::{App, WindowHandle};
 
 use crate::AppState;
 pub use controls::{is_pause_shortcut, pause, stop};
-pub use setup::setup;
+pub(crate) use preview::dismiss as dismiss_preview;
+pub(crate) use scratch::start_cleanup;
+pub(crate) use setup::Setup;
+
+const CAPTURE_FPS: u32 = 60;
 
 #[derive(Default)]
 pub struct Recorder {
-    setup: Option<AnyWindowHandle>,
     controls: Option<WindowHandle<controls::Controls>>,
+    preview: Option<WindowHandle<preview::Preview>>,
     pause_key: Option<HotKey>,
     pub(super) quit_after_stop: bool,
     options: Options,
 }
 
 pub fn busy(cx: &App) -> bool {
-    let state = &cx.global::<AppState>().recorder;
-    state.setup.is_some() || state.controls.is_some()
+    cx.global::<AppState>().recorder.controls.is_some()
 }
 
 #[derive(Clone)]
@@ -40,28 +43,6 @@ pub struct Target {
     pub screen: (i32, i32),
     pub rect: PixelRect,
     pub window: Option<CapturedWindow>,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Format {
-    Mp4,
-    Gif,
-}
-
-impl Format {
-    fn extension(self) -> &'static str {
-        match self {
-            Self::Mp4 => "mp4",
-            Self::Gif => "gif",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Quality {
-    Compact,
-    Balanced,
-    High,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -105,16 +86,45 @@ impl Position {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioSource {
+    Mic,
+    Computer,
+}
+
+impl AudioSource {
+    const ALL: [Self; 2] = [Self::Mic, Self::Computer];
+
+    fn icon(self, on: bool) -> &'static str {
+        match (self, on) {
+            (Self::Mic, true) => "icons/mic.svg",
+            (Self::Mic, false) => "icons/mic-off.svg",
+            (Self::Computer, true) => "icons/audio.svg",
+            (Self::Computer, false) => "icons/audio-off.svg",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mic => "Mic",
+            Self::Computer => "Computer audio",
+        }
+    }
+
+    fn mute_action(self, muted: bool) -> &'static str {
+        match (self, muted) {
+            (Self::Mic, true) => "Unmute microphone",
+            (Self::Mic, false) => "Mute microphone",
+            (Self::Computer, true) => "Unmute computer audio",
+            (Self::Computer, false) => "Mute computer audio",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Options {
-    format: Format,
-    quality: Quality,
-    fps: u32,
-    max_height: u32,
     countdown: u32,
-    mic: bool,
-    system: bool,
-    mono: bool,
+    audio: [bool; 2],
     cursor: Cursor,
     smooth: bool,
     zoom: bool,
@@ -137,14 +147,8 @@ struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            format: Format::Mp4,
-            quality: Quality::Balanced,
-            fps: 30,
-            max_height: 1080,
             countdown: 3,
-            mic: false,
-            system: false,
-            mono: false,
+            audio: [false; 2],
             cursor: Cursor::Normal,
             smooth: false,
             zoom: false,
@@ -167,76 +171,11 @@ impl Default for Options {
 }
 
 impl Options {
-    fn output_size(self, (w, h): (u32, u32)) -> (u32, u32) {
-        if self.max_height == 0 || h <= self.max_height {
-            (w.next_multiple_of(2), h.next_multiple_of(2))
-        } else {
-            let width = (w as f64 * self.max_height as f64 / h as f64).round() as u32;
-            (width.max(2).next_multiple_of(2), self.max_height)
-        }
+    /// Remember presentation choices for this app session.
+    /// A new recording needs a fresh opt-in for these four inputs.
+    fn for_next_recording(self) -> Self {
+        Self { audio: [false; 2], shortcuts: false, camera: CameraShape::Off, ..self }
     }
-}
-
-fn dialog(title: &'static str, w: f32, h: f32, cx: &App) -> WindowOptions {
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))),
-        titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
-        window_min_size: Some(size(px(w), px(370.))),
-        ..Default::default()
-    }
-}
-
-fn row(title: &'static str) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .gap(px(10.))
-        .min_h(px(32.))
-        .child(div().text_sm().child(title))
-}
-
-/// Segmented choices shared by the recording and export windows.
-fn choices<V: 'static, T: Copy + PartialEq + 'static>(
-    title: &'static str,
-    value: T,
-    items: &[(T, &'static str)],
-    change: fn(&mut V, T),
-    cx: &mut Context<V>,
-) -> Div {
-    use gpui::components::ActiveTheme;
-    let theme = cx.theme();
-    let mut bar = div()
-        .flex()
-        .items_center()
-        .gap(px(2.))
-        .p(px(3.))
-        .rounded(px(8.))
-        .bg(theme.surface)
-        .border_1()
-        .border_color(theme.border);
-    for (i, &(item, label)) in items.iter().enumerate() {
-        let active = item == value;
-        let hover = theme.border;
-        bar = bar.child(
-            div()
-                .id((title, i))
-                .px(px(10.))
-                .py(px(4.))
-                .text_size(px(13.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .when(active, |d| d.bg(rgb(0x1677ff)).text_color(gpui::white()))
-                .when(!active, |d| d.hover(move |s| s.bg(hover)))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    change(this, item);
-                    cx.notify();
-                })),
-        );
-    }
-    row(title).child(bar)
 }
 
 fn timestamp(seconds: u64) -> String {
@@ -248,11 +187,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn output_caps_height_without_upscaling_or_reading_outside_odd_crops() {
-        let o = Options::default();
-        assert_eq!(o.output_size((3839, 2160)), (1920, 1080));
-        assert_eq!(o.output_size((641, 359)), (642, 360));
-        assert_eq!(o.output_size((640, 360)), (640, 360));
-        assert_eq!(o.output_size((2, 5000)), (2, 1080));
+    fn new_recordings_reuse_styling_but_reset_sensitive_inputs() {
+        let first = Options {
+            camera: CameraShape::Circle,
+            audio: [true; 2],
+            shortcuts: true,
+            light_keys: true,
+            key_size: 34.,
+            countdown: 0,
+            click: Click::Ring,
+            camera_percent: 36,
+            ..Options::default()
+        };
+        let next = first.for_next_recording();
+        assert!(next.audio == [false; 2] && !next.shortcuts && next.camera == CameraShape::Off);
+        assert!(next.light_keys && next.click == Click::Ring);
+        assert_eq!((next.key_size, next.countdown, next.camera_percent), (34., 0, 36));
     }
 }

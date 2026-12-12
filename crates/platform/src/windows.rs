@@ -3,9 +3,9 @@
 mod audio;
 
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
@@ -224,6 +224,38 @@ impl Drop for DialogOwner {
     }
 }
 
+fn save_file(
+    owner: Option<WindowRef>, dir: &std::path::Path, stem: &str,
+    filters: &str, extension: &str,
+) -> anyhow::Result<Option<(PathBuf, u32)>> {
+    let dialog_owner = DialogOwner::acquire(owner);
+    let filter: Vec<u16> = filters.encode_utf16().collect();
+    let def_ext = wide(extension);
+    let init_dir: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut file_buf = wide(&format!("{stem}.{extension}"));
+    file_buf.resize(file_buf.len().max(32768), 0);
+    let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = dialog_owner.hwnd;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrInitialDir = init_dir.as_ptr();
+    ofn.lpstrDefExt = def_ext.as_ptr();
+    ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    drop(dialog_owner);
+    if ok == FALSE {
+        let code = unsafe { windows_sys::Win32::UI::Controls::Dialogs::CommDlgExtendedError() };
+        if code != 0 { bail!("Could not open Save As (Windows error {code:#x})"); }
+        return Ok(None);
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let raw_path = PathBuf::from(OsString::from_wide(&file_buf[..len]));
+    Ok(Some((raw_path, ofn.nFilterIndex)))
+}
+
 fn set_topmost_and_focus(window: &dyn HasWindowHandle) -> anyhow::Result<()> {
     let hwnd = win32_hwnd(window)?;
     let ok = unsafe { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW) };
@@ -302,24 +334,28 @@ impl Platform for Native {
         })
     }
 
-    fn recording_input(&self, display: &DisplayInfo, shortcuts: bool) -> crate::recording::Input {
+    fn recording_input(&self, display: &DisplayInfo) -> crate::recording::Input {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
         let down = |vk| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 };
-        let shortcut = if shortcuts {
-            crate::recording::shortcut(
-                &[(down(VK_CONTROL), "Ctrl"), (down(VK_MENU), "Alt"),
-                  (down(VK_LWIN) || down(VK_RWIN), "Win"), (down(VK_SHIFT), "Shift")],
-                &std::array::from_fn(|i| VK_A + i as u16),
-                &[(VK_RETURN, "Enter"), (VK_TAB, "Tab"), (VK_ESCAPE, "Esc"), (VK_LEFT, "Left"),
-                  (VK_RIGHT, "Right"), (VK_UP, "Up"), (VK_DOWN, "Down"), (VK_BACK, "Backspace")],
-                down,
-            )
-        } else { None };
         let pointer = with_per_monitor_dpi(|| {
             let mut p = POINT { x: 0, y: 0 };
             (unsafe { GetCursorPos(&mut p) } != FALSE).then_some((p.x - display.bounds.x as i32, p.y - display.bounds.y as i32))
         });
-        crate::recording::Input { pointer, pressed: down(VK_LBUTTON) || down(VK_RBUTTON), shortcut }
+        crate::recording::Input { pointer, pressed: down(VK_LBUTTON) || down(VK_RBUTTON) }
+    }
+
+    fn recording_shortcut(&self) -> Option<String> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        let down = |vk| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 };
+        crate::recording::shortcut(
+            &[(down(VK_CONTROL), "Ctrl"), (down(VK_MENU), "Alt"),
+              (down(VK_LWIN) || down(VK_RWIN), "Win"), (down(VK_SHIFT), "Shift")],
+            &std::array::from_fn(|i| VK_A + i as u16),
+            &std::array::from_fn(|i| VK_0 + i as u16),
+            &[(VK_RETURN, "Enter"), (VK_TAB, "Tab"), (VK_ESCAPE, "Esc"), (VK_LEFT, "Left"),
+              (VK_RIGHT, "Right"), (VK_UP, "Up"), (VK_DOWN, "Down"), (VK_BACK, "Backspace")],
+            down,
+        )
     }
 
     fn recording_audio(&self, system: bool) -> anyhow::Result<Box<dyn crate::recording::Audio>> {
@@ -502,34 +538,13 @@ impl Platform for Native {
         dir: &std::path::Path,
         stem: &str,
     ) -> anyhow::Result<Option<Option<(PathBuf, SaveFormat)>>> {
-        let dialog_owner = DialogOwner::acquire(owner);
-        let filter: Vec<u16> = "PNG Image (*.png)\0*.png\0BlueSnap Editable (*.bs)\0*.bs\0\0".encode_utf16().collect();
-        let def_ext = wide("png");
-        let init_dir: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-        let mut file_buf = vec![0u16; 32768];
-        for (dst, ch) in file_buf.iter_mut().zip(format!("{stem}.png").encode_utf16()) {
-            *dst = ch;
-        }
-        let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
-        ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
-        ofn.hwndOwner = dialog_owner.hwnd;
-        ofn.lpstrFilter = filter.as_ptr();
-        ofn.nFilterIndex = 1;
-        ofn.lpstrFile = file_buf.as_mut_ptr();
-        ofn.nMaxFile = file_buf.len() as u32;
-        ofn.lpstrInitialDir = init_dir.as_ptr();
-        ofn.lpstrDefExt = def_ext.as_ptr();
-        ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        let ok = unsafe { GetSaveFileNameW(&mut ofn) };
-        drop(dialog_owner);
-        if ok == FALSE {
+        let filters = "PNG Image (*.png)\0*.png\0BlueSnap Editable (*.bs)\0*.bs\0\0";
+        let Some((raw_path, index)) = save_file(owner, dir, stem, filters, "png")? else {
             return Ok(Some(None));
-        }
-        let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
-        let raw_path = PathBuf::from( <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&file_buf[..len]) );
+        };
         let format = match SaveFormat::from_path(&raw_path) {
             Some(fmt) => fmt,
-            None if ofn.nFilterIndex == 2 => SaveFormat::Bs,
+            None if index == 2 => SaveFormat::Bs,
             None => SaveFormat::Png,
         };
         let final_path = if SaveFormat::from_path(&raw_path) == Some(format) {
@@ -538,6 +553,18 @@ impl Platform for Native {
             raw_path.with_extension(format.extension())
         };
         Ok(Some(Some((final_path, format))))
+    }
+
+    fn save_recording_dialog(
+        &self, owner: Option<WindowRef>, dir: &std::path::Path, stem: &str,
+    ) -> anyhow::Result<Option<Option<(PathBuf, crate::recording::Format)>>> {
+        use crate::recording::Format;
+        let filters = "MP4 video (*.mp4)\0*.mp4\0Animated GIF (*.gif)\0*.gif\0\0";
+        let choice = save_file(owner, dir, stem, filters, "mp4")?;
+        Ok(Some(choice.map(|(path, index)| {
+            let format = Format::from_dialog(&path, index == 2);
+            (path, format)
+        })))
     }
 
     fn open_dialog(
@@ -570,7 +597,7 @@ impl Platform for Native {
             return Ok(Some(None));
         }
         let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
-        let path = PathBuf::from( <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&file_buf[..len]) );
+        let path = PathBuf::from(OsString::from_wide(&file_buf[..len]));
         Ok(Some(Some(path)))
     }
 

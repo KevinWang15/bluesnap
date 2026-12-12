@@ -3,6 +3,7 @@ mod conflict;
 mod shortcut;
 
 pub use conflict::{HotkeyIssue, open_hotkey_conflict, show_error_dialog};
+pub(crate) use shortcut::display_spec;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -74,21 +75,6 @@ impl Page {
             Self::Ai => &mut state.ai_window,
         }
     }
-}
-
-pub(super) fn init_theme(window: &mut Window, cx: &mut App) {
-    let theme = |mode, pref, _: &App| {
-        match mode {
-            ThemeMode::Light => Theme::light(),
-            ThemeMode::Dark => Theme::dark(),
-        }
-        .with_accent(gpui::rgb(0x1677ff).into())
-        .with_preference(pref)
-    };
-    let initial = theme(window.appearance().into(), ThemePreference::System, cx);
-    initial.sync_window_appearance(window);
-    Theme::set_global(initial, cx);
-    Theme::observe_system_appearance(window, theme).detach();
 }
 
 pub fn open(page: Page, above_overlay: bool, cx: &mut App) {
@@ -209,7 +195,7 @@ const SERVICES: [(&str, &str); 2] = [
 
 impl Settings {
     fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        init_theme(window, cx);
+        crate::theme::apply(window);
         let draft = match page {
             Page::General => {
                 let config = &cx.global::<AppState>().config;

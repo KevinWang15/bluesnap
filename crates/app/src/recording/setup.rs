@@ -1,398 +1,548 @@
-use anyhow::{Context as _, Result, ensure};
-use gpui::components::*;
-use gpui::{Entity, FocusHandle, KeyDownEvent, Window};
+//! Recording mode is part of the capture canvas. Only the little settings
+//! panels are transient, so resizing and switching back keep the same region.
+use bluesnap_core::{Editor, Rect};
+use gpui::prelude::*;
+use gpui::{App, Context, Div, FontWeight, MouseButton, Stateful, Window, div, px, rgb, rgba, white};
 
-use super::*;
-use crate::settings::init_theme;
+use super::widgets::{self, icon as glyph, row};
+use super::{AudioSource, CameraShape, Click, Cursor, Options, Position, Target, controls, media};
+use crate::theme::{BLUE, DANGER, INK, LINE, LINK, MUTED, SELECTED, SOFT};
+use crate::{AppState, canvas_view::CanvasView, toolbar};
 
 const TOGGLE: &[(bool, &str)] = &[(false, "Off"), (true, "On")];
-const POSITIONS: &[(Position, &str)] = &[
-    (Position::TopLeft, "Top left"),
-    (Position::TopRight, "Top right"),
-    (Position::BottomLeft, "Bottom left"),
-    (Position::BottomRight, "Bottom right"),
-];
+const POSITIONS: &[(Position, &str)] =
+    &[(Position::TopLeft, "↖"), (Position::TopRight, "↗"), (Position::BottomLeft, "↙"), (Position::BottomRight, "↘")];
+const GAP: f32 = 10.;
+const BUTTON: f32 = 34.;
+const SPACING: f32 = 4.;
+const INSET: f32 = 6.;
+const EDGE: f32 = INSET + 1.; // Include the panel border.
+const SINGLE_ROW: f32 = BUTTON + 2. * EDGE;
+const KEYS: f32 = 174.;
+const ARROW: f32 = 26.;
+const RECORD: f32 = 94.;
+const GROUP_GAP: f32 = 8.;
+const STEP: f32 = BUTTON + SPACING;
+const INPUTS: f32 = 6. * STEP + 9.; // Six buttons and the shared toolbar separator.
+const MIC_WIDTH: f32 = 68.;
+const COMPUTER_WIDTH: f32 = 140.;
+const LABELED_INPUTS: f32 = INPUTS + MIC_WIDTH + COMPUTER_WIDTH - 2. * BUTTON;
+const ACTIONS: f32 = KEYS + GROUP_GAP + RECORD;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Source {
-    Window,
-    Area,
-    Screen,
+fn input_width(viewport: f32) -> f32 {
+    if viewport >= LABELED_INPUTS + 2. * EDGE + 16. { LABELED_INPUTS } else { INPUTS }
+}
+
+fn bar_size(viewport: f32) -> (f32, f32) {
+    let inputs = input_width(viewport);
+    let width = inputs + GROUP_GAP + ACTIONS + 2. * EDGE;
+    if width + 16. <= viewport {
+        (width, SINGLE_ROW)
+    } else {
+        (inputs.max(ACTIONS) + 2. * EDGE, 2. * BUTTON + GROUP_GAP + 2. * EDGE)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tab {
-    Record,
+enum Menu {
+    Camera,
     Pointer,
     Keys,
-    Camera,
-    Desktop,
+    Settings,
 }
 
-struct Setup {
-    focus: FocusHandle,
-    target: Target,
-    source: Source,
-    width: Entity<InputState>,
-    height: Entity<InputState>,
-    tab: Tab,
+pub(crate) struct Setup {
+    menu: Option<Menu>,
     options: Options,
     error: Option<String>,
-    started: bool,
-}
-
-pub fn setup(target: Target, cx: &mut App) {
-    if busy(cx) {
-        return;
-    }
-    let mut options = cx.global::<AppState>().recorder.options;
-    options.scale = target.display.scale_factor;
-    let source = if target.window.is_some() {
-        Source::Window
-    } else if (target.rect.width, target.rect.height) == target.screen {
-        Source::Screen
-    } else {
-        Source::Area
-    };
-    let mut dialog = super::dialog("BlueSnap · Record screen", 594., 640., cx);
-    let display = cx.displays().into_iter().find(|d| u64::from(d.id()) == target.display.id);
-    if let Some(d) = display {
-        dialog.display_id = Some(d.id());
-        dialog.window_bounds =
-            Some(WindowBounds::Windowed(Bounds::centered(Some(d.id()), size(px(594.), px(640.)), cx)));
-    }
-    match cx.open_window(dialog, |window, cx| {
-        init_theme(window, cx);
-        cx.new(|cx: &mut Context<Setup>| {
-            let focus = cx.focus_handle();
-            window.focus(&focus, cx);
-            cx.on_release(|this, cx| {
-                cx.global_mut::<AppState>().recorder.setup = None;
-                if !this.started {
-                    bluesnap_platform::Platform::restore_previous_app(&bluesnap_platform::native());
-                }
-            })
-            .detach();
-            let dimension = |v: i32, cx: &mut App| {
-                cx.new(|cx| InputState::new(cx).size(ComponentSize::Sm).default_value(v.to_string()).max_length(5))
-            };
-            let width = dimension(target.rect.width, cx);
-            let height = dimension(target.rect.height, cx);
-            for field in [&width, &height] {
-                cx.subscribe(field, |s, _, event, cx| {
-                    if matches!(event, InputEvent::Change(_)) {
-                        s.error = None;
-                        cx.notify();
-                    }
-                })
-                .detach();
-            }
-            Setup { focus, width, height, target, source, tab: Tab::Record, options, error: None, started: false }
-        })
-    }) {
-        Ok(handle) => {
-            cx.global_mut::<AppState>().recorder.setup = Some(handle.into());
-            cx.activate(true);
-        }
-        Err(e) => crate::show_error(format!("Cannot open recording settings. {e:#}"), cx),
-    }
 }
 
 impl Setup {
-    fn target(&self, cx: &App) -> Result<Target> {
-        let mut target = self.target.clone();
-        let (w, h) = target.screen;
-        if self.source != Source::Window {
-            target.window = None;
-        }
-        target.rect = match self.source {
-            Source::Window => target.window.context("Pick a window first")?.bounds,
-            Source::Screen => PixelRect { x: 0, y: 0, width: w, height: h },
-            Source::Area => {
-                let width: i32 = self.width.read(cx).value().trim().parse().context("Enter a width in pixels")?;
-                let height: i32 = self.height.read(cx).value().trim().parse().context("Enter a height in pixels")?;
-                ensure!(
-                    (2..=w).contains(&width) && (2..=h).contains(&height),
-                    "Choose dimensions between 2 × 2 and {w} × {h}"
-                );
-                PixelRect { width, height, x: target.rect.x.clamp(0, w - width), y: target.rect.y.clamp(0, h - height) }
-            }
-        };
-        ensure!(target.rect.width >= 2 && target.rect.height >= 2, "Select a larger area");
-        Ok(target)
+    pub fn new(cx: &App) -> Self {
+        Self { menu: None, options: cx.global::<AppState>().recorder.options, error: None }
     }
 
-    fn begin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.started {
-            return;
+    pub fn dismiss(&mut self) -> bool {
+        let open = self.menu.is_some() || self.error.is_some();
+        self.menu = None;
+        self.error = None;
+        open
+    }
+
+    pub fn start(&mut self, target: Target, cx: &mut Context<CanvasView>) -> bool {
+        self.dismiss();
+        if target.rect.width < 2 || target.rect.height < 2 {
+            self.error = Some("Select an area of at least 2 × 2 pixels.".into());
+        } else if let Err(e) = media::ffmpeg() {
+            self.error = Some(format!("{e:#}"));
         }
-        let target = match self.target(cx).and_then(|t| media::ffmpeg().map(|_| t)) {
-            Ok(target) => target,
-            Err(e) => {
-                self.error = Some(format!("{e:#}"));
-                cx.notify();
-                return;
-            }
-        };
-        self.started = true;
-        let options = self.options;
-        // Remember creative choices for this run. Every new recording starts
-        // with sensitive inputs off until the user explicitly enables them.
-        cx.global_mut::<AppState>().recorder.options =
-            Options { mic: false, system: false, shortcuts: false, camera: CameraShape::Off, ..options };
-        let platform = bluesnap_platform::native();
-        use bluesnap_platform::Platform;
-        if let Ok(win_ref) = bluesnap_platform::window_ref(window) {
-            let _ = platform.set_window_visible(win_ref, false);
+        if self.error.is_some() {
+            cx.notify();
+            return false;
         }
-        window.remove_window();
-        platform.restore_previous_app();
+        cx.global_mut::<AppState>().recorder.options = self.options.for_next_recording();
+        let options = Options { scale: target.display.scale_factor, ..self.options };
         cx.defer(move |cx| {
             if let Err(e) = controls::start(target, options, cx) {
                 crate::show_error(format!("Cannot start recording. {e:#}"), cx);
             }
         });
+        true
     }
 
-    fn record(&self, cx: &mut Context<Self>) -> Div {
+    fn panel(&self, menu: Menu, window_source: bool, cx: &mut Context<CanvasView>) -> Div {
         let o = self.options;
-        let mut sources = vec![(Source::Area, "Area"), (Source::Screen, "Full screen")];
-        if self.target.window.is_some() {
-            sources.insert(0, (Source::Window, "Window"));
+        match menu {
+            Menu::Camera => group()
+                .child(choice(
+                    "Camera",
+                    o.camera,
+                    &[
+                        (CameraShape::Off, "Off"),
+                        (CameraShape::Circle, "Circle"),
+                        (CameraShape::Square, "Square"),
+                        (CameraShape::Full, "Full"),
+                    ],
+                    |o, v| o.camera = v,
+                    cx,
+                ))
+                .when(matches!(o.camera, CameraShape::Circle | CameraShape::Square), |d| {
+                    d.child(choice("Position", o.camera_position, POSITIONS, |o, v| o.camera_position = v, cx)).child(
+                        choice(
+                            "Size",
+                            o.camera_percent,
+                            &[(16, "Small"), (24, "Medium"), (36, "Large")],
+                            |o, v| o.camera_percent = v,
+                            cx,
+                        ),
+                    )
+                })
+                .child(note(if o.camera == CameraShape::Full {
+                    "The camera will fill the entire frame."
+                } else {
+                    "Use the default camera for a picture-in-picture overlay."
+                })),
+            Menu::Keys => group()
+                .when(o.camera != CameraShape::Full, |d| {
+                    d.child(choice("Show shortcuts", o.shortcuts, TOGGLE, |o, v| o.shortcuts = v, cx))
+                })
+                .child(choice("Position", o.key_position, POSITIONS, |o, v| o.key_position = v, cx))
+                .child(choice("Style", o.light_keys, &[(false, "Dark"), (true, "Light")], |o, v| o.light_keys = v, cx))
+                .child(choice(
+                    "Text size",
+                    o.key_size,
+                    &[(18., "Small"), (24., "Medium"), (34., "Large")],
+                    |o, v| o.key_size = v,
+                    cx,
+                ))
+                .child(note(if o.camera == CameraShape::Full {
+                    "Shortcuts are unavailable in camera-only recordings."
+                } else {
+                    "Shortcuts appear in the video across apps. Ordinary typing stays hidden."
+                })),
+            Menu::Pointer => group()
+                .child(choice(
+                    "Pointer",
+                    o.cursor,
+                    &[(Cursor::Off, "Hidden"), (Cursor::Normal, "Normal"), (Cursor::Large, "Large")],
+                    |o, v| o.cursor = v,
+                    cx,
+                ))
+                .child(choice("Smooth motion", o.smooth, TOGGLE, |o, v| o.smooth = v, cx))
+                .child(choice("Zoom on click", o.zoom, TOGGLE, |o, v| o.zoom = v, cx))
+                .child(choice(
+                    "Clicks",
+                    o.click,
+                    &[(Click::Off, "Off"), (Click::Ring, "Ring"), (Click::Filled, "Filled")],
+                    |o, v| o.click = v,
+                    cx,
+                ))
+                .when(o.click != Click::Off, |d| {
+                    d.child(choice(
+                        "Color",
+                        o.click_color,
+                        &[(0x2683ff, "Blue"), (0xffc436, "Gold"), (0xff405c, "Red"), (0x18bd82, "Green")],
+                        |o, v| o.click_color = v,
+                        cx,
+                    ))
+                    .child(choice(
+                        "Size",
+                        o.click_size,
+                        &[(16., "Small"), (24., "Medium"), (36., "Large")],
+                        |o, v| o.click_size = v,
+                        cx,
+                    ))
+                    .child(choice("Animate clicks", o.animate, TOGGLE, |o, v| o.animate = v, cx))
+                }),
+            Menu::Settings => group()
+                .child(choice(
+                    "Countdown",
+                    o.countdown,
+                    &[(0, "Off"), (3, "3s"), (5, "5s"), (10, "10s")],
+                    |o, v| o.countdown = v,
+                    cx,
+                ))
+                .child(choice("Toolbar position", o.top, &[(true, "Above"), (false, "Below")], |o, v| o.top = v, cx))
+                .when(!window_source, |d| {
+                    d.child(choice("Hide desktop", o.hide_desktop, TOGGLE, |o, v| o.hide_desktop = v, cx))
+                })
+                .when(!cfg!(target_os = "linux"), |d| {
+                    d.child(
+                        row("Notifications").child(
+                            button("Open notification settings", false)
+                                .px(px(6.))
+                                .text_color(rgb(BLUE))
+                                .child("Do Not Disturb…")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.open_url(if cfg!(windows) {
+                                        "ms-settings:notifications"
+                                    } else {
+                                        "x-apple.systempreferences:com.apple.Focus-Settings.extension"
+                                    })
+                                })),
+                        ),
+                    )
+                }),
         }
-        let mut form = group().child(choices("Capture", self.source, &sources, |s, v| s.source = v, cx));
-        if self.source == Source::Area {
-            form = form.child(
-                row("Size in pixels").child(
+    }
+
+    pub(crate) fn toolbar_bounds(area: Rect, window: &Window) -> Rect {
+        let size = window.viewport_size();
+        let (sw, sh) = (f32::from(size.width), f32::from(size.height));
+        let (width, height) = bar_size(sw);
+        let (x, y) = bar_position(area, sw, sh, width, height);
+        Rect::new(x, y, width, height)
+    }
+
+    pub fn render(
+        &self,
+        rect: Rect,
+        editor: &Editor,
+        back: bool,
+        window: &Window,
+        cx: &mut Context<CanvasView>,
+    ) -> Div {
+        let is_window = editor.picked_window().is_some();
+        let o = self.options;
+        let (sw, sh) = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
+        let camera_only = o.camera == CameraShape::Full;
+        let shortcuts = o.shortcuts && !camera_only;
+        let Rect { x, y, w: width, h: bar_height } = Self::toolbar_bounds(rect, window);
+        let narrow = bar_height > SINGLE_ROW;
+        let menu = |kind, label, icon, enabled, cx: &Context<CanvasView>| {
+            let active = self.menu == Some(kind) || enabled;
+            let arrow = kind == Menu::Keys;
+            button(label, active && !arrow)
+                .w(px(if arrow { ARROW } else { BUTTON }))
+                .child(glyph(icon, if arrow { 14. } else { 19. }, if active { BLUE } else { INK }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(rec) = &mut v.recording {
+                            rec.error = None;
+                            rec.menu = (rec.menu != Some(kind)).then_some(kind);
+                        }
+                        cx.notify();
+                    }),
+                )
+        };
+        let audio = |source: AudioSource, cx: &Context<CanvasView>| {
+            let index = source as usize;
+            let enabled = o.audio[index];
+            let show_label = input_width(sw) == LABELED_INPUTS;
+            let (width, tip) = match source {
+                AudioSource::Mic => (MIC_WIDTH, if enabled { "Turn off microphone" } else { "Record microphone" }),
+                AudioSource::Computer => {
+                    (COMPUTER_WIDTH, if enabled { "Turn off computer audio" } else { "Record sound from all apps" })
+                }
+            };
+            button_base(tip)
+                .w(px(if show_label { width } else { BUTTON }))
+                .gap(px(6.))
+                .text_color(rgb(if enabled { LINK } else { INK }))
+                .when(enabled, |b| b.bg(rgb(SELECTED)).hover(|d| d.bg(rgb(0xd6e8ff))))
+                .when(!enabled, |b| b.bg(rgb(SOFT)).hover(|d| d.bg(rgb(0xe4e9f0))))
+                .child(glyph(source.icon(enabled), 18., if enabled { BLUE } else { INK }))
+                .when(show_label, |b| b.font_weight(FontWeight::MEDIUM).child(source.label()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(rec) = &mut v.recording {
+                            rec.dismiss();
+                            rec.options.audio[index] = !enabled;
+                        }
+                        cx.notify();
+                    }),
+                )
+        };
+        let inputs = div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .gap(px(SPACING))
+            .child(
+                button(if back { "Back to screenshot  ·  Esc" } else { "Cancel  ·  Esc" }, false)
+                    .w(px(BUTTON))
+                    .child(glyph(if back { "icons/back.svg" } else { "icons/cancel.svg" }, 18., INK))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _, w, cx| {
+                            cx.stop_propagation();
+                            v.leave_recorder(w, cx);
+                        }),
+                    ),
+            )
+            .child(toolbar::separator())
+            .child(audio(AudioSource::Mic, cx))
+            .child(audio(AudioSource::Computer, cx))
+            .child(menu(
+                Menu::Camera,
+                "Camera",
+                if o.camera == CameraShape::Off { "icons/webcam-off.svg" } else { "icons/webcam.svg" },
+                o.camera != CameraShape::Off,
+                cx,
+            ))
+            .child(menu(
+                Menu::Pointer,
+                "Pointer and clicks",
+                "icons/clicks.svg",
+                o.cursor != Cursor::Normal || o.smooth || o.zoom || o.click != Click::Off,
+                cx,
+            ))
+            .child(menu(Menu::Settings, "Recording options", "icons/adjust.svg", false, cx));
+        let keys = div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .rounded(px(7.))
+            .bg(rgb(if shortcuts { SELECTED } else { SOFT }))
+            .when(camera_only, |d| d.opacity(0.5))
+            .child(
+                button(
+                    if camera_only {
+                        "Shortcuts are unavailable for camera-only recording"
+                    } else if shortcuts {
+                        "Hide keyboard shortcuts"
+                    } else {
+                        "Show keyboard shortcuts in the recording"
+                    },
+                    false,
+                )
+                .w(px(KEYS - ARROW - 1.))
+                .gap(px(8.))
+                .font_weight(FontWeight::MEDIUM)
+                .when(shortcuts, |b| b.text_color(rgb(LINK)))
+                .when(camera_only, |b| b.cursor_default())
+                .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .child(Input::new(&self.width).w(px(82.)))
-                        .child("×")
-                        .child(Input::new(&self.height).w(px(82.))),
+                        .flex_none()
+                        .rounded_full()
+                        .w(px(28.))
+                        .h(px(16.))
+                        .p(px(2.))
+                        .bg(rgb(if shortcuts { BLUE } else { 0x8993a4 }))
+                        .when(shortcuts, |d| d.justify_end())
+                        .child(div().size(px(12.)).rounded_full().bg(white())),
+                )
+                .child("Show shortcuts")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(rec) = &mut v.recording
+                            && rec.options.camera != CameraShape::Full
+                        {
+                            rec.dismiss();
+                            rec.options.shortcuts = !rec.options.shortcuts;
+                        }
+                        cx.notify();
+                    }),
                 ),
-            );
-        }
-        let rates = if o.format == Format::Mp4 {
-            &[(15, "15"), (24, "24"), (30, "30"), (60, "60")][..]
-        } else {
-            &[(5, "5"), (10, "10"), (15, "15"), (24, "24")][..]
-        };
-        form = form
-            .child(choices(
-                "Format",
-                o.format,
-                &[(Format::Mp4, "MP4 · H.264"), (Format::Gif, "GIF")],
-                |s, v| {
-                    if s.options.format != v {
-                        s.options.format = v;
-                        s.options.fps = if v == Format::Gif { 15 } else { 30 };
-                        s.options.mic = false;
-                        s.options.system = false;
-                    }
-                },
-                cx,
-            ))
-            .child(choices("Frames per second", o.fps, rates, |s, v| s.options.fps = v, cx))
-            .child(choices(
-                "Maximum height",
-                o.max_height,
-                &[(720, "720p"), (1080, "1080p"), (1440, "1440p"), (0, "Original")],
-                |s, v| s.options.max_height = v,
-                cx,
-            ))
-            .child(choices(
-                "Quality",
-                o.quality,
-                &[(Quality::Compact, "Compact"), (Quality::Balanced, "Balanced"), (Quality::High, "High")],
-                |s, v| s.options.quality = v,
-                cx,
-            ))
-            .child(choices(
-                "Countdown",
-                o.countdown,
-                &[(0, "Off"), (3, "3 s"), (5, "5 s"), (10, "10 s")],
-                |s, v| s.options.countdown = v,
-                cx,
-            ))
-            .child(choices("Controls", o.top, &[(true, "Above"), (false, "Below")], |s, v| s.options.top = v, cx));
-        if o.format == Format::Gif {
-            form.child(ui_text("GIF recordings are silent. Select MP4 to enable audio.").muted())
-        } else {
-            form.child(choices("Microphone", o.mic, TOGGLE, |s, v| s.options.mic = v, cx))
-                .child(choices("Computer audio", o.system, TOGGLE, |s, v| s.options.system = v, cx))
-                .when(o.mic || o.system, |d| {
-                    d.child(choices(
-                        "Audio",
-                        o.mono,
-                        &[(false, "Stereo"), (true, "Mono")],
-                        |s, v| s.options.mono = v,
-                        cx,
-                    ))
-                })
-        }
-    }
-
-    fn pointer(&self, cx: &mut Context<Self>) -> Div {
-        let o = self.options;
-        group()
-            .child(choices(
-                "Pointer",
-                o.cursor,
-                &[(Cursor::Off, "Hidden"), (Cursor::Normal, "Normal"), (Cursor::Large, "Large")],
-                |s, v| s.options.cursor = v,
-                cx,
-            ))
-            .child(choices("Smooth movement", o.smooth, TOGGLE, |s, v| s.options.smooth = v, cx))
-            .child(choices("Zoom on click", o.zoom, TOGGLE, |s, v| s.options.zoom = v, cx))
-            .child(choices(
-                "Highlight clicks",
-                o.click,
-                &[(Click::Off, "Off"), (Click::Ring, "Outline"), (Click::Filled, "Filled")],
-                |s, v| s.options.click = v,
-                cx,
-            ))
-            .when(o.click != Click::Off, |d| {
-                d.child(choices(
-                    "Color",
-                    o.click_color,
-                    &[(0x2683ff, "Blue"), (0xffc436, "Gold"), (0xff405c, "Red"), (0x18bd82, "Green")],
-                    |s, v| s.options.click_color = v,
-                    cx,
-                ))
-                .child(choices(
-                    "Size",
-                    o.click_size,
-                    &[(16., "Small"), (24., "Medium"), (36., "Large")],
-                    |s, v| s.options.click_size = v,
-                    cx,
-                ))
-                .child(choices("Animate clicks", o.animate, TOGGLE, |s, v| s.options.animate = v, cx))
-            })
-            .child(
-                ui_text("Pointer effects appear in the recording only. Zoom follows each click for two seconds.")
-                    .muted(),
             )
+            .child(div().flex_none().w(px(1.)).h(px(18.)).bg(rgb(LINE)))
+            .child(menu(Menu::Keys, "Shortcut appearance", "icons/down.svg", shortcuts, cx));
+        let actions = div().flex().items_center().flex_none().gap(px(GROUP_GAP)).child(keys).child(
+            button_base(if cfg!(target_os = "macos") { "Record  ·  ↩" } else { "Record  ·  Enter" })
+                .w(px(RECORD))
+                .gap(px(7.))
+                .bg(rgb(0xe6384b))
+                .hover(|s| s.bg(rgb(DANGER)))
+                .text_color(white())
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(div().size(px(9.)).rounded_full().bg(white()))
+                .child("Record")
+                .on_click(cx.listener(|v, _, w, cx| v.start_recording(w, cx))),
+        );
+        let bar = toolbar::panel()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(width))
+            .h(px(bar_height))
+            .p(px(INSET))
+            .rounded(px(12.))
+            .gap(px(GROUP_GAP))
+            .when(narrow, |bar| bar.flex_col())
+            .child(inputs)
+            .child(actions);
+        let mut result = div().absolute().size_full().text_color(rgb(INK)).text_size(px(13.));
+        if shortcuts {
+            let label = if cfg!(target_os = "macos") { "Cmd + C" } else { "Ctrl + C" };
+            let (w, h) = (o.key_size * 4.5, o.key_size * 1.75);
+            let (dx, dy) = o.key_position.origin(rect.w as u32, rect.h as u32, w as u32, h as u32);
+            let left = rect.x + dx as f32;
+            let mut top = rect.y + dy as f32;
+            // Keep the sample clear of the toolbar on full-screen selections.
+            if left < x + width && left + w > x && top < y + bar_height && top + h > y {
+                top = y - h - GAP;
+            }
+            if w < rect.w && h < rect.h && top >= rect.y {
+                result = result.child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(w))
+                        .h(px(h))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .bg(rgb(if o.light_keys { 0xf4f5f7 } else { 0x191c24 }))
+                        .text_color(rgb(if o.light_keys { 0x191c24 } else { 0xffffff }))
+                        .text_size(px(o.key_size))
+                        .child(label),
+                );
+            }
+        }
+        result = result.child(bar);
+        let warning = editor.has_shapes() && o.camera != CameraShape::Full;
+        if self.menu.is_some() || self.error.is_some() || warning {
+            let panel_w = 352_f32.min(sw - 16.);
+            let inputs = input_width(sw);
+            let last_input = if narrow { (width + inputs) / 2. } else { EDGE + inputs } - BUTTON / 2.;
+            let pivot = match self.menu {
+                Some(Menu::Camera) => last_input - 2. * STEP,
+                Some(Menu::Pointer) => last_input - STEP,
+                Some(Menu::Keys) => width - EDGE - RECORD - GROUP_GAP - ARROW / 2.,
+                Some(Menu::Settings) => last_input,
+                None => width / 2.,
+            };
+            let left = (x + pivot - panel_w / 2.).clamp(8., (sw - panel_w - 8.).max(8.));
+            let above = y > sh - y - bar_height;
+            let room = if above { y } else { sh - y - bar_height };
+            let mut panel = toolbar::panel()
+                .absolute()
+                .flex_col()
+                .items_stretch()
+                .w(px(panel_w))
+                .p(px(12.))
+                .gap(px(8.))
+                .left(px(left))
+                .when(above, |d| d.bottom(px(sh - y + 8.)))
+                .when(!above, |d| d.top(px(y + bar_height + 8.)));
+            if let Some(menu) = self.menu {
+                panel = panel.child(self.panel(menu, is_window, cx));
+            }
+            if let Some(error) = &self.error {
+                panel = panel.child(div().text_color(rgb(DANGER)).child(error.clone()));
+            }
+            if warning {
+                panel = panel.child(note("Screenshot annotations and redactions are excluded from live video."));
+            }
+            result = result.child(panel.id("record-options").max_h(px((room - 16.).max(36.))).overflow_y_scroll());
+        }
+        result
     }
+}
+
+fn bar_position(r: Rect, width: f32, height: f32, bar_width: f32, bar_height: f32) -> (f32, f32) {
+    let x = (r.x + (r.w - bar_width) / 2.).clamp(8., (width - bar_width - 8.).max(8.));
+    let y = if r.bottom() + GAP + bar_height <= height {
+        r.bottom() + GAP
+    } else if r.y >= GAP + bar_height {
+        r.y - GAP - bar_height
+    } else {
+        (height - GAP - bar_height).max(0.)
+    };
+    (x.round(), y.round())
+}
+
+fn button_base(label: &'static str) -> Stateful<Div> {
+    div()
+        .id(label)
+        .h(px(BUTTON))
+        .whitespace_nowrap()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .tooltip(toolbar::tooltip(label))
+        .rounded(px(7.))
+}
+
+fn button(label: &'static str, active: bool) -> Stateful<Div> {
+    button_base(label)
+        .when(active, |d| d.bg(rgb(SELECTED)).text_color(rgb(BLUE)))
+        .when(!active, |d| d.hover(|s| s.bg(rgba(0x0000000f))))
 }
 
 fn group() -> Div {
-    div().flex().flex_col().gap(px(8.)).flex_none()
+    div().flex().flex_col().gap(px(5.)).flex_none()
+}
+fn note(label: &'static str) -> Div {
+    div().text_size(px(12.)).text_color(rgb(MUTED)).child(label)
 }
 
-impl Render for Setup {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let o = self.options;
-        let tabs = choices(
-            "Settings",
-            self.tab,
-            &[
-                (Tab::Record, "Recording"),
-                (Tab::Pointer, "Pointer"),
-                (Tab::Keys, "Keys"),
-                (Tab::Camera, "Camera"),
-                (Tab::Desktop, "Desktop"),
-            ],
-            |s, v| s.tab = v,
-            cx,
-        );
-        let body = match self.tab {
-            Tab::Record => self.record(cx),
-            Tab::Pointer => self.pointer(cx),
-            Tab::Desktop => group()
-                .when(self.source != Source::Window, |d| d
-                    .child(choices("Hide desktop", o.hide_desktop, TOGGLE, |s,v| s.options.hide_desktop = v, cx))
-                    .child(ui_text("Cover the desktop on this display with a plain backdrop while recording.").muted()))
-                .when(self.source == Source::Window, |d| d
-                    .child(ui_text("Window recording already isolates the selected window from desktop clutter.").muted()))
-                .when(!cfg!(target_os = "linux"), |d| d
-                    .child(row("Notifications").child(button("focus").outline().label("Open Focus settings…")
-                        .on_click(cx.listener(|_,_,_,cx| cx.open_url(if cfg!(windows) {
-                            "ms-settings:notifications"
-                        } else {
-                            "x-apple.systempreferences:com.apple.Focus-Settings.extension"
-                        })))))
-                    .child(ui_text("Enable Do Not Disturb in system settings before you start.").muted())),
-            Tab::Keys => group()
-                .child(choices("Show shortcuts", o.shortcuts, TOGGLE, |s,v| s.options.shortcuts = v, cx))
-                .when(o.shortcuts, |d| d
-                    .child(choices("Position", o.key_position, POSITIONS, |s,v| s.options.key_position = v, cx))
-                    .child(choices("Key labels", o.light_keys, &[(false, "Dark"), (true, "Light")], |s,v| s.options.light_keys = v, cx))
-                    .child(choices("Text size", o.key_size, &[(18., "Small"), (24., "Medium"), (34., "Large")], |s,v| s.options.key_size = v, cx)))
-                .child(ui_text("Display modifier shortcuts and navigation keys while recording, including shortcuts in other apps. Ordinary typing stays hidden.").muted()),
-            Tab::Camera => group()
-                .child(choices("Camera", o.camera, &[(CameraShape::Off, "Off"), (CameraShape::Circle, "Circle"), (CameraShape::Square, "Square"), (CameraShape::Full, "Full frame")], |s,v| s.options.camera = v, cx))
-                .when(matches!(o.camera, CameraShape::Circle | CameraShape::Square), |d| d
-                    .child(choices("Position", o.camera_position, POSITIONS, |s,v| s.options.camera_position = v, cx))
-                    .child(choices("Size", o.camera_percent, &[(16, "Small"), (24, "Medium"), (36, "Large")], |s,v| s.options.camera_percent = v, cx)))
-                .child(ui_text("Use the default camera. Full frame fills the recording with the camera image.").muted()),
-        };
-        let mut summary = vec![o.format.extension().to_uppercase(), format!("{} fps", o.fps)];
-        if let Ok(t) = self.target(cx) {
-            let (w, h) = o.output_size((t.rect.width as u32, t.rect.height as u32));
-            summary.push(format!("{w} × {h}"));
+fn choice<T: Copy + PartialEq + 'static>(
+    title: &'static str,
+    value: T,
+    items: &[(T, &'static str)],
+    change: fn(&mut Options, T),
+    cx: &Context<CanvasView>,
+) -> Div {
+    widgets::choices(title, value, items, cx, move |view, v, _, cx| {
+        if let Some(setup) = &mut view.recording {
+            change(&mut setup.options, v);
+            cx.notify();
         }
-        for (on, label) in
-            [(o.mic, "Mic"), (o.system, "Audio"), (o.shortcuts, "Keys"), (o.camera != CameraShape::Off, "Camera")]
-        {
-            if on {
-                summary.push(label.into());
-            }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_toolbar_keeps_both_action_buttons_in_view() {
+        let (w, h) = bar_size(320.);
+        assert!(w <= 304.);
+        assert!(w >= ACTIONS.max(INPUTS) + 2. * EDGE);
+        assert_eq!(h, 2. * BUTTON + GROUP_GAP + 2. * EDGE);
+        for viewport in 320..1000 {
+            let available = viewport as f32;
+            let (width, _) = bar_size(available);
+            assert!(width >= input_width(available) + 2. * EDGE);
+            assert!(width + 16. <= available);
         }
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| match e.keystroke.key.as_str() {
-                "escape" => w.remove_window(),
-                "enter" => s.begin(w, cx),
-                _ => {}
-            }))
-            .child(div().flex_none().px(px(20.)).py(px(12.)).child(tabs))
-            .child(scroll_area("record-setup").flex_1().min_h_0().padding(px(20.)).spacing(px(14.)).child(body))
-            .child(
-                div()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .bg(theme.surface)
-                    .p(px(16.))
-                    .when(o.camera != CameraShape::Full, |d| {
-                        d.child(
-                            div()
-                                .mb(px(10.))
-                                .child(ui_text("Live video excludes screenshot annotations and redactions.").muted()),
-                        )
-                    })
-                    .children(
-                        self.error
-                            .clone()
-                            .map(|error| div().text_sm().mb(px(10.)).text_color(theme.destructive).child(error)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(10.))
-                            .items_center()
-                            .child(div().flex_1().text_sm().child(summary.join(" · ")))
-                            .child(
-                                button("cancel")
-                                    .outline()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|_, _, w, _| w.remove_window())),
-                            )
-                            .child(
-                                button("record")
-                                    .primary()
-                                    .label("Start recording")
-                                    .on_click(cx.listener(|s, _, w, cx| s.begin(w, cx))),
-                            ),
-                    ),
-            )
+        let (wide, single_row) = bar_size(1000.);
+        assert_eq!(bar_size(wide + 15.).1, h);
+        assert_eq!(bar_size(wide + 16.).1, single_row);
+    }
+
+    #[test]
+    fn toolbar_stays_near_selection_and_inside_the_display() {
+        let (w, h) = bar_size(1200.);
+        assert_eq!(h, BUTTON + 2. * EDGE);
+        let place = |r| bar_position(r, 1200., 800., w, h);
+        assert_eq!(place(Rect::new(0., 0., 1200., 800.)), ((600. - w / 2.).round(), 790. - h));
+        assert_eq!(place(Rect::new(0., 10., 200., 300.)), (8., 320.));
+        assert_eq!(place(Rect::new(1100., 700., 100., 100.)), (1192. - w, 690. - h));
+        assert_eq!(place(Rect::new(420., 210., 100., 150.)), ((470. - w / 2.).round(), 370.));
     }
 }

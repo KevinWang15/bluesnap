@@ -4,13 +4,17 @@
 use std::sync::mpsc::{self, Sender};
 
 use anyhow::{Context as _, Result};
-use bluesnap_platform::Platform;
+use bluesnap_platform::{PixelRect, Platform};
 use futures::StreamExt;
-use gpui::{MouseButton, MouseDownEvent, Window, white};
+use global_hotkey::hotkey::HotKey;
+use gpui::prelude::*;
+use gpui::{App, Context, FontWeight, Window, WindowHandle, div, px, rgb, svg, white};
 
-use super::engine::{Command, Status};
-use super::*;
+use super::engine::{self, Command, Status};
+use super::{AudioSource, CameraShape, Options, Target, preview, timestamp};
+use crate::AppState;
 use crate::scrolling::{Dim, helper_window_options, logical_bounds};
+use crate::theme::{self, BLUE, DANGER, INK, LINE, LINK, SELECTED, SOFT};
 
 struct Backdrop;
 
@@ -24,8 +28,10 @@ pub(super) struct Controls {
     backdrop: Option<WindowHandle<Backdrop>>,
     commands: Sender<Command>,
     status: Status,
-    confirm: bool,
-    sound: bool,
+    confirm: Option<Command>,
+    audio: [bool; 2],
+    muted: [bool; 2],
+    shortcuts: Option<bool>,
     finishing: bool,
 }
 
@@ -45,12 +51,17 @@ pub fn stop(cx: &mut App) -> bool {
     bar.update(cx, |s, _, cx| s.finish(false, cx)).is_ok()
 }
 
-fn bar_rect(target: &Target, top: bool) -> PixelRect {
+const SHORTCUT_BUTTON: f32 = 134.;
+const SOUND_BUTTON: f32 = 52.;
+
+fn bar_rect(target: &Target, top: bool, show_shortcuts: bool, sources: usize) -> PixelRect {
     let scale = target.display.scale_factor;
     let (sw, sh) = target.screen;
     let r = target.rect;
-    let width = (384. * scale).round() as i32;
-    let height = (46. * scale).round() as i32;
+    let extra = if show_shortcuts { SHORTCUT_BUTTON + 3. } else { 0. };
+    let sound = if sources == 0 { 0. } else { sources as f32 * (SOUND_BUTTON + 3.) - 14. };
+    let width = (((222. + extra + sound) * scale).round() as i32).min(sw);
+    let height = (44. * scale).round() as i32;
     let gap = (12. * scale).round() as i32;
     let above = r.y - gap - height;
     let below = r.y + r.height + gap;
@@ -67,14 +78,15 @@ fn bar_rect(target: &Target, top: bool) -> PixelRect {
     PixelRect { x, y, width, height }
 }
 
-pub(super) fn start(target: Target, options: Options, cx: &mut App) -> Result<()> {
+pub(super) fn start(target: Target, mut options: Options, cx: &mut App) -> Result<()> {
     let platform = bluesnap_platform::native();
     let display = cx
         .displays()
         .into_iter()
         .find(|d| u64::from(d.id()) == target.display.id)
         .context("The selected display disconnected")?;
-    let rect = bar_rect(&target, options.top);
+    let shortcuts = (options.camera != CameraShape::Full).then_some(options.shortcuts);
+    let rect = bar_rect(&target, options.top, shortcuts.is_some(), options.audio.iter().filter(|&&on| on).count());
     let screen = PixelRect { x: 0, y: 0, width: target.screen.0, height: target.screen.1 };
     let helper = |r, transparent| {
         helper_window_options(logical_bounds(display.bounds().origin, r, options.scale), display.id(), transparent)
@@ -85,7 +97,7 @@ pub(super) fn start(target: Target, options: Options, cx: &mut App) -> Result<()
     } else {
         None
     };
-    let bar = cx.open_window(helper(rect, false), |window, cx| {
+    let bar = cx.open_window(helper(rect, true), |window, cx| {
         window.on_window_should_close(cx, |_, cx| {
             stop(cx);
             false
@@ -119,8 +131,10 @@ pub(super) fn start(target: Target, options: Options, cx: &mut App) -> Result<()
                 backdrop: None,
                 commands: tx,
                 status: Status::Starting,
-                confirm: false,
-                sound: options.mic || options.system,
+                confirm: None,
+                audio: options.audio,
+                muted: [false; 2],
+                shortcuts,
                 finishing: false,
             }
         })
@@ -184,7 +198,7 @@ pub(super) fn start(target: Target, options: Options, cx: &mut App) -> Result<()
         }
         let (events, mut changes) = futures::channel::mpsc::unbounded();
         let task = cx.background_executor().spawn(async move {
-            engine::run(target, options, fonts, directory, rx, |s| {
+            engine::run(target, &mut options, fonts, directory, rx, |s| {
                 events.unbounded_send(s).ok();
             })
         });
@@ -199,7 +213,7 @@ pub(super) fn start(target: Target, options: Options, cx: &mut App) -> Result<()
             let quit = std::mem::take(&mut cx.global_mut::<AppState>().recorder.quit_after_stop);
             match result {
                 Ok(_) if quit => cx.quit(),
-                Ok(Some(movie)) => review::open(movie, cx),
+                Ok(Some(clip)) => preview::open(clip, cx),
                 Ok(None) => {}
                 Err(e) => crate::show_error(format!("Recording failed. {e:#}"), cx),
             }
@@ -214,14 +228,16 @@ impl Controls {
         if self.status == status || self.finishing {
             return;
         }
+        let same_second = matches!((&self.status, &status),
+            (Status::Live { seconds: a, .. }, Status::Live { seconds: b, .. }) if a == b);
         self.status = status;
-        if let Some(tray) = &cx.global::<AppState>().tray {
-            let label = match status {
+        if !same_second && let Some(tray) = &cx.global::<AppState>().tray {
+            let label = match self.status {
                 Status::Live { seconds, .. } => timestamp(seconds),
                 Status::Paused(s) => format!("Ⅱ {}", timestamp(s)),
                 _ => self.label(),
             };
-            tray.recording(Some(&label), matches!(status, Status::Paused(_)));
+            tray.recording(Some(&label), matches!(self.status, Status::Paused(_)));
         }
         cx.notify();
     }
@@ -232,7 +248,7 @@ impl Controls {
             Status::Starting => "Starting…".into(),
             Status::Live { seconds, .. } => timestamp(seconds),
             Status::Paused(s) => format!("Paused  {}", timestamp(s)),
-            Status::Saving => "Saving…".into(),
+            Status::Saving => "Finishing…".into(),
         }
     }
 
@@ -245,7 +261,7 @@ impl Controls {
             Status::Paused(_) => Command::Resume,
             _ => return,
         };
-        self.confirm = false;
+        self.confirm = None;
         self.commands.send(command).ok();
         cx.notify();
     }
@@ -262,87 +278,169 @@ impl Controls {
 }
 
 impl Render for Controls {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let paused = matches!(self.status, Status::Paused(_));
-        let live = matches!(self.status, Status::Live { .. }) || paused;
-        let button = |name: &'static str, red: bool| {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let button = |name: &'static str| {
             div()
                 .id(name)
+                .tooltip(crate::toolbar::tooltip(name))
+                .flex()
                 .flex_none()
+                .items_center()
+                .justify_center()
+                .h(px(32.))
                 .cursor_pointer()
-                .px(px(10.))
-                .py(px(5.))
-                .rounded(px(6.))
-                .child(name)
-                .bg(rgb(if red { 0xde3349 } else { 0x343c4a }))
-                .hover(move |s| s.bg(rgb(if red { 0xff4258 } else { 0x465469 })))
+                .rounded(px(7.))
+                .hover(|s| s.bg(rgb(SELECTED)))
         };
-        let mut bar = div()
+        let icon =
+            |name, path, color| button(name).w(px(31.)).child(svg().path(path).size(px(18.)).text_color(rgb(color)));
+        let mut bar = theme::card()
             .size_full()
             .flex()
-            .gap(px(7.))
-            .px(px(10.))
             .items_center()
-            .text_color(white())
+            .justify_center()
+            .gap(px(3.))
+            .px(px(5.))
+            .rounded(px(12.))
             .text_size(px(13.))
-            .bg(rgb(0x191e28))
-            .child(div().size(px(9.)).rounded_full().bg(rgb(if paused { 0xffbe39 } else { 0xff4657 })))
-            .child(div().flex_1().child(self.label()));
+            .font_weight(FontWeight::MEDIUM);
         if self.status == Status::Saving {
-            return bar;
+            return bar.child("Finishing…");
         }
-        if self.confirm {
+        if let Some(action) = self.confirm {
+            let restart = action == Command::Restart;
+            let label = if restart { "Start over" } else { "Discard" };
             return bar
-                .child(button("Keep", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|s, _: &MouseDownEvent, _, cx| {
-                        s.confirm = false;
-                        cx.notify();
-                    }),
-                ))
-                .child(
-                    button("Discard recording", true).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _: &MouseDownEvent, _, cx| s.finish(true, cx)),
-                    ),
-                );
-        }
-        if live {
-            if let Status::Live { level, .. } = self.status
-                && self.sound
-            {
-                bar = bar.child(
-                    div()
-                        .w(px(36.))
-                        .h(px(5.))
-                        .rounded_full()
-                        .bg(rgb(0x454e62))
-                        .child(div().w(px(level as f32 * 0.36)).h_full().rounded_full().bg(rgb(0x47df99))),
-                );
-            }
-            bar = bar
-                .child(
-                    button(if paused { "Resume" } else { "Pause" }, false)
-                        .on_mouse_down(MouseButton::Left, cx.listener(|s, _: &MouseDownEvent, _, cx| s.pause(cx))),
-                )
-                .child(
-                    button("Stop", true).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _: &MouseDownEvent, _, cx| s.finish(false, cx)),
-                    ),
-                );
-        }
-        bar.child(button(if live { "Discard" } else { "Cancel" }, false).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |s, _: &MouseDownEvent, _, cx| {
-                if live {
-                    s.confirm = true;
+                .gap(px(8.))
+                .child(button("Keep recording").px(px(12.)).child("Keep").on_click(cx.listener(|s, _, _, cx| {
+                    s.confirm = None;
                     cx.notify();
-                } else {
-                    s.finish(true, cx);
-                }
-            }),
-        ))
+                })))
+                .child(
+                    button(if restart { "Discard and restart" } else { "Discard this recording" })
+                        .bg(rgb(0xe6384b))
+                        .text_color(white())
+                        .hover(|s| s.bg(rgb(DANGER)))
+                        .px(px(13.))
+                        .child(label)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.confirm = None;
+                            if restart {
+                                s.status = Status::Starting;
+                                s.commands.send(Command::Restart).ok();
+                                cx.notify();
+                            } else {
+                                s.finish(true, cx);
+                            }
+                        })),
+                );
+        }
+        let (elapsed, paused, levels, shortcut) = match &self.status {
+            Status::Live { seconds, levels, shortcut } => (*seconds, false, *levels, shortcut.as_deref()),
+            Status::Paused(seconds) => (*seconds, true, [0; 2], None),
+            _ => {
+                return bar
+                    .child(div().ml(px(13.)).size(px(9.)).bg(rgb(0xe6384b)).rounded_full())
+                    .child(div().flex_1().ml(px(7.)).child(self.label()))
+                    .child(
+                        icon("Cancel", "icons/cancel.svg", INK).on_click(cx.listener(|s, _, _, cx| s.finish(true, cx))),
+                    );
+            }
+        };
+        bar = bar
+            .child(
+                if paused { icon("Resume", "icons/play.svg", LINK) } else { icon("Pause", "icons/pause.svg", LINK) }
+                    .on_click(cx.listener(|s, _, _, cx| s.pause(cx))),
+            )
+            .child(
+                button("Stop recording")
+                    .flex_1()
+                    .gap(px(5.))
+                    .bg(rgb(SOFT))
+                    .child(svg().path("icons/stop.svg").size(px(20.)).text_color(rgb(if paused {
+                        0xc97800
+                    } else {
+                        0xe6384b
+                    })))
+                    .child(timestamp(elapsed))
+                    .on_click(cx.listener(|s, _, _, cx| s.finish(false, cx))),
+            );
+        let width = f32::from(window.viewport_size().width);
+        if self.audio == [false; 2] {
+            bar = bar.child(div().w(px(1.)).h(px(18.)).mx(px(5.)).bg(rgb(LINE)));
+        }
+        for source in AudioSource::ALL {
+            let index = source as usize;
+            if !self.audio[index] {
+                continue;
+            }
+            let muted = self.muted[index];
+            let mut meter = div().flex().gap(px(2.)).items_end().h(px(15.));
+            for i in 0..4 {
+                let color = if muted || levels[index] <= i { 0xb7c4d5 } else { BLUE };
+                meter = meter.child(div().rounded_full().w(px(2.)).h(px(5. + i as f32 * 3.)).bg(rgb(color)));
+            }
+            let compact = width < 385. && self.shortcuts.is_some();
+            bar = bar.child(
+                button(source.mute_action(muted))
+                    .w(px(if compact { 32. } else { SOUND_BUTTON }))
+                    .gap(px(5.))
+                    .bg(rgb(if muted { 0xffeef0 } else { SOFT }))
+                    .child(svg().path(source.icon(!muted)).size(px(17.)).text_color(rgb(if muted {
+                        DANGER
+                    } else {
+                        LINK
+                    })))
+                    .when(!compact, |d| d.child(meter))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.commands.send(Command::Mute(source, !muted)).is_ok() {
+                            s.muted[index] = !muted;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        if let Some(enabled) = self.shortcuts {
+            let compact = width < 376. && self.audio != [false; 2];
+            let label = if enabled {
+                shortcut.map(|key| key.replace(" + ", "+")).unwrap_or_else(|| "Shortcuts on".to_owned())
+            } else {
+                "Shortcuts off".to_owned()
+            };
+            bar = bar.child(
+                button(if enabled { "Hide shortcuts in video" } else { "Show shortcuts in video" })
+                    .w(px(if compact { 48. } else { SHORTCUT_BUTTON }))
+                    .gap(px(6.))
+                    .bg(rgb(if enabled { SELECTED } else { SOFT }))
+                    .text_color(rgb(if enabled { LINK } else { INK }))
+                    .text_size(px(12.))
+                    .whitespace_nowrap()
+                    .when(compact || label.len() <= 14, |d| {
+                        d.child(
+                            svg().path("icons/keyboard.svg").flex_none().size(px(18.)).text_color(rgb(if enabled {
+                                LINK
+                            } else {
+                                INK
+                            })),
+                        )
+                    })
+                    .when(!compact, |d| d.child(div().truncate().child(label)))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.commands.send(Command::Shortcuts(!enabled)).is_ok() {
+                            s.shortcuts = Some(!enabled);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        bar.child(icon("Restart", "icons/restart.svg", INK).on_click(cx.listener(|s, _, _, cx| {
+            s.confirm = Some(Command::Restart);
+            cx.notify();
+        })))
+        .child(icon("Discard", "icons/trash.svg", DANGER).on_click(cx.listener(|s, _, _, cx| {
+            s.confirm = Some(Command::Cancel);
+            cx.notify();
+        })))
     }
 }
 
@@ -364,16 +462,19 @@ mod tests {
             rect,
             window: None,
         };
-        let bar = bar_rect(&target, false);
-        assert_eq!(bar.width, 768);
+        let bar = bar_rect(&target, false, true, 0);
+        assert_eq!(bar.width, 718);
+        assert_eq!(bar_rect(&target, false, true, 1).width, 800);
+        assert_eq!(bar_rect(&target, false, true, 2).width, 910);
+        assert_eq!(bar_rect(&target, false, false, 0).width, 444);
         assert!(bar.y + bar.height <= 1440);
         assert_eq!(target.rect, rect);
         target.rect = PixelRect { x: 2200, y: 500, width: 200, height: 200 };
-        let below = bar_rect(&target, false);
+        let below = bar_rect(&target, false, true, 0);
         assert!(below.y > 700 && below.x + below.width <= 2560);
-        let above = bar_rect(&target, true);
+        let above = bar_rect(&target, true, true, 0);
         assert!(above.y + above.height < 500);
         target.rect.y = 1230;
-        assert!(bar_rect(&target, false).y < 1230);
+        assert!(bar_rect(&target, false, true, 0).y < 1230);
     }
 }

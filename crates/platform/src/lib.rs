@@ -265,8 +265,13 @@ pub trait Platform {
         Ok((self.capture_region(display, window.bounds)?, window.bounds))
     }
 
-    fn recording_input(&self, _display: &DisplayInfo, _shortcuts: bool) -> recording::Input {
+    fn recording_input(&self, _display: &DisplayInfo) -> recording::Input {
         recording::Input::default()
+    }
+
+    /// Called only for the opt-in shortcut overlay during live screen capture.
+    fn recording_shortcut(&self) -> Option<String> {
+        None
     }
 
     fn recording_audio(&self, _system: bool) -> anyhow::Result<Box<dyn recording::Audio>> {
@@ -323,6 +328,17 @@ pub trait Platform {
         _dir: &std::path::Path,
         _stem: &str,
     ) -> anyhow::Result<Option<Option<(std::path::PathBuf, SaveFormat)>>> {
+        Ok(None)
+    }
+
+    /// A recording has its own native file-type list. An outer None delegates
+    /// to the platform fallback, while Some(None) means the user cancelled.
+    fn save_recording_dialog(
+        &self,
+        _owner: Option<WindowRef>,
+        _dir: &std::path::Path,
+        _stem: &str,
+    ) -> anyhow::Result<Option<Option<(std::path::PathBuf, recording::Format)>>> {
         Ok(None)
     }
 

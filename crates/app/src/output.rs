@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 use bluesnap_core::render::to_rgba_straight;
 use bluesnap_core::editor::SaveSnapshot;
 use bluesnap_core::Pixmap;
@@ -27,27 +27,33 @@ pub fn copy_to_clipboard(image: Pixmap, cx: &mut App) {
     // Hold a job guard so standalone `.bs` editor sessions don't quit before
     // the OS clipboard write completes.
     run_mode::begin_job(cx);
+    let (width, height) = (image.width(), image.height());
+    // X11 loses clipboard ownership when a temporary clipboard is dropped.
+    // The editor worker owns the selection for the lifetime of the app.
+    #[cfg(target_os = "linux")]
+    let copy = cx.default_global::<crate::clipboard::EditorClipboard>().copy(crate::clipboard::CopyContent::Items {
+        pixels: image, elements: Vec::new(), scale: 1.0,
+    });
+    #[cfg(not(target_os = "linux"))]
+    let copy = cx.background_executor().spawn(async move {
+        #[cfg(windows)]
+        { crate::clipboard::write_windows_image(&image, None, None) }
+        #[cfg(not(windows))]
+        {
+            arboard::Clipboard::new()
+                .and_then(|mut c| c.set_image(arboard::ImageData {
+                    width: width as usize,
+                    height: height as usize,
+                    bytes: to_rgba_straight(&image).into(),
+                }))
+                .map_err(anyhow::Error::from)
+        }
+    });
     cx.spawn(async move |cx| {
-        cx.background_executor()
-            .spawn(async move {
-                #[cfg(windows)]
-                let result = crate::clipboard::write_windows_image(&image, None, None);
-                #[cfg(not(windows))]
-                let result = arboard::Clipboard::new()
-                    .and_then(|mut c| {
-                        c.set_image(arboard::ImageData {
-                            width: image.width() as usize,
-                            height: image.height() as usize,
-                            bytes: to_rgba_straight(&image).into(),
-                        })
-                    })
-                    .map_err(anyhow::Error::from);
-                match result {
-                    Ok(()) => log::info!("copied {}x{} to clipboard", image.width(), image.height()),
-                    Err(e) => log::error!("copy to clipboard failed: {e:#}"),
-                }
-            })
-            .await;
+        match copy.await {
+            Ok(()) => log::info!("copied {width}x{height} to clipboard"),
+            Err(e) => log::error!("copy to clipboard failed: {e:#}"),
+        }
         cx.update(run_mode::end_job);
     })
     .detach();

@@ -13,15 +13,15 @@ use bluesnap_core::{
     BackgroundStyle, Color, ImageAsset, ImageId, MAX_BACKDROP_PADDING, MAX_CARD_RADIUS, THEME_BLUE,
 };
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ObjectFit, ParentElement, Render, RenderImage, SharedString, Stateful,
+    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ObjectFit, ParentElement, RenderImage, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, prelude::FluentBuilder, px, rgb, rgba,
     svg, white,
 };
 
 use crate::canvas_view::CanvasView;
 use crate::gpu_image;
-use crate::toolbar::hsla;
+use crate::toolbar::{hsla, tooltip};
 
 /// Logical width of the floating Background sidebar card.
 pub const SIDEBAR_W: f32 = 244.0;
@@ -253,24 +253,6 @@ pub fn slider_value(panel_left: f32, mouse_x: f32) -> f32 {
     ((mouse_x - lo) / (hi - lo)).clamp(0.0, 1.0)
 }
 
-struct Tooltip(SharedString);
-
-impl Render for Tooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(4.0))
-            .bg(rgba(0x0000_00E0))
-            .text_color(white())
-            .text_size(px(12.0))
-            .child(self.0.clone())
-    }
-}
-
-fn tooltip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    move |_, cx| cx.new(|_| Tooltip(text.into())).into()
-}
 
 fn section_header(title: &'static str) -> Div {
     div()
@@ -769,18 +751,13 @@ pub fn render(
         ));
     content = content.child(sliders);
 
-    let mut panel = div()
+    let mut panel = crate::theme::card()
         .id("bg-sidebar")
         .absolute()
         .left(px(left))
         .top(px(top))
         .w(px(SIDEBAR_W))
         .h(px(height.max(120.0)))
-        .bg(rgb(0xFFFFFF))
-        .border_1()
-        .border_color(rgba(0x0000_0022))
-        .rounded(px(10.0))
-        .shadow_md()
         .occlude()
         .overflow_hidden()
         .flex()

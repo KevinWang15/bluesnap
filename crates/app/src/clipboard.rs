@@ -1,5 +1,5 @@
-//! Composition Editor clipboard. A single worker serves requests in keyboard
-//! order and keeps the clipboard owner alive on X11.
+//! Shared clipboard for captures, recordings and the Composition Editor.
+//! One worker preserves request order and keeps the clipboard owner alive on X11.
 
 use std::sync::mpsc;
 
@@ -60,8 +60,11 @@ impl EditorClipboard {
         async move { rx.await.context("Clipboard worker stopped")? }
     }
 
-    pub fn copy_file(&self, path: String) -> impl Future<Output = Result<()>> + use<> {
-        self.run(move |clipboard| clipboard.set_files(vec![path]).map_err(anyhow::Error::from_boxed))
+    pub fn copy_file(&self, path: std::path::PathBuf) -> impl Future<Output = Result<()>> + use<> {
+        self.run(move |clipboard| {
+            let path = path.into_os_string().into_string().ok().context("The file path is not valid UTF-8")?;
+            clipboard.set_files(vec![path]).map_err(anyhow::Error::from_boxed)
+        })
     }
 
     pub fn copy(&self, content: CopyContent) -> impl Future<Output = Result<()>> + use<> {

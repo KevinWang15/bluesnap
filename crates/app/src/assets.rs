@@ -23,6 +23,9 @@ icons![
     "arrow-elbow", "arrow-curved",
     // Editor layer ordering, cut & delete.
     "bring-forward", "send-backward", "cut", "trash",
+    // Recording controls and saved clip preview.
+    "mic", "mic-off", "audio", "audio-off", "webcam", "webcam-off", "keyboard", "adjust", "clicks",
+    "down", "back", "play", "pause", "stop", "restart", "folder", "copy",
     // Toasts.
     "app", "spinner", "warning", "info",
 ];

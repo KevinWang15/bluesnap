@@ -1,100 +1,124 @@
-//! Quick access and non-destructive trim/export. Closing this window always
-//! leaves a playable original in the configured save directory.
+//! Non-destructive trim and export, using the same Save As dialog as the preview.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
-use gpui::components::{ActiveTheme, RangeSliderEvent, RangeSliderState, button, range_slider, scroll_area};
-use gpui::{Entity, FocusHandle, KeyDownEvent, RenderImage, Task, Window, img};
+use gpui::prelude::*;
+use gpui::{
+    App, Bounds, Context, DispatchPhase, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Task, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, px, rgb, size, white,
+};
 
-use super::engine::Movie;
-use super::media::{Aspect, Edit};
-use super::*;
-use crate::clipboard::EditorClipboard;
+mod crop;
+mod timeline;
+
+use super::media::{Aspect, Edit, Quality};
+use super::save::Clip;
+use super::widgets::{self, action, icon};
+use super::{busy, preview};
+use crate::theme::{BLUE, INK, LINE, MUTED};
+use crate::{AppState, toolbar::tooltip};
+use crop::CropOverlay;
+use timeline::Timeline;
 
 struct Review {
     focus: FocusHandle,
-    movie: Movie,
-    trim: Entity<RangeSliderState>,
+    clip: Clip,
+    timeline: Timeline,
     edit: Edit,
     frame: Option<Arc<RenderImage>>,
     seek: Option<Task<()>>,
     preview_at: f64,
-    preview_style: (Aspect, Option<u32>),
+    crop: CropOverlay,
     message: String,
     saving: bool,
 }
 
-pub(super) fn open(movie: Movie, cx: &mut App) {
-    let path = movie.path.clone();
-    log::info!("Saved recording to {}", path.display());
-    let result = cx.open_window(dialog("BlueSnap · Recording saved", 680., 712., cx), |window, cx| {
-        crate::settings::init_theme(window, cx);
-        cx.new(|cx| Review::new(movie, window, cx))
+pub(super) fn open(clip: Clip, cx: &mut App) {
+    let folder = clip.folder.clone();
+    let display = cx.active_display().or_else(|| cx.primary_display());
+    let mut dimensions = size(px(930.), px(if clip.audio { 620. } else { 586. }));
+    if let Some(display) = &display {
+        let available = display.visible_bounds().size;
+        dimensions.width = dimensions.width.min((available.width - px(32.)).max(px(440.)));
+        dimensions.height = dimensions.height.min((available.height - px(56.)).max(px(360.)));
+    }
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display.as_ref().map(|d| d.id()), dimensions, cx))),
+        titlebar: Some(TitlebarOptions { title: Some("BlueSnap · Trim & Edit".into()), ..Default::default() }),
+        window_min_size: Some(size(px(440.), px(360.))),
+        ..Default::default()
+    };
+    let result = cx.open_window(options, |window, cx| {
+        crate::theme::apply(window);
+        cx.new(|cx| Review::new(clip, window, cx))
     });
     match result {
-        Ok(_) => cx.activate(true),
+        Ok(handle) => {
+            // The floating preview is nonactivating. Activating the app alone
+            // does nothing on Windows. Target the new, normal editor window.
+            cx.activate(true);
+            handle
+                .update(cx, |view, window, cx| {
+                    window.focus(&view.focus, cx);
+                    window.activate_window();
+                })
+                .ok();
+        }
         Err(e) => {
-            log::error!("Cannot open recording preview. {e:#}");
-            cx.reveal_path(&path);
+            log::error!("Cannot open Trim & Edit. {e:#}");
+            cx.open_with_system(&folder);
         }
     }
 }
 
 impl Review {
-    fn new(movie: Movie, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(clip: Clip, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| view.update(cx, |s, cx| s.prepare_close(cx)).unwrap_or(true));
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let duration = movie.duration as f32;
-        let edit = Edit::new(movie.duration, movie.options.format);
-        let trim = cx.new(|cx| {
-            RangeSliderState::new(cx)
-                .range(0., duration)
-                .step(1. / movie.options.fps as f32)
-                .default_range(0., duration)
-                .show_value(false)
-        });
-        cx.subscribe_in(&trim, window, |s, _, &RangeSliderEvent::Change(a, b), w, cx| {
-            let start = a as f64;
-            let end = if b >= s.movie.duration as f32 { s.movie.duration } else { b as f64 };
-            let seek = if s.edit.start != start { start } else { end - 1. / s.movie.options.fps as f64 };
-            s.edit.start = start;
-            s.edit.end = end;
-            s.preview(seek.max(0.), w, cx);
-            cx.notify();
-        })
-        .detach();
-        let message = movie.warning.clone().unwrap_or_default();
+        let edit = clip.original();
+        let message = clip.warning.clone().unwrap_or_default();
         let mut view = Self {
             focus,
-            movie,
-            trim,
+            clip,
+            timeline: Timeline::default(),
             edit,
             frame: None,
             seek: None,
             preview_at: 0.,
-            preview_style: (Aspect::Original, None),
+            crop: CropOverlay::default(),
             message,
             saving: false,
         };
         view.preview(0., window, cx);
+        view.load_timeline(cx);
         view
+    }
+
+    fn reset(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        self.edit = self.clip.original();
+        self.timeline.clear_selection();
+        self.crop.release();
+        self.message = self.clip.warning.clone().unwrap_or_default();
+        self.preview(0., w, cx);
+        cx.notify();
     }
 
     fn preview(&mut self, time: f64, window: &Window, cx: &mut Context<Self>) {
         self.preview_at = time;
-        let edit = self.edit;
-        self.preview_style = (edit.aspect, edit.background);
-        let path = self.movie.path.clone();
+        let source = self.clip.source.clone();
         // Coalesce rapid thumb drags. A late decode must not replace a newer frame.
         self.seek = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(120)).await;
-            let pixels = cx.background_executor().spawn(async move { media::preview(&path, time, edit) }).await;
+            cx.background_executor().timer(Duration::from_millis(80)).await;
+            let image = cx.background_executor().spawn(async move { preview::frame(&source, time) }).await;
             this.update_in(cx, |s, w, cx| {
-                if let Ok(pixels) = pixels
-                    && let Some(image) = crate::gpu_image::render_image(640, 320, pixels)
-                {
+                if let Some(image) = image {
                     if let Some(old) = s.frame.replace(image) {
                         w.drop_image(old).ok();
                     }
@@ -107,9 +131,28 @@ impl Review {
         }));
     }
 
+    fn prepare_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.saving {
+            return false;
+        }
+        if self.clip.unsaved() {
+            let clip = self.clip.transfer();
+            cx.defer(move |cx| {
+                let state = cx.global::<AppState>();
+                // Never replace a newer clip or cover an active capture.
+                if state.overlay.is_none() && state.recorder.preview.is_none() && !busy(cx) {
+                    preview::open(clip, cx);
+                }
+            });
+        }
+        true
+    }
+
     fn copy(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.movie.path.to_str() else { return };
-        let task = cx.default_global::<EditorClipboard>().copy_file(path.to_owned());
+        if self.saving {
+            return;
+        }
+        let task = self.clip.copy_original(cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |s, cx| {
@@ -124,7 +167,7 @@ impl Review {
         .detach();
     }
 
-    fn export(&mut self, cx: &mut Context<Self>) {
+    fn save(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
@@ -133,31 +176,20 @@ impl Review {
             return cx.notify();
         }
         self.saving = true;
-        self.message = "Exporting…".into();
-        cx.notify();
-        let source = self.movie.path.clone();
+        self.message.clear();
+        let owner = bluesnap_platform::window_ref(window).ok();
+        let mut clip = self.clip.transfer();
         let edit = self.edit;
-        let options = self.movie.options;
-        let duration = self.movie.duration;
-        let name = format!("{} - edited.{}", source.file_stem().unwrap().to_string_lossy(), edit.format.extension());
-        let picker = cx.prompt_for_new_path(source.parent().unwrap(), Some(&name));
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let result: Result<Option<std::path::PathBuf>> = async {
-                let Some(path) = picker.await.context("Save dialog closed")?? else { return Ok(None) };
-                cx.background_executor()
-                    .spawn(async move { media::save_copy(&source, edit, options, &path, duration).map(Some) })
-                    .await
-            }
-            .await;
-            if let Ok(Some(path)) = &result {
-                cx.update(|cx| cx.reveal_path(path));
-            }
+            let result = clip.save_as(edit, owner, cx).await;
             this.update(cx, |s, cx| {
                 s.saving = false;
+                s.clip = clip;
                 s.message = match result {
-                    Ok(Some(_)) => "Export saved".into(),
+                    Ok(Some(path)) => format!("Saved {}", path.file_name().unwrap().to_string_lossy()),
                     Ok(None) => String::new(),
-                    Err(e) => format!("Export failed. {e:#}"),
+                    Err(e) => format!("Save failed. {e:#}"),
                 };
                 cx.notify();
             })
@@ -167,141 +199,283 @@ impl Review {
     }
 }
 
-impl Render for Review {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.preview_style != (self.edit.aspect, self.edit.background) {
-            self.preview(self.preview_at, window, cx);
+/// A drag may continue beyond the preview or timeline and end over another control.
+fn track_drag(
+    view: Entity<Review>,
+    window: &mut Window,
+    update: impl Fn(&mut Review, Option<Point<Pixels>>, &mut Window, &mut Context<Review>) + Copy + 'static,
+) {
+    let moving = view.clone();
+    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, w, cx| {
+        if phase == DispatchPhase::Capture {
+            let pointer = (ev.pressed_button == Some(MouseButton::Left)).then_some(ev.position);
+            moving.update(cx, |s, cx| update(s, pointer, w, cx));
         }
-        let theme = cx.theme();
-        let file = self.movie.path.file_name().unwrap().to_string_lossy().into_owned();
-        let actions = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .flex_none()
-            .child(div().flex_1().text_sm().truncate().child(file))
-            .child(
-                button("play")
-                    .outline()
-                    .label("Play")
-                    .on_click(cx.listener(|s, _, _, cx| cx.open_with_system(&s.movie.path))),
-            )
-            .child(
-                button("reveal")
-                    .outline()
-                    .label("Show in folder")
-                    .on_click(cx.listener(|s, _, _, cx| cx.reveal_path(&s.movie.path))),
-            )
-            .child(button("copy").outline().label("Copy file").on_click(cx.listener(|s, _, _, cx| s.copy(cx))));
-        let controls = div()
+    });
+    window.on_mouse_event(move |ev: &MouseUpEvent, phase, w, cx| {
+        if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
+            view.update(cx, |s, cx| update(s, None, w, cx));
+        }
+    });
+}
+
+fn heading(text: &'static str) -> Div {
+    div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(text)
+}
+
+fn rule() -> Div {
+    div().h(px(1.)).flex_none().bg(rgb(LINE))
+}
+
+fn choices<T: Copy + PartialEq + 'static>(
+    title: &'static str,
+    value: T,
+    items: &[(T, &'static str)],
+    change: fn(&mut Edit, T),
+    cx: &Context<Review>,
+) -> Div {
+    widgets::choices(title, value, items, cx, move |s, v, _, cx| {
+        if s.saving {
+            return;
+        }
+        change(&mut s.edit, v);
+        s.message.clear();
+        cx.notify();
+    })
+}
+
+impl Review {
+    fn settings(&self, short: bool, cx: &Context<Self>) -> Div {
+        let e = self.edit;
+        let section = || div().flex().flex_col().gap(px(if short { 5. } else { 9. })).flex_none();
+        div()
             .flex()
             .flex_col()
+            .gap(px(if short { 9. } else { 17. }))
             .flex_none()
+            .px(px(20.))
+            .py(px(if short { 12. } else { 20. }))
+            .child(
+                section()
+                    .child(heading("Clip"))
+                    .child(choices(
+                        "Crop",
+                        e.aspect,
+                        &[
+                            (Aspect::Original, "Original"),
+                            (Aspect::Wide, "16:9"),
+                            (Aspect::Square, "1:1"),
+                            (Aspect::Portrait, "9:16"),
+                        ],
+                        |e, v| {
+                            e.aspect = v;
+                            e.crop_position = 0.5;
+                        },
+                        cx,
+                    ))
+                    .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(self.crop_hint()))
+                    .when(self.clip.audio, |d| {
+                        d.child(choices(
+                            "Volume",
+                            e.volume,
+                            &[(0, "Mute"), (50, "50%"), (100, "100%"), (150, "150%")],
+                            |e, v| e.volume = v,
+                            cx,
+                        ))
+                    }),
+            )
+            .child(rule())
+            .child(
+                section()
+                    .child(heading("Export"))
+                    .child(choices(
+                        "Quality",
+                        e.quality,
+                        &[(Quality::Full, "Full"), (Quality::Balanced, "Balanced"), (Quality::Compact, "Compact")],
+                        |e, v| e.quality = v,
+                        cx,
+                    ))
+                    .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(match e.quality {
+                        Quality::Full => "Best for reading small text and fine details.",
+                        Quality::Balanced => "A smaller file for sharing everyday recordings.",
+                        Quality::Compact => "Smallest file. Fine details may look softer.",
+                    }))
+                    .child(choices(
+                        "Max height",
+                        e.max_height,
+                        &[(0, "Original"), (1440, "1440p"), (1080, "1080p"), (720, "720p")],
+                        |e, v| e.max_height = v,
+                        cx,
+                    ))
+                    .child(choices(
+                        "MP4 frame rate",
+                        e.mp4_fps,
+                        &[(0, "Original"), (30, "30"), (24, "24"), (15, "15")],
+                        |e, v| e.mp4_fps = v,
+                        cx,
+                    ))
+                    .child(choices(
+                        "GIF frame rate",
+                        e.gif_fps,
+                        &[(24, "24"), (15, "15"), (10, "10"), (5, "5")],
+                        |e, v| e.gif_fps = v,
+                        cx,
+                    )),
+            )
+    }
+
+    fn header(&self, compact: bool, short: bool, cx: &Context<Self>) -> Div {
+        let file = self.clip.name().map(str::to_owned).unwrap_or_else(|| {
+            if self.saving {
+                "Recording".into()
+            } else {
+                self.clip.source.path.file_name().unwrap().to_string_lossy().into_owned()
+            }
+        });
+        let tool =
+            |name, path| action(name, false).w(px(34.)).px(px(0.)).tooltip(tooltip(name)).child(icon(path, 17., INK));
+        div()
+            .flex()
+            .flex_none()
+            .h(px(if short { 54. } else { 66. }))
+            .px(px(20.))
+            .items_center()
             .gap(px(8.))
-            .child(row("Trim").child(format!(
-                "{:.2} s   –   {:.2} s      ·      {:.2} s selected",
-                self.edit.start,
-                self.edit.end,
-                self.edit.end - self.edit.start
-            )))
-            .child(range_slider(&self.trim))
-            .child(choices(
-                "Export as",
-                self.edit.format,
-                &[(Format::Mp4, "MP4"), (Format::Gif, "GIF")],
-                |s, v| s.edit.format = v,
-                cx,
-            ))
-            .when(self.movie.audio && self.edit.format == Format::Mp4, |d| {
-                d.child(choices(
-                    "Volume",
-                    self.edit.volume,
-                    &[(0, "Mute"), (50, "50%"), (100, "100%"), (150, "150%")],
-                    |s, v| s.edit.volume = v,
-                    cx,
-                ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(34.))
+                    .rounded(px(9.))
+                    .bg(rgb(0xeaf2ff))
+                    .child(icon("icons/cut.svg", 19., BLUE)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .ml(px(3.))
+                    .flex()
+                    .flex_col()
+                    .child(heading("Trim & Edit"))
+                    .child(div().truncate().text_size(px(12.)).text_color(rgb(MUTED)).child(file)),
+            )
+            .when(self.clip.name().is_none() && !self.saving, |d| {
+                d.child(
+                    tool("Show in folder", "icons/folder.svg")
+                        .on_click(cx.listener(|s, _, _, cx| cx.reveal_path(&s.clip.source.path))),
+                )
             })
-            .child(choices(
-                "Aspect ratio",
-                self.edit.aspect,
-                &[
-                    (Aspect::Original, "Original"),
-                    (Aspect::Wide, "16:9"),
-                    (Aspect::Square, "1:1"),
-                    (Aspect::Portrait, "9:16"),
-                ],
-                |s, v| s.edit.aspect = v,
-                cx,
-            ))
-            .child(choices(
-                "Background",
-                self.edit.background,
-                &[(None, "None"), (Some(0x1d2535), "Slate"), (Some(0x336fea), "Blue"), (Some(0xe8edf4), "Pearl")],
-                |s, v| s.edit.background = v,
-                cx,
-            ))
-            .child(choices(
-                "Motion blur on export",
-                self.edit.blur_frames,
-                &[(1, "Off"), (2, "Light"), (3, "Strong")],
-                |s, v| s.edit.blur_frames = v,
-                cx,
-            ));
-        let preview = div()
+            .child(tool("Copy original file", "icons/copy.svg").on_click(cx.listener(|s, _, _, cx| s.copy(cx))))
+            .child(
+                action("play", false)
+                    .child(icon("icons/play.svg", 16., BLUE))
+                    .text_color(rgb(0x1165cd))
+                    .tooltip(tooltip("Play original in the system player  ·  Space"))
+                    .child(if compact { "Play" } else { "Play original" })
+                    .on_click(cx.listener(|s, _, _, cx| cx.open_with_system(&s.clip.source.path))),
+            )
+    }
+
+    fn footer(&self, short: bool, cx: &Context<Self>) -> Div {
+        let back = if self.clip.unsaved() { "Back" } else { "Done" };
+        let changed = self.edit != self.clip.original();
+        div()
+            .flex()
             .flex_none()
-            .h(px(320.))
-            .w_full()
-            .overflow_hidden()
-            .rounded(px(8.))
-            .bg(rgb(0x14171c))
-            .children(self.frame.clone().map(|image| img(image).size_full().object_fit(gpui::ObjectFit::Contain)));
+            .min_h(px(if short { 54. } else { 68. }))
+            .px(px(20.))
+            .py(px(10.))
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .id("reset")
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .gap(px(6.))
+                    .h(px(34.))
+                    .text_color(rgb(if changed { BLUE } else { MUTED }))
+                    .child(icon("icons/restart.svg", 16., if changed { BLUE } else { MUTED }))
+                    .child("Reset")
+                    .when(changed, |d| d.cursor_pointer().on_click(cx.listener(|s, _, w, cx| s.reset(w, cx))))
+                    .when(!changed, |d| d.opacity(0.55)),
+            )
+            .child(
+                div()
+                    .id("trim-status")
+                    .flex_1()
+                    .min_w_0()
+                    .max_h(px(40.))
+                    .overflow_y_scroll()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child(self.message.clone()),
+            )
+            .child(action("back", false).child(back).when(self.saving, |b| b.opacity(0.5)).on_click(cx.listener(
+                |s, _, w, cx| {
+                    if s.prepare_close(cx) {
+                        w.remove_window()
+                    }
+                },
+            )))
+            .child(
+                action("save", true)
+                    .min_w(px(96.))
+                    .child(icon("icons/save.svg", 16., 0xffffff))
+                    .child(if self.saving { "Saving…" } else { "Save…" })
+                    .on_click(cx.listener(|s, _, w, cx| s.save(w, cx))),
+            )
+    }
+}
+
+impl Render for Review {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let compact = f32::from(viewport.width) < 760.;
+        let short = f32::from(viewport.height) < if self.clip.audio { 610. } else { 565. };
+
+        let left = div()
+            .flex()
+            .flex_col()
+            .gap(px(if short { 12. } else { 16. }))
+            .px(px(20.))
+            .py(px(if short { 12. } else { 20. }))
+            .when(!compact, |d| d.flex_1().min_w_0())
+            .when(compact, |d| d.flex_none())
+            .child(self.screen(compact, cx))
+            .child(self.timeline(cx));
+        // Keep both columns inside one scrollable region. A short window
+        // must measure the entire timeline and settings, not clip their ends.
+        let content = div().flex().flex_none().w_full().min_h_full().when(compact, |d| d.flex_col()).child(left).child(
+            self.settings(short, cx)
+                .border_color(rgb(LINE))
+                .when(!compact, |d| d.w(px(364.)).border_l_1())
+                .when(compact, |d| d.border_t_1()),
+        );
         div()
             .size_full()
             .flex()
             .flex_col()
             .track_focus(&self.focus)
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(white())
+            .text_color(rgb(INK))
+            .text_size(px(13.))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| match e.keystroke.key.as_str() {
-                "escape" => w.remove_window(),
-                "enter" => s.export(cx),
-                "space" => cx.open_with_system(&s.movie.path),
+                "escape" if s.prepare_close(cx) => w.remove_window(),
+                "enter" => s.save(w, cx),
+                "s" if e.keystroke.modifiers.secondary(cx) => s.save(w, cx),
+                "space" => cx.open_with_system(&s.clip.source.path),
+                "left" => s.nudge(-1., w, cx),
+                "right" => s.nudge(1., w, cx),
                 _ => {}
             }))
-            .child(
-                scroll_area("review")
-                    .flex_1()
-                    .min_h_0()
-                    .padding(px(20.))
-                    .spacing(px(12.))
-                    .child(actions)
-                    .child(preview)
-                    .child(controls),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(16.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .bg(theme.surface)
-                    .child(div().text_sm().flex_1().child(if self.message.is_empty() {
-                        "Original saved. Export a copy to apply edits.".to_owned()
-                    } else {
-                        self.message.clone()
-                    }))
-                    .child(button("done").outline().label("Done").on_click(cx.listener(|_, _, w, _| w.remove_window())))
-                    .child(
-                        button("export")
-                            .primary()
-                            .label("Export as…")
-                            .disabled(self.saving)
-                            .on_click(cx.listener(|s, _, _, cx| s.export(cx))),
-                    ),
-            )
+            .child(self.header(compact, short, cx))
+            .child(rule())
+            .child(div().id("trim-content").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().child(content))
+            .child(rule())
+            .child(self.footer(short, cx))
     }
 }

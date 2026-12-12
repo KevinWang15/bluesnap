@@ -11,10 +11,10 @@ use gpui::{
     Animation, AnimationExt, AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, ParentElement, Render, SharedString, Styled,
     Task, Transformation, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, percentage,
-    point, prelude::FluentBuilder, px, rgb, rgba, size, svg, white,
+    point, prelude::FluentBuilder, px, rgb, size, svg, white,
 };
 
-use crate::AppState;
+use crate::{AppState, theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -113,16 +113,16 @@ pub fn render(
         Kind::Busy => svg()
             .path("icons/spinner.svg")
             .size(px(16.))
-            .text_color(rgb(0x69B1FF))
+            .text_color(rgb(theme::BLUE))
             .with_animation("spin", Animation::new(Duration::from_millis(900)).repeat(), |s, t| {
                 s.with_transformation(Transformation::rotate(percentage(t)))
             })
             .into_any_element(),
         kind => {
             let (path, color) = match kind {
-                Kind::Done => ("icons/done.svg", 0x73D13D),
-                Kind::Error => ("icons/warning.svg", 0xFF7875),
-                _ => ("icons/info.svg", 0x69B1FF),
+                Kind::Done => ("icons/done.svg", 0x148451),
+                Kind::Error => ("icons/warning.svg", theme::DANGER),
+                _ => ("icons/info.svg", theme::BLUE),
             };
             svg().path(path).size(px(16.)).text_color(rgb(color)).into_any_element()
         }
@@ -137,7 +137,7 @@ pub fn render(
         .flex()
         .justify_center()
         .child(
-            div()
+            theme::card()
                 .id("toast")
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
@@ -147,12 +147,6 @@ pub fn render(
                 .gap(px(10.))
                 .px(px(14.))
                 .py(px(10.))
-                .rounded(px(10.))
-                .bg(rgba(0x1F1F_1FEB))
-                .border_1()
-                .border_color(rgba(0xFFFF_FF1A))
-                .shadow_lg()
-                .text_color(white())
                 .child(div().pt(px(1.)).flex_none().child(icon))
                 .child(
                     div()
@@ -163,7 +157,7 @@ pub fn render(
                         .flex_shrink(1.)
                         .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(toast.title.clone()))
                         .when_some(toast.detail.clone(), |d, detail| {
-                            d.child(div().text_size(px(12.)).line_height(px(17.)).text_color(rgba(0xFFFF_FFB3)).child(detail))
+                            d.child(div().text_size(px(12.)).line_height(px(17.)).text_color(rgb(theme::MUTED)).child(detail))
                         }),
                 )
                 .when_some(action, |d, (label, action)| {
@@ -174,11 +168,12 @@ pub fn render(
                             .px(px(10.))
                             .py(px(4.))
                             .rounded(px(6.))
-                            .bg(rgb(0x1677FF))
+                            .bg(rgb(theme::BLUE))
+                            .text_color(white())
                             .text_size(px(12.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x4096FF)))
+                            .hover(|s| s.bg(rgb(theme::LINK)))
                             .child(label)
                             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 cx.stop_propagation();
@@ -196,9 +191,9 @@ pub fn render(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgba(0xFFFF_FF80))
+                            .text_color(rgb(theme::MUTED))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgba(0xFFFF_FF1A)).text_color(white()))
+                            .hover(|s| s.bg(rgb(theme::SELECTED)).text_color(rgb(theme::LINK)))
                             .child(svg().path("icons/cancel.svg").size(px(13.)))
                             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 cx.stop_propagation();
@@ -229,7 +224,7 @@ fn startup_card_height(detail: &str) -> f32 {
     12.0 + 18.0 + 2.0 + 17.0 * lines + 12.0
 }
 
-fn corner_window_rect(work: PixelRect, size: (i32, i32), margin: i32, top_right: bool) -> PixelRect {
+pub(crate) fn corner_window_rect(work: PixelRect, size: (i32, i32), margin: i32, top_right: bool) -> PixelRect {
     let (w, h) = (size.0.min(work.width).max(1), size.1.min(work.height).max(1));
     let x = (work.x + work.width - w - margin).max(work.x);
     let y = if top_right {
@@ -288,18 +283,12 @@ impl StartupToast {
 impl Render for StartupToast {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div().size_full().p(px(STARTUP_SHADOW_PAD)).child(
-            div()
+            theme::card()
                 .id("startup-toast")
                 .occlude()
                 .size_full()
                 .px(px(14.))
                 .py(px(12.))
-                .rounded(px(10.))
-                .bg(rgba(0x1F1F_1FF2))
-                .border_1()
-                .border_color(rgba(0xFFFF_FF1F))
-                .shadow_md()
-                .text_color(white())
                 .flex()
                 .items_start()
                 .gap(px(10.))
@@ -309,11 +298,11 @@ impl Render for StartupToast {
                         .mt(px(1.))
                         .size(px(28.))
                         .rounded(px(7.))
-                        .bg(rgb(0x1677FF))
+                        .bg(rgb(theme::SELECTED))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(svg().path("icons/app.svg").size(px(18.)).text_color(white())),
+                        .child(svg().path("icons/app.svg").size(px(18.)).text_color(rgb(theme::BLUE))),
                 )
                 .child(
                     div()
@@ -333,7 +322,7 @@ impl Render for StartupToast {
                             div()
                                 .text_size(px(12.))
                                 .line_height(px(17.))
-                                .text_color(rgba(0xFFFF_FFB8))
+                                .text_color(rgb(theme::MUTED))
                                 .child(self.detail.clone()),
                         ),
                 )
@@ -346,9 +335,9 @@ impl Render for StartupToast {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(rgba(0xFFFF_FF8C))
+                        .text_color(rgb(theme::MUTED))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xFFFF_FF1A)).text_color(white()))
+                        .hover(|s| s.bg(rgb(theme::SELECTED)).text_color(rgb(theme::LINK)))
                         .child(svg().path("icons/cancel.svg").size(px(14.)))
                         .on_mouse_down(
                             MouseButton::Left,

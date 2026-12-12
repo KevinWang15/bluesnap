@@ -13,6 +13,7 @@ use gpui::{
 };
 
 use crate::gpu_image::pixmap_image;
+use crate::theme;
 
 /// Pixels on each side of the one under the cursor (so 17 × 17 are shown).
 const RADIUS: u32 = 8;
@@ -86,11 +87,11 @@ impl Loupe {
             div()
                 .flex()
                 .justify_between()
-                .child(div().text_color(rgba(0xFFFF_FF8C)).child(label))
+                .child(div().text_color(rgb(theme::MUTED)).child(label))
                 .child(div().child(value))
         };
         let swatch = color.map_or(rgb(0x000000).into(), |c| gpui::Hsla::from(rgb(c.to_hex())));
-        div()
+        theme::card()
             .absolute()
             .left(px(at.x))
             .top(px(at.y))
@@ -98,11 +99,6 @@ impl Loupe {
             .h(px(SIZE.1))
             .rounded(px(8.))
             .overflow_hidden()
-            .bg(rgba(0x1F1F_1FF2))
-            .border_1()
-            .border_color(rgba(0xFFFF_FF26))
-            .shadow_lg()
-            .text_color(white())
             .text_size(px(12.))
             .child(
                 div()
@@ -139,20 +135,20 @@ impl Loupe {
                             .flex()
                             .justify_between()
                             .items_center()
-                            .child(div().text_color(rgba(0xFFFF_FF8C)).child("Color"))
+                            .child(div().text_color(rgb(theme::MUTED)).child("Color"))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
-                                    .child(div().size(px(10.)).rounded(px(2.)).bg(swatch).border_1().border_color(rgba(0xFFFF_FF4D)))
+                                    .child(div().size(px(10.)).rounded(px(2.)).bg(swatch).border_1().border_color(rgba(0x0000_0030)))
                                     .child(color.map_or("—".to_string(), hex)),
                             ),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(if copied { rgb(0x73D13D).into() } else { gpui::Hsla::from(rgba(0xFFFF_FF73)) })
+                            .text_color(rgb(if copied { 0x148451 } else { theme::LINK }))
                             .child(if copied { "✓ Copied" } else { "Press I to copy color" }),
                     ),
             )

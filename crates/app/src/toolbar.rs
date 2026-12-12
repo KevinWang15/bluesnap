@@ -16,6 +16,7 @@ use gpui::{
 
 use crate::canvas_view::CanvasView;
 use crate::output::Finish;
+use crate::theme;
 
 pub const PAD: f32 = 4.0;
 const GAP: f32 = 2.0;
@@ -161,7 +162,7 @@ impl Action {
         match self {
             Action::AddImage | Action::Done => hsla(THEME_BLUE),
             Action::Cancel | Action::Record => hsla(Color::rgb(0xF5222D)),
-            _ => hsla(Color::rgb(0x333333)),
+            _ => rgb(theme::INK).into(),
         }
     }
 
@@ -418,34 +419,28 @@ struct Tooltip(SharedString);
 
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(4.0))
-            .bg(rgba(0x0000_00E0))
-            .text_color(white())
+        theme::card()
+            .px(px(9.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
             .text_size(px(12.0))
             .child(self.0.clone())
     }
 }
 
-fn tooltip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+pub(crate) fn tooltip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_, cx| cx.new(|_| Tooltip(text.into())).into()
 }
 
 /// A white rounded panel laying out its children in a row.
 pub fn panel() -> Div {
-    div()
+    theme::card()
         .p(px(PAD))
         .gap(px(GAP))
         .flex()
         .flex_row()
         .items_center()
-        .bg(rgb(0xFFFFFF))
-        .border_1()
-        .border_color(rgba(0x0000_0022))
         .rounded(px(8.0))
-        .shadow_md()
         .occlude()
 }
 
@@ -537,7 +532,7 @@ fn style_button(active: bool) -> Div {
 }
 
 fn segment(label: &'static str, icon: &'static str, active: bool) -> Stateful<Div> {
-    let color = if active { hsla(THEME_BLUE) } else { rgb(0x444444).into() };
+    let color = if active { hsla(THEME_BLUE) } else { rgb(theme::INK).into() };
     style_button(active)
         .id(label)
         .tooltip(tooltip(label))
@@ -558,7 +553,7 @@ fn icon_op_button(
     } else if danger {
         hsla(Color::rgb(0xF5222D))
     } else {
-        rgb(0x444444).into()
+        rgb(theme::INK).into()
     };
     style_button(false)
         .id(id)
@@ -646,7 +641,7 @@ pub fn selection_bar(count: usize, x: f32, y: f32, cx: &mut Context<CanvasView>)
                 .justify_center()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0x444444))
+                .text_color(rgb(theme::INK))
                 .child(format!("{count} selected")),
         )
         .child(separator())
@@ -737,7 +732,7 @@ pub fn style_bar(
                 .rounded(px(4.))
                 .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0x333333))
+                .text_color(rgb(theme::INK))
                 .cursor_pointer()
                 .when(open, |d| d.bg(rgba(0x1677_FF1F)).text_color(hsla(THEME_BLUE)))
                 .when(!open, |d| d.hover(|s| s.bg(rgba(0x0000_000F))))
@@ -778,7 +773,7 @@ pub fn style_bar(
                     .when(!active, |d| d.hover(|s| s.bg(rgba(0x0000_000F))))
                     .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if active { hsla(THEME_BLUE) } else { rgb(0x444444).into() })
+                    .text_color(if active { hsla(THEME_BLUE) } else { rgb(theme::INK).into() })
                     .child(glyph)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -808,13 +803,13 @@ pub fn text_style_menu_size(count: usize) -> (f32, f32) {
 pub fn text_style_menu(
     previews: &[TextPreview],
     current: TextStyle,
-    dark: bool,
+    light_sample: bool,
     x: f32,
     y: f32,
     cx: &mut Context<CanvasView>,
 ) -> AnyElement {
     let (w, h) = text_style_menu_size(previews.len());
-    let mut menu = div()
+    let mut menu = theme::card()
         .absolute()
         .left(px(x))
         .top(px(y))
@@ -824,11 +819,7 @@ pub fn text_style_menu(
         .flex()
         .flex_col()
         .rounded(px(8.))
-        .border_1()
-        .border_color(rgba(0x0000_0022))
-        .shadow_lg()
-        .occlude()
-        .bg(if dark { rgb(0x2A2A2E) } else { rgb(0xFFFFFF) });
+        .occlude();
     for (style, image, (iw, ih)) in previews.iter().cloned() {
         let active = style == current;
         menu = menu.child(
@@ -842,9 +833,12 @@ pub fn text_style_menu(
                 .justify_between()
                 .rounded(px(5.))
                 .cursor_pointer()
-                .when(active, |d| d.bg(rgba(0x1677_FF26)))
-                .when(!active, |d| d.hover(|s| s.bg(if dark { rgba(0xFFFF_FF14) } else { rgba(0x0000_000D) })))
-                .child(gpui::img(image).w(px(iw)).h(px(ih)))
+                .when(active, |d| d.bg(rgb(theme::SELECTED)))
+                .when(!active, |d| d.hover(|s| s.bg(rgb(theme::SOFT))))
+                // Only the sample needs contrast when the chosen text is white.
+                .child(div().rounded(px(4.)).px(px(4.))
+                    .when(light_sample, |d| d.bg(rgb(theme::MUTED)))
+                    .child(gpui::img(image).w(px(iw)).h(px(ih))))
                 .when(active, |d| d.child(svg().path("icons/done.svg").size(px(14.)).text_color(hsla(THEME_BLUE))))
                 .on_mouse_down(MouseButton::Left, on_press(cx, move |this, _, _| this.choose_text_style(style))),
         );
@@ -970,7 +964,7 @@ pub fn background_menu(
     cx: &mut Context<CanvasView>,
 ) -> AnyElement {
     let (w, h) = background_menu_size();
-    let mut card = div()
+    let mut card = theme::card()
         .id("background-color-menu")
         .absolute()
         .left(px(x))
@@ -981,10 +975,6 @@ pub fn background_menu(
         .flex()
         .flex_col()
         .rounded(px(8.0))
-        .bg(white())
-        .border_1()
-        .border_color(rgba(0x0000_0022))
-        .shadow_lg()
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -996,7 +986,7 @@ pub fn background_menu(
                 .items_center()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0x333333))
+                .text_color(rgb(theme::INK))
                 .child("Background color"),
         );
 
@@ -1173,7 +1163,7 @@ pub fn spotlight_bar(
                 .justify_center()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0x444444))
+                .text_color(rgb(theme::INK))
                 .child("Dim"),
         )
         .child(slider_track(
@@ -1192,7 +1182,7 @@ pub fn spotlight_bar(
                 .items_center()
                 .justify_center()
                 .text_size(px(11.0))
-                .text_color(rgb(0x666666))
+                .text_color(rgb(theme::MUTED))
                 .child(format!("{}%", (opacity * 100.0).round() as u32)),
         );
     if let Some(ops) = layer_ops {

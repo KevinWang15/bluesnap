@@ -75,7 +75,7 @@ impl Recording {
                 Ok(()) => state.capture_hotkey = Some(old),
                 Err(e) => {
                     first_err.get_or_insert_with(|| {
-                        anyhow::Error::from(e).context(format!("Could not restore {}", state.config.hotkey))
+                        anyhow::Error::from(e).context(format!("Could not restore {}", display_spec(&state.config.hotkey)))
                     });
                 }
             }
@@ -85,7 +85,7 @@ impl Recording {
                 Ok(()) => state.editor_hotkey = Some(old),
                 Err(e) => {
                     first_err.get_or_insert_with(|| {
-                        anyhow::Error::from(e).context(format!("Could not restore {}", state.config.editor_hotkey))
+                        anyhow::Error::from(e).context(format!("Could not restore {}", display_spec(&state.config.editor_hotkey)))
                     });
                 }
             }
@@ -152,14 +152,14 @@ impl Recording {
                 state.capture_hotkey = new_key;
                 state.editor_hotkey = other_prev;
                 if let Some(tray) = &state.tray {
-                    tray.show_hotkey(&config.hotkey);
+                    tray.show_hotkey(&display_spec(&config.hotkey));
                 }
             }
             HotkeyTarget::Editor => {
                 state.capture_hotkey = other_prev;
                 state.editor_hotkey = new_key;
                 if let Some(tray) = &state.tray {
-                    tray.show_editor_hotkey(&config.editor_hotkey);
+                    tray.show_editor_hotkey(&display_spec(&config.editor_hotkey));
                 }
             }
         }
@@ -168,10 +168,13 @@ impl Recording {
     }
 }
 
-/// Formats a config shortcut spec (e.g. `"Ctrl+Alt+A"`) for display on the
-/// current OS (`"⌘⌥A"` on macOS, `"Ctrl+Alt+A"` on Windows/Linux).
-pub(super) fn display_spec(spec: &str) -> String {
-    GlobalHotKey::parse(spec).map_or_else(|_| spec.to_string(), |hk| hk.display_platform())
+/// The stored cross-platform spec calls the Command key "Super".
+pub(crate) fn display_spec(spec: &str) -> String {
+    display_for(spec, cfg!(target_os = "macos"))
+}
+
+fn display_for(spec: &str, macos: bool) -> String {
+    GlobalHotKey::parse(spec).map_or_else(|_| spec.to_string(), |hk| hk.display_for_macos(macos))
 }
 
 pub(super) fn new_recorder(hotkey: &str, clearable: bool, cx: &mut App) -> Entity<ShortcutRecorderState> {
@@ -360,6 +363,15 @@ mod tests {
         assert_eq!(spec("a"), None);
         assert_eq!(spec("f"), None);
         assert_eq!(spec("space"), None);
+    }
+
+    #[test]
+    fn mac_shortcut_labels_translate_saved_and_default_modifiers() {
+        for spec in ["Ctrl+Super+A", "Ctrl+Cmd+A", "Control+Command+A"] {
+            assert_eq!(super::display_for(spec, true), "⌃⌘A");
+        }
+        assert_eq!(super::display_for("Alt+Super+E", true), "⌥⌘E");
+        assert_eq!(super::display_for("", true), "");
     }
 
     #[test]

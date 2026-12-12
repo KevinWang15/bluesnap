@@ -55,6 +55,37 @@ fn launch_agent_path() -> Option<PathBuf> {
     Some(home.join("Library/LaunchAgents").join(format!("{LAUNCH_AGENT_LABEL}.plist")))
 }
 
+fn save_file(dir: &std::path::Path, name: &str, titles: [&str; 2]) -> anyhow::Result<Option<(PathBuf, bool)>> {
+    let mtm = MainThreadMarker::new().context("save_dialog must run on the main thread")?;
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setLevel(ABOVE_OVERLAY);
+    if let Some(dir_str) = dir.to_str() {
+        let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(dir_str), true);
+        panel.setDirectoryURL(Some(&url));
+    }
+    panel.setNameFieldStringValue(&NSString::from_str(name));
+
+    let popup = NSPopUpButton::initWithFrame_pullsDown(
+        NSPopUpButton::alloc(mtm),
+        CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 260.0, height: 28.0 } },
+        false,
+    );
+    for title in titles {
+        popup.addItemWithTitle(&NSString::from_str(title));
+    }
+    panel.setAccessoryView(Some(&popup));
+
+    if panel.runModal() != NSModalResponseOK {
+        return Ok(None);
+    }
+    let Some(url) = panel.URL() else { return Ok(None) };
+    let Some(ns_path) = url.path() else { return Ok(None) };
+    let raw_path = PathBuf::from(ns_path.to_string());
+    Ok(Some((raw_path, popup.indexOfSelectedItem() == 1)))
+}
+
 impl Platform for Native {
     const DEFAULT_HOTKEY: &'static str = "Ctrl+Cmd+A";
     const DEFAULT_EDITOR_HOTKEY: &'static str = "Ctrl+Cmd+E";
@@ -245,7 +276,7 @@ impl Platform for Native {
         Ok((Image { width: w as u32, height: h as u32, bgrx }, rect))
     }
 
-    fn recording_input(&self, display: &DisplayInfo, shortcuts: bool) -> crate::recording::Input {
+    fn recording_input(&self, display: &DisplayInfo) -> crate::recording::Input {
         use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGMouseButton};
         let state = CGEventSourceStateID::CombinedSessionState;
         let p = CGEvent::location(CGEvent::new(None).as_deref());
@@ -254,18 +285,20 @@ impl Platform for Native {
                             ((p.y - display.bounds.y) * scale).round() as i32));
         let pressed = CGEventSource::button_state(state, CGMouseButton::Left)
             || CGEventSource::button_state(state, CGMouseButton::Right);
-        let shortcut = if shortcuts {
-            let down = |code| unsafe { CGEventSourceKeyState(0, code) };
-            crate::recording::shortcut(
-                &[(down(55) || down(54), "Cmd"), (down(59) || down(62), "Ctrl"),
-                  (down(58) || down(61), "Opt"), (down(56) || down(60), "Shift")],
-                &[0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6],
-                &[(36, "Return"), (48, "Tab"), (53, "Esc"), (123, "Left"), (124, "Right"),
-                  (126, "Up"), (125, "Down"), (51, "Delete")],
-                down,
-            )
-        } else { None };
-        crate::recording::Input { pointer, pressed, shortcut }
+        crate::recording::Input { pointer, pressed }
+    }
+
+    fn recording_shortcut(&self) -> Option<String> {
+        let down = |code| unsafe { CGEventSourceKeyState(0, code) };
+        crate::recording::shortcut(
+            &[(down(55) || down(54), "Cmd"), (down(59) || down(62), "Ctrl"),
+              (down(58) || down(61), "Opt"), (down(56) || down(60), "Shift")],
+            &[0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6],
+            &[29, 18, 19, 20, 21, 23, 22, 26, 28, 25],
+            &[(36, "Return"), (48, "Tab"), (53, "Esc"), (123, "Left"), (124, "Right"),
+              (126, "Up"), (125, "Down"), (51, "Delete")],
+            down,
+        )
     }
 
     fn recording_audio(&self, system: bool) -> anyhow::Result<Box<dyn crate::recording::Audio>> {
@@ -366,35 +399,13 @@ impl Platform for Native {
         dir: &std::path::Path,
         stem: &str,
     ) -> anyhow::Result<Option<Option<(PathBuf, SaveFormat)>>> {
-        let mtm = MainThreadMarker::new().context("save_dialog must run on the main thread")?;
-        #[allow(deprecated)]
-        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
-        let panel = NSSavePanel::savePanel(mtm);
-        panel.setLevel(ABOVE_OVERLAY);
-        if let Some(dir_str) = dir.to_str() {
-            let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(dir_str), true);
-            panel.setDirectoryURL(Some(&url));
-        }
-        panel.setNameFieldStringValue(&NSString::from_str(&format!("{stem}.png")));
-
-        let popup = NSPopUpButton::initWithFrame_pullsDown(
-            NSPopUpButton::alloc(mtm),
-            CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 260.0, height: 28.0 } },
-            false,
-        );
-        popup.addItemWithTitle(&NSString::from_str("PNG Image (.png)"));
-        popup.addItemWithTitle(&NSString::from_str("BlueSnap Editable (.bs)"));
-        panel.setAccessoryView(Some(&popup));
-
-        if panel.runModal() != NSModalResponseOK {
+        let titles = ["PNG Image (.png)", "BlueSnap Editable (.bs)"];
+        let Some((raw_path, second)) = save_file(dir, &format!("{stem}.png"), titles)? else {
             return Ok(Some(None));
-        }
-        let Some(url) = panel.URL() else { return Ok(Some(None)) };
-        let Some(ns_path) = url.path() else { return Ok(Some(None)) };
-        let raw_path = PathBuf::from(ns_path.to_string());
+        };
         let format = match SaveFormat::from_path(&raw_path) {
             Some(SaveFormat::Bs) => SaveFormat::Bs,
-            _ if popup.indexOfSelectedItem() == 1 => SaveFormat::Bs,
+            _ if second => SaveFormat::Bs,
             _ => SaveFormat::Png,
         };
         let final_path = if SaveFormat::from_path(&raw_path) == Some(format) {
@@ -403,6 +414,17 @@ impl Platform for Native {
             raw_path.with_extension(format.extension())
         };
         Ok(Some(Some((final_path, format))))
+    }
+
+    fn save_recording_dialog(
+        &self, _owner: Option<WindowRef>, dir: &std::path::Path, stem: &str,
+    ) -> anyhow::Result<Option<Option<(PathBuf, crate::recording::Format)>>> {
+        use crate::recording::Format;
+        let choice = save_file(dir, stem, ["MP4 video (.mp4)", "Animated GIF (.gif)"])?;
+        Ok(Some(choice.map(|(path, second)| {
+            let format = Format::from_dialog(&path, second);
+            (path, format)
+        })))
     }
 
     fn open_dialog(

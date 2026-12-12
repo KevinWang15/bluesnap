@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use super::shortcut::{self, HotkeyTarget, Recording};
-use super::{Page, init_theme};
+use super::Page;
 use crate::AppState;
 
 /// Startup global shortcut issue surfaced cleanly after `AppState` and
@@ -101,7 +101,7 @@ struct HotkeyConflictDialog {
 
 impl HotkeyConflictDialog {
     fn new(issue: HotkeyIssue, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        init_theme(window, cx);
+        crate::theme::apply(window);
         let original_spec = match &issue {
             HotkeyIssue::Invalid { spec } | HotkeyIssue::AlreadyInUse { spec, .. } => spec.clone(),
             HotkeyIssue::ManagerUnavailable => String::new(),
@@ -273,7 +273,7 @@ impl HotkeyConflictDialog {
             let _ = state.config.save();
         }
         if let Some(tray) = &state.tray {
-            tray.show_hotkey(&state.config.hotkey);
+            tray.show_hotkey(&display);
         }
         // If the new-editor shortcut also failed at startup (e.g. another BlueSnap
         // instance was running and has now exited), try claiming it too.
@@ -563,7 +563,7 @@ struct ErrorDialog {
 
 impl ErrorDialog {
     fn new(title: SharedString, message: SharedString, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        init_theme(window, cx);
+        crate::theme::apply(window);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self { title, message, focus }

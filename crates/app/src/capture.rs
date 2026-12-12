@@ -1,6 +1,5 @@
-//! Taking a screenshot: reusable capture entry point supporting both standalone
-//! captures (`CaptureMode::Standard`) and in-editor `"Add image"` captures
-//! (`CaptureMode::ForEditor`).
+//! The capture overlay handles standalone screenshots, recording selections
+//! and adding images to an open Composition Editor.
 
 use std::time::{Duration, Instant};
 
@@ -15,7 +14,7 @@ use crate::canvas_view::{CanvasView, Surface};
 use crate::gpu_image::ImageTiles;
 use crate::output::Finish;
 
-/// Caller-configurable behavior for a screenshot capture session.
+/// How the capture picker opens and where its result goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CaptureMode {
     /// Standalone capture (hotkey / tray): shows `Add to editor`, `Save`,
@@ -38,8 +37,8 @@ pub struct CapturedSlice {
     pub display: Option<DisplayId>,
 }
 
-/// Default hotkey / tray action: start a standalone capture, or finish a
-/// running scrolling capture.
+/// The capture shortcut stops a recording, finishes a scrolling capture or
+/// starts a new screenshot.
 pub fn start_capture(cx: &mut App) {
     if crate::recording::stop(cx) { return }
     if let Some(session) = cx.global_mut::<AppState>().scrolling.take() {
@@ -49,7 +48,7 @@ pub fn start_capture(cx: &mut App) {
     start_with_mode(CaptureMode::Standard, cx);
 }
 
-/// Starts a screenshot capture in `mode`.
+/// Opens the capture picker in the requested mode.
 pub fn start_with_mode(mode: CaptureMode, cx: &mut App) {
     if crate::recording::busy(cx) || cx.global::<AppState>().overlay.is_some() || cx.global::<AppState>().scrolling.is_some() {
         log::debug!("capture ignored: an overlay is already open");
@@ -58,8 +57,10 @@ pub fn start_with_mode(mode: CaptureMode, cx: &mut App) {
         }
         return;
     }
-    if crate::toast::dismiss_startup(cx) {
-        // Let the OS unmap the startup toast before grabbing desktop pixels.
+    let toast = crate::toast::dismiss_startup(cx);
+    let preview = crate::recording::dismiss_preview(cx);
+    if toast || preview {
+        // Give the OS time to unmap floating windows before capturing pixels.
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_millis(40)).await;
             cx.update(|cx| launch_overlay(mode, cx));

@@ -5,28 +5,19 @@ use bluesnap_core::{Color, Fonts, Pixmap, TextStyle, render::text_sample};
 use bluesnap_platform::{Image, PixelRect, recording::Input};
 use tiny_skia::{LineJoin, Paint, PathBuilder, PixmapMut, PixmapPaint, Stroke, Transform};
 
-use super::{Click, Cursor, Options};
+use super::{CAPTURE_FPS, Click, Cursor, Options};
 
 #[derive(Default)]
 pub struct Effects {
     pressed: bool,
     click: Option<(f64, f32, f32)>,
     pointer: Option<(f32, f32)>,
-    key: Option<String>,
-    label: Option<(f64, Pixmap)>,
+    label: Option<(f64, String, Pixmap)>,
     scratch: Vec<u8>,
 }
 
 impl Effects {
-    pub fn draw(
-        &mut self,
-        image: &mut Image,
-        target: PixelRect,
-        input: Input,
-        options: Options,
-        time: f64,
-        fonts: &Fonts,
-    ) {
+    pub fn draw(&mut self, image: &mut Image, target: PixelRect, input: Input, options: Options, time: f64) {
         let (w, h) = (image.width, image.height);
         let scale = options.scale;
         let pointer = input.pointer.and_then(|(x, y)| {
@@ -39,20 +30,11 @@ impl Effects {
         self.pressed = input.pressed;
         self.pointer = match (pointer, self.pointer) {
             (Some((x, y)), Some((a, b))) if options.smooth && !input.pressed => {
-                let t = (15. / options.fps as f32).min(1.);
+                let t = (15. / CAPTURE_FPS as f32).min(1.);
                 Some((a + (x - a) * t, b + (y - b) * t))
             }
             _ => pointer,
         };
-        if let Some(ref key) = input.shortcut
-            && input.shortcut != self.key
-        {
-            let color = if options.light_keys { 0xf4f5f7 } else { 0x191c24 };
-            self.label = text_sample(fonts, key, TextStyle::Boxed, Color::rgb(color), options.key_size * scale)
-                .map(|p| (time, p));
-        }
-        self.key = input.shortcut;
-
         // Tiny-skia stores RGBA. Reverse red and blue for the BGRX surface.
         let mut surface = PixmapMut::from_bytes(&mut image.bgrx, w, h).unwrap();
         if let Some((at, x, y)) = self.click
@@ -122,9 +104,47 @@ impl Effects {
             dest.draw_pixmap(0, 0, src, &paint, Transform::from_scale(zoom, zoom).post_translate(dx, dy), None);
             std::mem::swap(&mut image.bgrx, &mut self.scratch);
         }
-        if let Some((at, label)) = &self.label
-            && time - at < 1.25
-        {
+    }
+
+    pub fn clear_shortcut(&mut self) {
+        self.label = None;
+    }
+
+    pub fn shown_shortcut(&self) -> Option<&str> {
+        self.label.as_ref().map(|(_, text, _)| text.as_str())
+    }
+
+    // Draw last, so neither click zoom nor the camera can cover the shortcut.
+    pub fn shortcut(
+        &mut self,
+        image: &mut Image,
+        shortcut: Option<String>,
+        options: Options,
+        time: f64,
+        fonts: &Fonts,
+    ) {
+        if !options.shortcuts {
+            self.clear_shortcut();
+            return;
+        }
+        if let Some(key) = shortcut {
+            if let Some((at, text, _)) = &mut self.label
+                && *text == key
+            {
+                *at = time;
+            } else {
+                let color = if options.light_keys { 0xf4f5f7 } else { 0x191c24 };
+                self.label =
+                    text_sample(fonts, &key, TextStyle::Boxed, Color::rgb(color), options.key_size * options.scale)
+                        .map(|p| (time, key, p));
+            }
+        }
+        let (w, h) = (image.width, image.height);
+        if let Some((at, _, label)) = &self.label {
+            if time - at >= 1.25 {
+                self.clear_shortcut();
+                return;
+            }
             let (x, y) = options.key_position.origin(w, h, label.width(), label.height());
             let mut dest = PixmapMut::from_bytes(&mut image.bgrx, w, h).unwrap();
             dest.draw_pixmap(x as i32, y as i32, label.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
@@ -141,19 +161,47 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_are_opt_in_and_remain_visible_briefly_after_release() {
+        use bluesnap_core::{FontFamily, FontSet};
+        use bluesnap_platform::Platform;
+        let platform = bluesnap_platform::native();
+        let [sans, rounded, mono] = FontFamily::ALL.map(|family| FontSet::from_sources(&platform.fonts(family)));
+        let fonts = Fonts::new(sans, rounded, mono);
+        let mut effects = Effects::default();
+        let draw = |effects: &mut Effects, enabled, pressed: bool, at| {
+            let mut image = Image { width: 480, height: 240, bgrx: vec![0; 480 * 240 * 4] };
+            let options = Options { shortcuts: enabled, ..Options::default() };
+            effects.shortcut(&mut image, pressed.then(|| "Ctrl + C".to_string()), options, at, &fonts);
+            image.bgrx
+        };
+        let blank = draw(&mut effects, false, true, 0.);
+        assert!(blank.iter().all(|&v| v == 0));
+        let held = draw(&mut effects, true, true, 0.1);
+        assert!(held.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 200 && pixel[1] > 200 && pixel[2] > 200));
+        assert!(held == draw(&mut effects, true, true, 2.));
+        assert!(held == draw(&mut effects, true, false, 2.5));
+        assert_eq!(effects.shown_shortcut(), Some("Ctrl + C"));
+        assert!(blank == draw(&mut effects, true, false, 3.4));
+        assert_eq!(effects.shown_shortcut(), None);
+        assert!(held == draw(&mut effects, true, true, 4.));
+        assert!(blank == draw(&mut effects, false, true, 4.1));
+        assert_eq!(effects.shown_shortcut(), None);
+        assert!(blank == draw(&mut effects, true, false, 4.2));
+    }
+
+    #[test]
     fn pointer_is_target_relative_and_hidden_outside_the_selection() {
         let area = PixelRect { x: 130, y: 10, width: 100, height: 80 };
         let mut effects = Effects::default();
-        let fonts = Fonts::empty();
         let mut image = blank();
-        let pointer = |x| Input { pointer: Some((x, 30)), ..Input::default() };
-        effects.draw(&mut image, area, pointer(129), Options::default(), 0., &fonts);
+        let pointer = |x| Input { pointer: Some((x, 30)), pressed: false };
+        effects.draw(&mut image, area, pointer(129), Options::default(), 0.);
         assert_eq!(image.bgrx, blank().bgrx);
-        effects.draw(&mut image, area, pointer(140), Options::default(), 0.1, &fonts);
+        effects.draw(&mut image, area, pointer(140), Options::default(), 0.1);
         assert_ne!(image.bgrx, blank().bgrx);
         let off = Options { cursor: Cursor::Off, ..Options::default() };
         let mut image = blank();
-        effects.draw(&mut image, area, pointer(140), off, 0.2, &fonts);
+        effects.draw(&mut image, area, pointer(140), off, 0.2);
         assert_eq!(image.bgrx, blank().bgrx);
     }
 
@@ -162,16 +210,15 @@ mod tests {
         let area = PixelRect { x: 0, y: 0, width: 100, height: 80 };
         let options =
             Options { cursor: Cursor::Off, click: Click::Filled, click_color: 0xff0000, ..Options::default() };
-        let press = || Input { pointer: Some((50, 40)), pressed: true, shortcut: None };
+        let press = || Input { pointer: Some((50, 40)), pressed: true };
         let mut effects = Effects::default();
-        let fonts = Fonts::empty();
         let mut image = blank();
-        effects.draw(&mut image, area, press(), options, 0., &fonts);
+        effects.draw(&mut image, area, press(), options, 0.);
         let center = 4 * (40 * 100 + 50);
         assert!(image.bgrx[center + 2] > 0);
         assert_eq!(image.bgrx[center], 0);
         let mut image = blank();
-        effects.draw(&mut image, area, press(), options, 1., &fonts);
+        effects.draw(&mut image, area, press(), options, 1.);
         assert_eq!(image.bgrx, blank().bgrx);
     }
 }

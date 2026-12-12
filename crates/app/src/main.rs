@@ -19,6 +19,7 @@ mod recording;
 mod run_mode;
 mod scrolling;
 mod text_field;
+mod theme;
 mod toast;
 mod toolbar;
 mod viewport;
@@ -113,6 +114,7 @@ fn main() {
         if let Err(e) = platform.register_file_associations(mode.overwrites_file_association()) {
             log::warn!("could not register .bs file association: {e:#}");
         }
+        recording::start_cleanup(cx);
         let keepalive = open_keepalive_window(cx);
 
         // In daemon mode, registers the global capture & new-editor shortcuts;
@@ -129,8 +131,9 @@ fn main() {
         {
             log::warn!("could not update the login item: {e:#}");
         }
+        let capture_label = settings::display_spec(&config.hotkey);
         let tray = if mode.uses_tray() {
-            match create_tray(&platform, &config.hotkey, &config.editor_hotkey, cx) {
+            match create_tray(&platform, &capture_label, &settings::display_spec(&config.editor_hotkey), cx) {
                 Ok(tray) => Some(tray),
                 Err(e) => {
                     log::warn!("no tray icon: {e:#}");
@@ -149,9 +152,10 @@ fn main() {
             log::warn!("no usable font found; text annotations will be invisible");
         }
         gpui::components::init_components(cx);
+        theme::init(cx);
         settings::bind_keys(cx);
         let ai = Arc::new(settings::load_ai());
-        let startup_hotkey = capture_hotkey.map(|_| config.hotkey.clone());
+        let startup_hotkey = capture_hotkey.map(|_| capture_label);
         cx.set_global(AppState {
             mode: mode.clone(),
             config,

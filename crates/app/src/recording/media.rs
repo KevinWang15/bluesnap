@@ -9,7 +9,25 @@ use std::thread;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{Format, Options, Quality};
+use bluesnap_platform::{PixelRect, recording::Format};
+
+use super::scratch::Scratch;
+
+/// Geometry and timing of the encoded file, including single-pixel padding.
+#[derive(Clone)]
+pub(super) struct Source {
+    pub path: PathBuf,
+    pub duration: f64,
+    pub fps: u32,
+    pub size: (u32, u32),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Quality {
+    Compact,
+    Balanced,
+    Full,
+}
 
 pub fn ffmpeg() -> Result<Command> {
     let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
@@ -88,24 +106,28 @@ impl Drop for Process {
     }
 }
 
-fn h264(cmd: &mut Command, options: Options, height: u32) {
-    let crf = match options.quality {
+fn h264(cmd: &mut Command, quality: Quality, fps: u32, height: u32) {
+    let crf = match quality {
         Quality::Compact => "26",
         Quality::Balanced => "22",
-        Quality::High => "15",
+        Quality::Full => "15",
     };
     // Frame threads and lookahead each retain full-resolution pictures.
     // Keep B frames for compression, with a short queue for live capture.
-    let limit = if options.fps > 30 || height > 1080 { 6 } else { 3 };
+    let limit = if fps > 30 || height == 0 || height > 1080 { 6 } else { 3 };
     let threads = thread::available_parallelism().map_or(2, |n| n.get()).min(limit);
     cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-threads:v", &threads.to_string()]);
     cmd.args(["-x264-params", "rc-lookahead=4:sync-lookahead=1", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
 }
 
-pub fn encoder(options: Options, size: (u32, u32), path: &Path) -> Result<Process> {
+pub fn encoded_size((w, h): (u32, u32)) -> (u32, u32) {
+    (w.next_multiple_of(2), h.next_multiple_of(2))
+}
+
+pub fn encoder(fps: u32, size: (u32, u32), path: &Path) -> Result<Process> {
     let mut cmd = ffmpeg()?;
     let (width, height) = size;
-    let (w, h) = options.output_size(size);
+    let (w, h) = encoded_size(size);
     cmd.args([
         "-f",
         "rawvideo",
@@ -114,18 +136,16 @@ pub fn encoder(options: Options, size: (u32, u32), path: &Path) -> Result<Proces
         "-s",
         &format!("{width}x{height}"),
         "-framerate",
-        &options.fps.to_string(),
+        &fps.to_string(),
         "-i",
         "pipe:0",
     ]);
     // Avoid copying every frame through a pad filter when the source is
     // already even. When padding is needed never capture outside the crop.
-    if w < width || h < height {
-        cmd.args(["-vf", &format!("scale={w}:{h}:flags=lanczos,setsar=1")]);
-    } else if (w, h) != size {
+    if (w, h) != size {
         cmd.args(["-vf", &format!("pad={w}:{h}")]);
     }
-    h264(&mut cmd, options, h);
+    h264(&mut cmd, Quality::Full, fps, h);
     Process::spawn(cmd.arg(path).stdin(Stdio::piped()).stdout(Stdio::null()))
 }
 
@@ -140,22 +160,24 @@ pub struct Track {
     pub rate: u32,
 }
 
-fn aac(cmd: &mut Command, mono: bool) {
-    cmd.args(["-c:a", "aac", "-b:a", if mono { "96k" } else { "128k" }]);
+fn aac(cmd: &mut Command) {
+    cmd.args(["-c:a", "aac", "-b:a", "128k"]);
 }
 
-pub fn mux(source: &Path, tracks: &[Track], mono: bool, path: &Path) -> Result<()> {
+pub fn mux(source: &Path, tracks: &[Track], path: &Path) -> Result<()> {
     let mut cmd = ffmpeg()?;
     cmd.arg("-i").arg(source);
     for track in tracks {
         cmd.args(["-f", "s16le", "-ar", &track.rate.to_string(), "-ac", "2", "-i"]).arg(&track.path);
     }
     if tracks.len() == 2 {
+        // Preserve the level of one input when the other is silent or muted.
+        // One millisecond of lookahead limits peaks on overlapping inputs.
         cmd.args([
             "-filter_complex_threads",
             "2",
             "-filter_complex",
-            "[1:a][2:a]amix=inputs=2:duration=longest[mix]",
+            "[1:a][2:a]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95:level=0:attack=1[mix]",
             "-map",
             "0:v",
             "-map",
@@ -164,10 +186,7 @@ pub fn mux(source: &Path, tracks: &[Track], mono: bool, path: &Path) -> Result<(
     } else {
         cmd.args(["-map", "0:v", "-map", "1:a"]);
     }
-    if mono {
-        cmd.args(["-ac", "1"]);
-    }
-    aac(&mut cmd, mono);
+    aac(&mut cmd);
     cmd.args(["-c:v", "copy", "-movflags", "+faststart"]);
     Process::spawn(cmd.arg(path))?.finish()
 }
@@ -186,86 +205,106 @@ pub struct Edit {
     pub start: f64,
     pub end: f64,
     pub volume: u32,
-    pub blur_frames: u8,
     pub aspect: Aspect,
-    pub background: Option<u32>,
-    pub format: Format,
+    /// Relative position along the one axis that can be cropped.
+    pub crop_position: f32,
+    pub quality: Quality,
+    pub max_height: u32,
+    pub mp4_fps: u32,
+    pub gif_fps: u32,
 }
 
 impl Edit {
-    pub fn new(duration: f64, format: Format) -> Self {
+    pub fn new(duration: f64) -> Self {
         Self {
             start: 0.,
             end: duration,
             volume: 100,
-            blur_frames: 1,
             aspect: Aspect::Original,
-            background: None,
-            format,
+            crop_position: 0.5,
+            quality: Quality::Full,
+            max_height: 0,
+            mp4_fps: 0,
+            gif_fps: 15,
         }
     }
 
-    fn filter(&self) -> String {
-        let mut filters = vec!["pad=ceil(iw/2)*2:ceil(ih/2)*2".to_owned()];
-        let color = self.background.unwrap_or(0);
-        if self.background.is_some() {
-            filters.push(format!("pad=iw+80:ih+80:40:40:0x{color:06x}"));
+    /// Both the editor and FFmpeg use this rectangle in source pixels.
+    /// Align the cut to the 4:2:0 chroma grid and keep the full shorter side.
+    pub fn crop(&self, (w, h): (u32, u32)) -> Option<PixelRect> {
+        let (rw, rh) = match self.aspect {
+            Aspect::Original => return None,
+            Aspect::Wide => (16, 9),
+            Aspect::Square => (1, 1),
+            Aspect::Portrait => (9, 16),
+        };
+        let even = |n: u32, d: u32| ((n + d) / (2 * d)).max(1) * 2;
+        let width = w.min(even(h * rw, rh));
+        let height = h.min(even(w * rh, rw));
+        if (width, height) == (w, h) {
+            return None;
         }
-        if self.aspect != Aspect::Original {
-            let ratio = match self.aspect {
-                Aspect::Wide => "16/9",
-                Aspect::Portrait => "9/16",
-                _ => "1",
-            };
-            filters.push(format!("pad=w='ceil(max(iw,ih*({ratio}))/2)*2':h='ceil(max(ih,iw/({ratio}))/2)*2':x=(ow-iw)/2:y=(oh-ih)/2:color=0x{color:06x}"));
+        let offset = |span| (span as f32 * self.crop_position.clamp(0., 1.) / 2.).round() as i32 * 2;
+        Some(PixelRect { x: offset(w - width), y: offset(h - height), width: width as i32, height: height as i32 })
+    }
+
+    fn filter(&self, size: (u32, u32)) -> String {
+        let mut filters = Vec::new();
+        if let Some(PixelRect { x, y, width, height }) = self.crop(size) {
+            filters.push(format!("crop={width}:{height}:{x}:{y}"));
         }
-        filters.join(",")
+        if self.max_height > 0 {
+            // A resolution choice is an upper bound. Never enlarge a small clip.
+            let h = self.max_height;
+            filters
+                .push(format!("scale=w='max(2,round(iw*min(ih,{h})/ih/2)*2)':h='min(ih,{h})':flags=lanczos,setsar=1"));
+        }
+        if filters.is_empty() { "null".to_owned() } else { filters.join(",") }
     }
 }
 
-fn audio_edit(cmd: &mut Command, volume: u32, mono: bool) {
+fn audio_edit(cmd: &mut Command, volume: u32) {
     if volume == 0 {
         cmd.arg("-an");
     } else {
         if volume != 100 {
             cmd.args(["-af", &format!("volume={:.2}", volume as f32 / 100.)]);
         }
-        aac(cmd, mono);
+        aac(cmd);
     }
 }
 
 /// Per-frame palettes keep memory bounded even for a long recording. A
 /// single global palette with split/palettegen buffers every decoded frame.
-pub fn export(source: &Path, edit: Edit, options: Options, path: &Path) -> Result<()> {
+fn export(source: &Source, edit: Edit, format: Format, path: &Path) -> Result<()> {
     ensure!(edit.start >= 0. && edit.end > edit.start, "Select a non-empty time range");
     let mut cmd = ffmpeg()?;
     cmd.args(["-ss", &format!("{:.6}", edit.start), "-threads:v", "2", "-i"])
-        .arg(source)
+        .arg(&source.path)
         .args(["-t", &format!("{:.6}", edit.end - edit.start)]);
-    // Temporal blending on export keeps stationary content sharp. The trim
-    // preview decodes a single still, so it only applies the spatial filters.
-    let filter = match edit.blur_frames {
-        2 => format!("tmix=frames=2:weights='1 3',{}", edit.filter()),
-        3 => format!("tmix=frames=3:weights='1 2 3',{}", edit.filter()),
-        _ => edit.filter(),
-    };
-    match edit.format {
+    let mut filter = edit.filter(source.size);
+    match format {
         Format::Gif => {
-            let colors = match options.quality {
+            let colors = match edit.quality {
                 Quality::Compact => 64,
                 Quality::Balanced => 128,
-                Quality::High => 256,
+                Quality::Full => 256,
             };
-            let fps = options.fps.min(24);
+            let fps = edit.gif_fps.min(source.fps);
             let graph = format!(
                 "{filter},fps={fps}:round=up,split[a][b];[a]palettegen=stats_mode=single:max_colors={colors}:reserve_transparent=0[p];[b][p]paletteuse=new=1:dither=bayer"
             );
             cmd.args(["-an", "-filter_complex_threads", "1", "-filter_complex", &graph, "-loop", "0", "-f", "gif"]);
         }
         Format::Mp4 => {
+            let mut fps = source.fps;
+            if edit.mp4_fps > 0 && edit.mp4_fps < fps {
+                fps = edit.mp4_fps;
+                filter.push_str(&format!(",fps={fps}:round=up"));
+            }
             cmd.args(["-vf", &filter]);
-            h264(&mut cmd, options, options.max_height);
-            audio_edit(&mut cmd, edit.volume, options.mono);
+            h264(&mut cmd, edit.quality, fps, edit.max_height);
+            audio_edit(&mut cmd, edit.volume);
             cmd.args(["-f", "mp4"]);
         }
     }
@@ -273,8 +312,13 @@ pub fn export(source: &Path, edit: Edit, options: Options, path: &Path) -> Resul
 }
 
 /// Stage edits separately and only replace a file explicitly named in the save dialog.
-pub fn save_copy(source: &Path, edit: Edit, options: Options, selected: &Path, duration: f64) -> Result<PathBuf> {
-    let destination = with_extension(selected.to_owned(), edit.format)?;
+fn check_destination(source: &Path, selected: &Path, format: Format) -> Result<PathBuf> {
+    // Some native dialogs leave the initial MP4 extension on a GIF choice.
+    // Never replace a different path than the one confirmed in the dialog.
+    let destination = match Format::from_path(selected) {
+        Some(ext) if ext != format => selected.with_extension(format.extension()),
+        _ => with_extension(selected.to_owned(), format)?,
+    };
     if destination.try_exists()? {
         ensure!(
             destination.canonicalize()? != source.canonicalize()?,
@@ -282,40 +326,77 @@ pub fn save_copy(source: &Path, edit: Edit, options: Options, selected: &Path, d
         );
         ensure!(destination == selected, "That file already exists. Select it explicitly or choose a different name");
     }
-    let parent = destination.parent().context("Missing destination folder")?;
-    let tmp = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
-    let original = Edit::new(duration, options.format);
-    if edit == original {
-        std::fs::copy(source, &tmp)?;
-    } else if edit.format == Format::Mp4 && edit == (Edit { volume: edit.volume, ..original }) {
-        // Changing only the volume can preserve the H.264 stream byte for byte.
-        let mut cmd = ffmpeg()?;
-        cmd.arg("-i").arg(source).args(["-c:v", "copy", "-movflags", "+faststart", "-f", "mp4"]);
-        audio_edit(&mut cmd, edit.volume, options.mono);
-        Process::spawn(cmd.arg(&tmp))?.finish()?;
-    } else {
-        export(source, edit, options, &tmp)?;
-    }
-    if destination == selected {
-        tmp.persist(&destination)?;
-    } else {
-        tmp.persist_noclobber(&destination)?;
-    }
     Ok(destination)
 }
 
-/// Seek only the current preview frame. Raw BGRA is GPUI's texture format.
-pub fn preview(source: &Path, time: f64, edit: Edit) -> Result<Vec<u8>> {
-    let filter = format!(
-        "{},scale=640:320:force_original_aspect_ratio=decrease,pad=640:320:(ow-iw)/2:(oh-ih)/2:0x14171c",
-        edit.filter()
-    );
+fn stage_copy(source: &Source, edit: Edit, format: Format, stage: &Scratch) -> Result<tempfile::TempPath> {
+    let tmp = stage.export_file()?.into_temp_path();
+    // Settings for the other file type have no effect on this export.
+    let mut original = Edit::new(source.duration);
+    // Selecting a ratio the source already has still permits a lossless copy.
+    if edit.crop(source.size).is_none() {
+        original.aspect = edit.aspect;
+        original.crop_position = edit.crop_position;
+    }
+    match format {
+        Format::Mp4 => original.gif_fps = edit.gif_fps,
+        Format::Gif => original.mp4_fps = edit.mp4_fps,
+    }
+    let same_format = Format::from_path(&source.path) == Some(format);
+    if same_format && edit == original {
+        std::fs::copy(&source.path, &tmp)?;
+    } else if same_format && format == Format::Mp4 && edit == (Edit { volume: edit.volume, ..original }) {
+        // Changing only the volume can preserve the H.264 stream byte for byte.
+        let mut cmd = ffmpeg()?;
+        cmd.arg("-i").arg(&source.path).args(["-c:v", "copy", "-movflags", "+faststart", "-f", "mp4"]);
+        audio_edit(&mut cmd, edit.volume);
+        Process::spawn(cmd.arg(&tmp))?.finish()?;
+    } else {
+        export(source, edit, format, &tmp)?;
+    }
+    Ok(tmp)
+}
+
+fn publish_copy(tmp: tempfile::TempPath, selected: &Path, destination: &Path) -> Result<()> {
+    if destination == selected {
+        tmp.persist(destination)?;
+    } else {
+        tmp.persist_noclobber(destination)?;
+    }
+    Ok(())
+}
+
+pub fn save_copy(source: &Source, edit: Edit, format: Format, selected: &Path) -> Result<PathBuf> {
+    let destination = check_destination(&source.path, selected, format)?;
+    let parent = destination.parent().context("Missing destination folder")?;
+    let stage = Scratch::new(parent)?;
+    let tmp = stage_copy(source, edit, format, &stage)?;
+    publish_copy(tmp, selected, &destination)?;
+    Ok(destination)
+}
+
+/// Decode the original frame once per seek. Changing the crop only moves
+/// the overlay, so the image stays still and dragging never starts FFmpeg.
+pub fn preview(source: &Source, time: f64) -> Result<(u32, u32, Vec<u8>)> {
+    let (w, h) = source.size;
+    let scale = (960. / w as f64).min(540. / h as f64).min(1.);
+    let scaled = |n| (n as f64 * scale).round().max(1.) as u32;
+    let (width, height) = (scaled(w), scaled(h));
+    let pixels = decode_frame(&source.path, time, &format!("scale={width}:{height}"), (width * height * 4) as usize)?;
+    Ok((width, height, pixels))
+}
+
+pub fn thumbnail(source: &Path, time: f64) -> Result<Vec<u8>> {
+    decode_frame(source, time, "scale=128:80:force_original_aspect_ratio=increase,crop=128:80", 128 * 80 * 4)
+}
+
+fn decode_frame(source: &Path, time: f64, filter: &str, bytes: usize) -> Result<Vec<u8>> {
     let output = ffmpeg()?
         .args(["-ss", &format!("{time:.6}"), "-threads:v", "2", "-i"])
         .arg(source)
-        .args(["-frames:v", "1", "-vf", &filter, "-pix_fmt", "bgra", "-threads:v", "1", "-f", "rawvideo", "pipe:1"])
+        .args(["-frames:v", "1", "-vf", filter, "-pix_fmt", "bgra", "-threads:v", "1", "-f", "rawvideo", "pipe:1"])
         .output()?;
-    ensure!(output.status.success() && output.stdout.len() == 640 * 320 * 4, "Could not decode preview");
+    ensure!(output.status.success() && output.stdout.len() == bytes, "Could not decode preview");
     Ok(output.stdout)
 }
 
@@ -333,6 +414,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_quality_is_the_default_for_every_clip() {
+        let edit = Edit::new(1.);
+        assert!(edit.quality == Quality::Full);
+        assert_eq!((edit.max_height, edit.mp4_fps), (0, 0));
+        assert_eq!(edit.filter((1920, 1080)), "null");
+    }
+
+    #[test]
+    fn crop_uses_the_largest_visible_region_and_allows_repositioning() {
+        let mut edit = Edit::new(1.);
+        let wide = (1920, 1080);
+        let tall = (1080, 1920);
+        assert_eq!(edit.crop(wide), None);
+        edit.aspect = Aspect::Wide;
+        assert_eq!(edit.crop(wide), None);
+        edit.aspect = Aspect::Square;
+        assert_eq!(edit.filter(wide), "crop=1080:1080:420:0");
+        assert_eq!(edit.filter(tall), "crop=1080:1080:0:420");
+        edit.crop_position = 0.;
+        assert_eq!(edit.filter(tall), "crop=1080:1080:0:0");
+        edit.crop_position = 1.;
+        assert_eq!(edit.filter(tall), "crop=1080:1080:0:840");
+        assert_eq!(edit.filter(wide), "crop=1080:1080:840:0");
+        edit.aspect = Aspect::Portrait;
+        assert_eq!(edit.filter(wide), "crop=608:1080:1312:0");
+        edit.aspect = Aspect::Wide;
+        assert_eq!(edit.filter(tall), "crop=1080:608:0:1312");
+        edit.max_height = 720;
+        assert!(edit.filter(tall).starts_with("crop=1080:608:0:1312,scale="));
+    }
+
+    #[test]
     fn never_change_an_explicit_extension_silently() {
         let p = |s: &str| PathBuf::from(s);
         assert_eq!(with_extension(p("Demo"), Format::Gif).unwrap(), p("Demo.gif"));
@@ -346,13 +459,31 @@ mod tests {
         let original = folder.path().join("original.mp4");
         let copy = folder.path().join("copy");
         std::fs::write(&original, b"clip")?;
-        let save = |path: &Path| save_copy(&original, Edit::new(1., Format::Mp4), Options::default(), path, 1.);
+        let source = Source { path: original.clone(), duration: 1., fps: 60, size: (1920, 1080) };
+        // Adjusting GIF options must not cause an MP4 encode.
+        let edit = Edit { gif_fps: 5, aspect: Aspect::Wide, ..Edit::new(1.) };
+        let save = |path: &Path| save_copy(&source, edit, Format::Mp4, path);
         assert!(save(&original).is_err());
         let saved = save(&copy)?;
         assert_eq!(std::fs::read(&saved)?, b"clip");
         std::fs::write(&saved, b"existing")?;
         assert!(save(&copy).is_err());
         assert_eq!(std::fs::read(saved)?, b"existing");
+        Ok(())
+    }
+
+    #[test]
+    fn changing_the_dialog_filter_cannot_replace_an_unconfirmed_file() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let source = folder.path().join("original.mp4");
+        let selected = folder.path().join("animation.mp4");
+        let gif = folder.path().join("animation.gif");
+        std::fs::write(&source, b"source")?;
+        assert_eq!(check_destination(&source, &selected, Format::Gif)?, gif);
+        std::fs::write(&gif, b"existing")?;
+        assert!(check_destination(&source, &selected, Format::Gif).is_err());
+        assert_eq!(check_destination(&source, &gif, Format::Gif)?, gif);
+        assert_eq!(std::fs::read(&gif)?, b"existing");
         Ok(())
     }
 
@@ -369,7 +500,7 @@ mod tests {
                     "-v",
                     "error",
                     "-show_entries",
-                    "stream=codec_name,width,height,duration,channels,pix_fmt",
+                    "stream=codec_name,width,height,duration,channels,pix_fmt,r_frame_rate",
                     "-of",
                     "json",
                 ])
@@ -379,11 +510,25 @@ mod tests {
             assert!(output.status.success());
             serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["streams"].clone()
         };
+        let native = path("native.mp4");
+        let mut source = encoder(super::super::CAPTURE_FPS, (1920, 1200), &native)?;
+        let frame = vec![64u8; 1920 * 1200 * 4];
+        for _ in 0..3 {
+            source.write(&frame)?;
+        }
+        source.finish()?;
+        let streams = probe(&native);
+        assert_eq!(streams[0]["width"], 1920);
+        assert_eq!(streams[0]["height"], 1200);
+        assert_eq!(streams[0]["r_frame_rate"], "60/1");
         let src = path("odd size.mp4");
-        let options = Options { fps: 15, ..Options::default() };
-        let mut video = encoder(options, (121, 77), &src)?;
+        let mut video = encoder(15, (121, 77), &src)?;
         for frame in 0..30 {
-            video.write(&[frame * 7, 40, 120, 0].repeat(121 * 77))?;
+            let blue = if frame % 2 == 0 { 0 } else { 255 };
+            // A green band marks the left edge. Only a right-aligned square
+            // removes the whole band. The blue channel changes on every frame.
+            let row = [[blue, 210, 120, 0].repeat(36), [blue, 40, 120, 0].repeat(85)].concat();
+            video.write(&row.repeat(77))?;
         }
         video.finish()?;
         let streams = probe(&src);
@@ -391,8 +536,10 @@ mod tests {
         assert_eq!(streams[0]["pix_fmt"], "yuv420p");
         assert_eq!(streams[0]["width"], 122);
         assert_eq!(streams[0]["height"], 78);
-        let original = Edit::new(2., Format::Mp4);
-        assert_ne!(preview(&src, 0., original)?, preview(&src, 1., original)?);
+        let original = Edit::new(2.);
+        let source = |path: &Path| Source { path: path.to_owned(), duration: 2., fps: 15, size: (122, 78) };
+        assert_ne!(preview(&source(&src), 0.)?, preview(&source(&src), 1.)?);
+        assert_ne!(thumbnail(&src, 0.)?, thumbnail(&src, 1.)?);
 
         let tone = |rate: u32| -> Result<Track> {
             let path = path(&format!("tone-{rate}.pcm"));
@@ -407,18 +554,33 @@ mod tests {
             Ok(Track { path, rate })
         };
         let mix = path("mixed.mp4");
-        mux(&src, &[tone(48000)?, tone(44100)?], true, &mix)?;
+        mux(&src, &[tone(48000)?, tone(44100)?], &mix)?;
         let streams = probe(&mix);
         assert_eq!(streams[1]["codec_name"], "aac");
-        assert_eq!(streams[1]["channels"], 1);
+        assert_eq!(streams[1]["channels"], 2);
         let duration = |v: &serde_json::Value| v["duration"].as_str().unwrap().parse::<f64>().unwrap();
         assert!((duration(&streams[1]) - 2.).abs() < 0.1, "{streams}");
         let timed = path("timed.mp4");
         retime(&src, 1.5, &timed)?;
         assert!((duration(&probe(&timed)[0]) - 3.).abs() < 0.1);
         let single = path("single.mp4");
-        mux(&src, &[tone(48000)?], false, &single)?;
+        mux(&src, &[tone(48000)?], &single)?;
         assert_eq!(probe(&single)[1]["channels"], 2);
+
+        // Recording muted computer audio must not halve microphone volume.
+        let silence = path("silence.pcm");
+        fs::File::create(&silence)?.set_len(2 * 48000 * 4)?;
+        let with_silence = path("mic and silent computer.mp4");
+        mux(&src, &[tone(48000)?, Track { path: silence, rate: 48000 }], &with_silence)?;
+        let rms = |file: &Path| -> Result<f64> {
+            let output = ffmpeg()?.arg("-i").arg(file).args(["-vn", "-f", "s16le", "pipe:1"]).output()?;
+            ensure!(output.status.success() && !output.stdout.is_empty());
+            let samples = output.stdout.as_chunks::<2>().0.iter();
+            let n = samples.len() as f64;
+            Ok((samples.map(|s| f64::from(i16::from_le_bytes(*s)).powi(2)).sum::<f64>() / n).sqrt())
+        };
+        let ratio = rms(&with_silence)? / rms(&single)?;
+        assert!((0.95..=1.05).contains(&ratio), "relative volume {ratio}");
 
         let bitstream = |file: &Path| -> Result<Vec<u8>> {
             let output =
@@ -426,37 +588,76 @@ mod tests {
             ensure!(output.status.success() && !output.stdout.is_empty());
             Ok(output.stdout)
         };
+        let unedited = path("unedited.mp4");
+        save_copy(&source(&single), original, Format::Mp4, &unedited)?;
+        assert_eq!(fs::read(&single)?, fs::read(&unedited)?);
+        let smaller = path("smaller.mp4");
+        let reduced = Edit { max_height: 48, mp4_fps: 10, quality: Quality::Compact, ..original };
+        save_copy(&source(&single), reduced, Format::Mp4, &smaller)?;
+        let streams = probe(&smaller);
+        assert_eq!(streams[0]["height"], 48);
+        assert_eq!(streams[0]["width"], 76);
+        assert_eq!(streams[0]["r_frame_rate"], "10/1");
+        let small = path("keep-small.mp4");
+        save_copy(&source(&single), Edit { max_height: 720, ..original }, Format::Mp4, &small)?;
+        assert_eq!(probe(&small)[0]["height"], 78);
+        let compact = path("compact.mp4");
+        save_copy(&source(&single), Edit { quality: Quality::Compact, ..original }, Format::Mp4, &compact)?;
+        assert!(bitstream(&single)? != bitstream(&compact)?);
         for volume in [0, 50] {
             let output = path(&format!("volume-{volume}.mp4"));
-            save_copy(&single, Edit { volume, ..original }, options, &output, 2.)?;
+            save_copy(&source(&single), Edit { volume, ..original }, Format::Mp4, &output)?;
             assert_eq!(probe(&output).as_array().unwrap().len(), if volume == 0 { 1 } else { 2 });
+            if volume > 0 {
+                assert_eq!(probe(&output)[1]["channels"], 2);
+            }
             assert!(bitstream(&output)? == bitstream(&single)?);
         }
 
-        let mut edit = Edit::new(1.5, Format::Mp4);
+        let mut edit = Edit::new(1.5);
         edit.start = 0.5;
         edit.volume = 0;
-        edit.blur_frames = 3;
         edit.aspect = Aspect::Square;
-        edit.background = Some(0x336fea);
+        edit.crop_position = 1.;
         let trimmed = path("trimmed.mp4");
-        save_copy(&mix, edit, options, &trimmed, 2.)?;
+        save_copy(&source(&mix), edit, Format::Mp4, &trimmed)?;
         let streams = probe(&trimmed);
         assert_eq!(streams.as_array().unwrap().len(), 1);
-        assert_eq!(streams[0]["height"], 202);
-        assert_eq!(streams[0]["width"], 202);
+        assert_eq!(streams[0]["height"], 78);
+        assert_eq!(streams[0]["width"], 78);
         assert!((duration(&streams[0]) - 1.).abs() < 0.1);
 
         let gif = path("loop.gif");
-        edit.format = Format::Gif;
-        export(&mix, edit, options, &gif)?;
+        assert_eq!(save_copy(&source(&mix), edit, Format::Gif, &gif)?, gif);
         let streams = probe(&gif);
         assert_eq!(streams[0]["codec_name"], "gif");
         assert!(fs::read(&gif)?.windows(11).any(|w| w == b"NETSCAPE2.0"));
         assert!((duration(&streams[0]) - 1.).abs() < 0.15);
-        assert_eq!(preview(&gif, 0.4, original)?.len(), 640 * 320 * 4);
+        assert_eq!(streams[0]["width"], 78);
+        assert_eq!(streams[0]["height"], 78);
+        // Near the top left, padding would be black and a centered crop
+        // would include the green band. Hard cuts must also stay sharp.
+        for clip in [&trimmed, &gif] {
+            let decoded = ffmpeg()?
+                .arg("-i")
+                .arg(clip)
+                .args(["-vf", "crop=2:2:4:4", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"])
+                .output()?;
+            ensure!(decoded.status.success());
+            let (frames, remainder) = decoded.stdout.as_chunks::<12>();
+            assert!(remainder.is_empty() && !frames.is_empty());
+            for bgr in frames {
+                assert!(bgr[1] < 85 && bgr[2] > 80, "Unexpected crop in {clip:?}: {bgr:?}");
+            }
+            let blue: Vec<_> = frames.iter().map(|frame| frame[0]).collect();
+            assert!(blue.iter().any(|&v| v < 20));
+            assert!(blue.iter().any(|&v| v > 235));
+            assert!(blue.iter().all(|&v| !(20..=235).contains(&v)), "Blended frames in {clip:?}: {blue:?}");
+        }
+        let gif_source = Source { size: (78, 78), duration: 1., ..source(&gif) };
+        assert_eq!(preview(&gif_source, 0.4)?.2.len(), 78 * 78 * 4);
         let second = path("trimmed.gif");
-        export(&gif, Edit::new(0.45, Format::Gif), options, &second)?;
+        export(&gif_source, Edit::new(0.45), Format::Gif, &second)?;
         assert!((duration(&probe(&second)[0]) - 0.45).abs() < 0.15);
         Ok(())
     }

@@ -34,6 +34,7 @@ use crate::gpu_image::{BackdropCache, ImageAtlasCache, ImageTiles, LayerBandPool
 use crate::output::{self, Finish};
 use crate::text_field::{byte_to_utf16, range_from_utf16, range_to_utf16, truncate_chars, utf16_to_byte};
 use crate::toast::{self, Toast};
+use crate::theme;
 use crate::toolbar::{self, Action, hsla};
 use crate::viewport::Viewport;
 
@@ -149,6 +150,7 @@ pub struct CanvasView {
     viewport: Viewport,
     top_bar: f32,
     finished: bool,
+    pub(crate) recording: Option<crate::recording::Setup>,
     toast: Option<Toast>,
     ocr: Option<Task<()>>,
     auto: Option<Task<()>>,
@@ -187,15 +189,12 @@ fn hosts(settings: &bluesnap_ai::AiSettings) -> String {
 
 fn permission_banner(url: &'static str, cx: &mut Context<CanvasView>) -> impl IntoElement {
     div().absolute().top(px(16.0)).left_0().right_0().flex().justify_center().child(
-        div()
+        theme::card()
             .flex()
             .items_center()
             .gap(px(12.0))
             .px(px(14.0))
             .py(px(10.0))
-            .rounded(px(8.0))
-            .bg(rgba(0x0000_00E0))
-            .text_color(white())
             .text_size(px(13.0))
             .occlude()
             .child("bluesnap needs Screen Recording permission to capture windows. Grant it, then restart bluesnap.")
@@ -205,6 +204,7 @@ fn permission_banner(url: &'static str, cx: &mut Context<CanvasView>) -> impl In
                     .py(px(4.0))
                     .rounded(px(5.0))
                     .bg(hsla(THEME_BLUE))
+                    .text_color(white())
                     .cursor_pointer()
                     .child("Open Settings")
                     .on_mouse_down(
@@ -253,9 +253,12 @@ impl CanvasView {
                 .max_length(11)
         });
         let _bg_hex_sub = cx.subscribe(&bg_hex_input, Self::on_bg_hex_event);
+        let recording = matches!(surface, Surface::Capture { mode: CaptureMode::Record, permission_url: None, .. })
+            .then(|| crate::recording::Setup::new(cx));
         Self {
             editor,
             surface,
+            recording,
             focus: cx.focus_handle(),
             layers: LayerBandPool::default(),
             spotlight: SpotlightCache::default(),
@@ -280,6 +283,7 @@ impl CanvasView {
     }
 
     pub fn new_editor(editor: Editor, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        theme::apply(window);
         let handle = window.window_handle();
         cx.observe_window_activation(window, move |_, window, cx| {
             if window.is_window_active() {
@@ -364,8 +368,7 @@ impl CanvasView {
 
     fn toolbar_groups(&self) -> &'static [&'static [Action]] {
         match &self.surface {
-            Surface::Capture { mode: CaptureMode::Standard, .. } => toolbar::CAPTURE_TOOLBAR,
-            Surface::Capture { mode: CaptureMode::Record, .. } => &[&[Action::Record, Action::Cancel]],
+            Surface::Capture { mode: CaptureMode::Standard | CaptureMode::Record, .. } => toolbar::CAPTURE_TOOLBAR,
             Surface::Capture { mode: CaptureMode::ForEditor, .. } => toolbar::CAPTURE_FOR_EDITOR_TOOLBAR,
             Surface::Editor { .. } => toolbar::EDITOR_TOOLBAR,
         }
@@ -657,7 +660,7 @@ impl CanvasView {
             Action::Redo => {
                 self.editor.redo();
             }
-            Action::Record => self.record(false, window, cx),
+            Action::Record => self.show_recorder(cx),
             Action::Scrolling => self.start_scrolling_capture(window, cx),
             Action::ToText => self.extract_text(window, cx),
             Action::AddToEditor => self.send_capture_to_editor(window, cx),
@@ -707,8 +710,8 @@ impl CanvasView {
     }
 
     pub fn finish(&mut self, how: Finish, window: &mut Window, cx: &mut Context<Self>) {
-        if self.capture_mode() == Some(CaptureMode::Record) && how != Finish::Cancel {
-            return self.record(false, window, cx);
+        if self.recording.is_some() && how != Finish::Cancel {
+            return self.start_recording(window, cx);
         }
         // In the Composition Editor, `Save` keeps the session open so the user
         // can save a `.bs` project and continue editing or click `Tick` to copy.
@@ -820,24 +823,57 @@ impl CanvasView {
         }
     }
 
-    fn record(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Surface::Capture { display, windows, mode, permission_url, .. } = &self.surface else { return };
-        if *mode == CaptureMode::ForEditor || self.finished || permission_url.is_some() {
+    fn show_recorder(&mut self, cx: &mut Context<Self>) {
+        if self.finished
+            || self.editor.is_dragging()
+            || !matches!(
+                self.surface,
+                Surface::Capture { mode: CaptureMode::Record | CaptureMode::Standard, permission_url: None, .. }
+            )
+        {
             return;
         }
+        self.editor.activate_pointer();
+        self.editor.clear_tool_or_selection();
+        self.text_menu = false;
+        self.recording.get_or_insert_with(|| crate::recording::Setup::new(cx)).dismiss();
+        self.editor.select_full_screen();
+        cx.notify();
+    }
+
+    pub(crate) fn leave_recorder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recording = None;
+        if self.capture_mode() == Some(CaptureMode::Record) {
+            self.finish(Finish::Cancel, window, cx);
+        } else {
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Surface::Capture { display, windows, permission_url: None, .. } = &self.surface else { return };
+        if self.finished || self.editor.is_dragging() {
+            return;
+        }
+        let Some(region) = self.editor.selection() else { return };
+        let Some(setup) = self.recording.as_mut() else { return };
         let screen = self.editor.screen();
-        let selection = if full { None } else { self.editor.selection() };
-        let region = selection.unwrap_or(screen).round();
+        let region = region.round();
+        let picked = self.editor.picked_window().and_then(|i| windows.get(i)).copied();
         let target = crate::recording::Target {
             display: display.clone(),
             screen: (screen.w as i32, screen.h as i32),
-            rect: bluesnap_platform::PixelRect {
+            rect: picked.map(|w| w.bounds).unwrap_or(bluesnap_platform::PixelRect {
                 x: region.x as i32, y: region.y as i32, width: region.w as i32, height: region.h as i32,
-            },
-            window: selection.and_then(|_| self.editor.picked_window()).and_then(|i| windows.get(i)).copied(),
+            }),
+            window: picked,
         };
+        if !setup.start(target, cx) {
+            return;
+        }
         self.close_for_live_capture(window);
-        cx.defer(move |cx| crate::recording::setup(target, cx));
+        bluesnap_platform::native().restore_previous_app();
     }
 
     fn close_for_live_capture(&mut self, window: &mut Window) {
@@ -1013,15 +1049,24 @@ impl CanvasView {
         .detach();
     }
 
+    fn recording_bar(&self, window: &Window) -> Option<PxRect> {
+        self.recording.as_ref()?;
+        let area = self.viewport.to_window_rect(self.editor.selection()?);
+        Some(crate::recording::Setup::toolbar_bounds(area, window))
+    }
+
     fn report_layout(&self, window: &Window) {
         let mut items = Vec::new();
         let (toolbar_at, style_at) = self.panel_positions(window);
-        let groups = self.toolbar_groups();
-        if self.editor.toolbar_visible() {
-            items.extend(toolbar::row_items(&toolbar::toolbar_slots(groups, 0.0), 32.0, (toolbar_at.x, toolbar_at.y)));
+        let visible = self.editor.toolbar_visible();
+        if visible && let Some(bar) = self.recording_bar(window) {
+            items.push(("recording-bar".into(), (bar.x, bar.y, bar.w, bar.h)));
+        } else if visible {
+            let slots = toolbar::toolbar_slots(self.toolbar_groups(), 0.0);
+            items.extend(toolbar::row_items(&slots, 32.0, (toolbar_at.x, toolbar_at.y)));
         }
         let layer_ops = self.layer_ops();
-        if let (true, Some(at)) = (self.editor.toolbar_visible(), style_at) {
+        if let (true, Some(at)) = (visible && self.recording.is_none(), style_at) {
             if let Some((tool, _)) = self.editor.current_style() {
                 let style = toolbar::row_items(&toolbar::style_slots_ex(tool, layer_ops.is_some()), 24.0, (at.x, at.y));
                 items.extend(style.into_iter().map(|(name, r)| (format!("style:{name}"), r)));
@@ -1430,6 +1475,9 @@ impl CanvasView {
         if !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
+        if self.recording.as_mut().is_some_and(crate::recording::Setup::dismiss) {
+            return cx.notify();
+        }
         if std::mem::take(&mut self.text_menu) {
             return cx.notify();
         }
@@ -1638,6 +1686,26 @@ impl CanvasView {
     }
 
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let plain = !ks.modifiers.modified();
+        if self.editor.is_picking() && plain && !ev.is_held && ks.key == "f"
+            && matches!(self.surface, Surface::Capture { permission_url: None, .. })
+        {
+            self.editor.select_full_screen();
+            return cx.notify();
+        }
+        if let Some(rec) = self.recording.as_mut() {
+            if ks.key == "escape" {
+                if rec.dismiss() {
+                    cx.notify();
+                } else {
+                    self.leave_recorder(window, cx);
+                }
+            } else if plain && !ev.is_held && matches!(ks.key.as_str(), "enter" | "r") {
+                self.start_recording(window, cx);
+            }
+            return;
+        }
         if self.bg_menu.is_some() && self.bg_hex_input.read(cx).focus_handle(cx).is_focused(window) {
             if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                 self.bg_menu = None;
@@ -1647,7 +1715,6 @@ impl CanvasView {
             }
             return;
         }
-        let ks = &ev.keystroke;
         let cmd = ks.modifiers.secondary(cx);
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
@@ -1660,8 +1727,7 @@ impl CanvasView {
         }
         let key = ks.key.to_ascii_lowercase();
         match key.as_str() {
-            "r" if !editing && !cmd && !alt && self.is_capture() => return self.record(false, window, cx),
-            "f" if self.capture_mode() == Some(CaptureMode::Record) => return self.record(true, window, cx),
+            "r" if !editing && !cmd && !alt && self.is_capture() => return self.show_recorder(cx),
             "escape" if self.text_menu => self.text_menu = false,
             "escape" if self.bg_menu.is_some() => self.bg_menu = None,
             "i" if !editing && self.loupe_target(window).is_some() => self.copy_color(window, cx),
@@ -1999,11 +2065,29 @@ impl Render for CanvasView {
                 .size_full(),
             );
 
-        if self.capture_mode() == Some(CaptureMode::Record) && self.editor.is_picking() {
-            root = root.child(overlay(OverlayLayer::Toolbar,
-                div().absolute().top(px(24.)).left(px((f32::from(window.viewport_size().width) / 2. - 227.).max(0.)))
-                    .rounded(px(10.)).bg(rgba(0x171b24ed)).text_color(white()).text_size(px(14.))
-                    .px(px(16.)).py(px(10.)).child("Record screen    ·    Click a window, drag an area or press F for full screen")));
+        if self.editor.is_picking() && !self.editor.is_dragging()
+            && matches!(self.surface, Surface::Capture { permission_url: None, .. })
+        {
+            let hint = if self.recording.is_some() { "Record" } else { "Capture" };
+            root = root.child(overlay(
+                OverlayLayer::Toolbar,
+                div().absolute().top(px(24.)).w_full().flex().justify_center().child(
+                    theme::card()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(13.))
+                        .px(px(12.))
+                        .py(px(7.))
+                        .child(div().text_color(rgb(theme::LINK)).font_weight(gpui::FontWeight::SEMIBOLD).child(hint))
+                        .child(div().h(px(16.)).w(px(1.)).mx(px(3.)).bg(rgb(theme::LINE)))
+                        .child("Click a window or drag an area")
+                        .child(div().h(px(16.)).w(px(1.)).mx(px(3.)).bg(rgb(theme::LINE)))
+                        .child(div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(rgb(theme::SELECTED))
+                            .text_color(rgb(theme::LINK)).font_weight(gpui::FontWeight::SEMIBOLD).child("F"))
+                        .child("Full screen"),
+                ),
+            ));
         }
         // Size badge: shown on Capture selection, or while resizing the Editor canvas.
         let show_size_badge = self.is_capture() || self.editor.is_resizing_canvas();
@@ -2022,15 +2106,14 @@ impl Render for CanvasView {
             let at = place_size_label(self.viewport.to_window_rect(active), bounds_rect, (96.0, 20.0), 8.0);
             root = root.child(overlay(
                 OverlayLayer::SizeBadge,
-                div()
+                theme::card()
                     .absolute()
                     .left(px(at.x))
                     .top(px(at.y))
                     .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(rgba(0x0000_00BF))
-                    .text_color(white())
+                    .py(px(1.0))
+                    .rounded(px(5.0))
+                    .text_color(rgb(theme::LINK))
                     .text_size(px(12.0))
                     .child(label),
             ));
@@ -2047,7 +2130,14 @@ impl Render for CanvasView {
         if crate::demo::enabled() {
             self.report_layout(window);
         }
-        if self.editor.toolbar_visible() {
+        if let Some(setup) = &self.recording {
+            if self.editor.toolbar_visible() && let Some(area) = self.editor.selection() {
+                let rect = self.viewport.to_window_rect(area);
+                let back = self.capture_mode() == Some(CaptureMode::Standard);
+                root = root.child(overlay(OverlayLayer::Toolbar,
+                    setup.render(rect, &self.editor, back, window, cx)));
+            }
+        } else if self.editor.toolbar_visible() {
             let groups = self.toolbar_groups();
             let toolbar_mode = self.toolbar_mode();
             let (toolbar_at, style_at) = self.panel_positions(window);
@@ -2131,7 +2221,9 @@ impl Render for CanvasView {
                 (Surface::Capture { .. }, Some(sel)) => {
                     let sel_win = self.viewport.to_window_rect(sel).intersect(&screen).unwrap_or(screen);
                     let mut panels = Vec::with_capacity(2);
-                    if self.editor.toolbar_visible() {
+                    if self.editor.toolbar_visible() && let Some(bar) = self.recording_bar(window) {
+                        panels.push(bar);
+                    } else if self.editor.toolbar_visible() {
                         let (tb_at, sb_at) = self.panel_positions(window);
                         let (tw, th) = toolbar::panel_size(self.toolbar_groups(), 0.0);
                         panels.push(PxRect::new(tb_at.x, tb_at.y, tw, th));

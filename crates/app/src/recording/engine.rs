@@ -14,30 +14,27 @@ use bluesnap_platform::{Platform, recording::Audio};
 
 use super::camera::Camera;
 use super::effects::Effects;
-use super::media::{self, Edit, Track};
-use super::{Format, Options, Target};
-
-pub struct Movie {
-    pub path: PathBuf,
-    pub duration: f64,
-    pub audio: bool,
-    pub warning: Option<String>,
-    pub options: Options,
-}
+use super::media::{self, Track};
+use super::save::Clip;
+use super::scratch::Scratch;
+use super::{AudioSource, CAPTURE_FPS, CameraShape, Options, Target};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Command {
     Pause,
     Resume,
+    Shortcuts(bool),
+    Mute(AudioSource, bool),
+    Restart,
     Stop,
     Cancel,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 pub enum Status {
     Countdown(u32),
     Starting,
-    Live { seconds: u64, level: u8 },
+    Live { seconds: u64, levels: [u8; 2], shortcut: Option<String> },
     Paused(u64),
     Saving,
 }
@@ -65,6 +62,7 @@ impl Clock {
 }
 
 struct Sound {
+    source: AudioSource,
     device: Box<dyn Audio>,
     track: Track,
     output: File,
@@ -73,11 +71,34 @@ struct Sound {
 }
 
 impl Sound {
-    fn open(system: bool, dir: &Path) -> Result<Self> {
-        let device = bluesnap_platform::native().recording_audio(system)?;
+    fn open(source: AudioSource, dir: &Path) -> Result<Self> {
+        let device = bluesnap_platform::native().recording_audio(source == AudioSource::Computer)?;
+        Self::from_device(source, dir, device)
+    }
+
+    fn from_device(source: AudioSource, dir: &Path, device: Box<dyn Audio>) -> Result<Self> {
+        let system = source == AudioSource::Computer;
         let rate = device.sample_rate();
         let path = dir.join(if system { "system.pcm" } else { "microphone.pcm" });
-        Ok(Self { device, output: File::create(&path)?, track: Track { path, rate }, samples: vec![], written: 0 })
+        Ok(Self {
+            source,
+            device,
+            output: File::create(&path)?,
+            track: Track { path, rate },
+            samples: vec![],
+            written: 0,
+        })
+    }
+
+    // Drain the device while muted but never put those samples on disk.
+    // Seeking exactly to the transition preserves even gaps shorter than the
+    // normal jitter tolerance. The recording clock excludes paused time.
+    fn mute_boundary(&mut self, elapsed: Duration) -> Result<()> {
+        self.drain(None)?;
+        self.written = frames(elapsed, self.track.rate);
+        self.output.set_len(self.written * 4)?;
+        self.output.seek(SeekFrom::Start(self.written * 4))?;
+        Ok(())
     }
 
     fn drain(&mut self, elapsed: Option<Duration>) -> Result<u8> {
@@ -102,7 +123,9 @@ impl Sound {
         self.output.write_all(bytes)?;
         self.written += count - skip;
         let peak = samples.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
-        Ok((peak as f32 / 32768. * 100.) as u8)
+        // Approximately -48, -30, -18 and -6 dBFS. Normal speech should
+        // visibly register without needing to approach clipping.
+        Ok([130, 1036, 4126, 16423].into_iter().filter(|threshold| peak >= *threshold).count() as u8)
     }
 
     fn finish(self, duration: f64) -> Result<Track> {
@@ -121,53 +144,73 @@ fn interrupted(rx: &Receiver<Command>, delay: Duration) -> bool {
 
 pub fn run(
     target: Target,
-    options: Options,
+    options: &mut Options,
     fonts: Arc<Fonts>,
     directory: PathBuf,
     commands: Receiver<Command>,
     mut status: impl FnMut(Status),
-) -> Result<Option<Movie>> {
+) -> Result<Option<Clip>> {
+    let mut muted = [false; 2];
+    loop {
+        // Drop the previous encoder, inputs and staging directory before restarting.
+        match record_take(&target, options, &fonts, &directory, &commands, &mut status, &mut muted)? {
+            Take::Restart => continue,
+            Take::Cancelled => return Ok(None),
+            Take::Finished(clip) => return Ok(Some(clip)),
+        }
+    }
+}
+
+enum Take {
+    Restart,
+    Cancelled,
+    Finished(Clip),
+}
+
+fn record_take(
+    target: &Target,
+    options: &mut Options,
+    fonts: &Fonts,
+    directory: &Path,
+    commands: &Receiver<Command>,
+    status: &mut impl FnMut(Status),
+    muted: &mut [bool; 2],
+) -> Result<Take> {
     let platform = bluesnap_platform::native();
     let size = (target.rect.width as u32, target.rect.height as u32);
     ensure!(size.0 >= 2 && size.1 >= 2, "Select a larger area");
     let directory = std::path::absolute(directory)?;
     fs::create_dir_all(&directory).with_context(|| format!("Cannot create {}", directory.display()))?;
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    let work = builder.prefix(".bluesnap-").tempdir_in(&directory)?;
+    let work = Scratch::new(&directory)?;
     let dir = work.path();
     let source = dir.join("video.mp4");
-    // Wait for the overlay and settings window to leave the compositor.
-    if interrupted(&commands, Duration::from_millis(180)) {
-        return Ok(None);
+    // Wait for the selection overlay to leave the compositor.
+    if interrupted(commands, Duration::from_millis(180)) {
+        return Ok(Take::Cancelled);
     }
     for count in (1..=options.countdown).rev() {
         status(Status::Countdown(count));
-        if interrupted(&commands, Duration::from_secs(1)) {
-            return Ok(None);
+        if interrupted(commands, Duration::from_secs(1)) {
+            return Ok(Take::Cancelled);
         }
     }
     status(Status::Starting);
-    let camera = (options.camera != super::CameraShape::Off).then(|| Camera::open(options, size)).transpose()?;
+    let camera = (options.camera != CameraShape::Off).then(|| Camera::open(*options, size)).transpose()?;
     let mut audio = Vec::new();
-    if options.format == Format::Mp4 {
-        for (system, enabled, name) in [(false, options.mic, "microphone"), (true, options.system, "computer audio")] {
-            if enabled {
-                audio.push(Sound::open(system, dir).with_context(|| format!("Cannot record {name}"))?);
-            }
+    for source in AudioSource::ALL {
+        if options.audio[source as usize] {
+            audio.push(Sound::open(source, dir).with_context(|| format!("Cannot record {}", source.label()))?);
         }
     }
-    let mut encoder = media::encoder(options, size, &source)?;
+    let mut encoder = media::encoder(CAPTURE_FPS, size, &source)?;
     let mut clock = Clock::default();
     let mut effects = Effects::default();
+    options.shortcuts &= options.camera != CameraShape::Full;
+    let mut shortcut = None;
     let mut written: u64 = 0;
     let mut warning = None;
     let mut next_status = Instant::now();
-    let mut level = 0;
+    let mut levels = [0; 2];
     for sound in &mut audio {
         sound.drain(None)?;
     }
@@ -177,8 +220,9 @@ pub fn run(
         let elapsed = clock.elapsed(now);
         let running = clock.running.is_some();
         for sound in &mut audio {
-            match sound.drain(running.then_some(elapsed)) {
-                Ok(peak) => level = level.max(peak),
+            let index = sound.source as usize;
+            match sound.drain((running && !muted[index]).then_some(elapsed)) {
+                Ok(peak) => levels[index] = levels[index].max(peak),
                 Err(e) if written > 0 => {
                     warning = Some(format!("Stopped early. Audio input failed. {e:#}"));
                     break 'capture;
@@ -188,21 +232,51 @@ pub fn run(
         }
         if now >= next_status {
             status(if running {
-                Status::Live { seconds: elapsed.as_secs(), level }
+                Status::Live {
+                    seconds: elapsed.as_secs(),
+                    levels,
+                    // Only report a label actually rendered on the video frame.
+                    shortcut: effects.shown_shortcut().map(str::to_owned),
+                }
             } else {
                 Status::Paused(elapsed.as_secs())
             });
             next_status = now + Duration::from_millis(120);
-            level = 0;
+            levels = [0; 2];
         }
-        let deadline = Duration::from_secs_f64(written as f64 / options.fps as f64);
+        // While waiting for the next video frame, retain one short-lived
+        // shortcut for that frame. No extra thread or input history.
+        if running && options.shortcuts && shortcut.is_none() {
+            shortcut = platform.recording_shortcut();
+        }
+        let deadline = Duration::from_secs_f64(written as f64 / CAPTURE_FPS as f64);
         let wait = if running { deadline.saturating_sub(elapsed) } else { Duration::from_millis(25) };
         match commands.recv_timeout(wait.min(Duration::from_millis(10))) {
             Ok(Command::Stop) => break,
-            Ok(Command::Cancel) | Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            Ok(Command::Restart) => return Ok(Take::Restart),
+            Ok(Command::Mute(source, mute)) => {
+                if let Some(sound) = audio.iter_mut().find(|s| s.source == source) {
+                    if let Err(e) = sound.mute_boundary(clock.elapsed(Instant::now())) {
+                        warning = Some(format!("Stopped early. Audio input failed. {e:#}"));
+                        break;
+                    }
+                    muted[source as usize] = mute;
+                    levels[source as usize] = 0;
+                    next_status = Instant::now();
+                }
+                continue;
+            }
+            Ok(Command::Shortcuts(enabled)) => {
+                options.shortcuts = enabled && options.camera != CameraShape::Full;
+                shortcut = None;
+                effects.clear_shortcut();
+                continue;
+            }
+            Ok(Command::Cancel) | Err(RecvTimeoutError::Disconnected) => return Ok(Take::Cancelled),
             Ok(Command::Pause) => {
                 clock.pause(Instant::now());
                 effects = Effects::default();
+                shortcut = None;
                 continue;
             }
             Ok(Command::Resume) => {
@@ -219,7 +293,7 @@ pub fn run(
             Err(RecvTimeoutError::Timeout) => {}
         }
         let capture = (|| -> Result<_> {
-            let mut frame = if options.camera == super::CameraShape::Full {
+            let mut frame = if options.camera == CameraShape::Full {
                 // A camera-only take must never read desktop pixels or keys.
                 bluesnap_platform::Image {
                     width: size.0,
@@ -236,13 +310,14 @@ pub fn run(
                     (frame.width, frame.height) == size && frame.bgrx.len() == size.0 as usize * size.1 as usize * 4,
                     "The recorded area changed size"
                 );
-                let input = platform.recording_input(&target.display, options.shortcuts);
-                effects.draw(&mut frame, rect, input, options, elapsed.as_secs_f64(), &fonts);
+                let input = platform.recording_input(&target.display);
+                effects.draw(&mut frame, rect, input, *options, elapsed.as_secs_f64());
                 frame
             };
             if let Some(ref camera) = camera {
-                camera.draw(&mut frame, options)?;
+                camera.draw(&mut frame, *options)?;
             }
+            effects.shortcut(&mut frame, shortcut.take(), *options, elapsed.as_secs_f64(), fonts);
             Ok(frame)
         })();
         let frame = match capture {
@@ -255,25 +330,30 @@ pub fn run(
         };
         // FFmpeg's raw pipe has a fixed time base. Repeat missed slots, but
         // never queue a backlog of full-resolution frames in memory.
-        let due = frames(elapsed, options.fps) + 1;
-        for _ in 0..due.saturating_sub(written).clamp(1, 4) {
+        let due = frames(elapsed, CAPTURE_FPS) + 1;
+        // A sustained slowdown needs timestamp correction below. Feeding
+        // four duplicate 4K frames per capture would compound the slowdown.
+        let copies = match due.saturating_sub(written) {
+            count @ 2..=4 => count,
+            _ => 1,
+        };
+        for _ in 0..copies {
             encoder.write(&frame.bgrx)?;
             written += 1;
         }
     }
     drop(camera);
     if written == 0 {
-        return Ok(None);
+        return Ok(Take::Cancelled);
     }
     status(Status::Saving);
-    let encoded = written as f64 / options.fps as f64;
+    let encoded = written as f64 / CAPTURE_FPS as f64;
     // If a sustained overload prevented the encoder from catching up, scale
     // the timestamps during remux instead of truncating the end of the audio.
     let duration = clock.elapsed(Instant::now()).as_secs_f64().max(encoded);
     let duration = if duration - encoded > 0.1 { duration } else { encoded };
     let tracks = audio.into_iter().map(|a| a.finish(duration)).collect::<Result<Vec<_>>>()?;
     encoder.finish()?;
-    let mut options = options;
     let mut has_audio = !tracks.is_empty();
     let finalize = || -> Result<PathBuf> {
         let video = if duration > encoded {
@@ -283,13 +363,9 @@ pub fn run(
         } else {
             source.clone()
         };
-        if options.format == Format::Gif {
-            let gif = dir.join("screen.gif");
-            media::export(&video, Edit::new(duration, Format::Gif), options, &gif)?;
-            Ok(gif)
-        } else if !tracks.is_empty() {
+        if !tracks.is_empty() {
             let mp4 = dir.join("screen.mp4");
-            media::mux(&video, &tracks, options.mono, &mp4)?;
+            media::mux(&video, &tracks, &mp4)?;
             Ok(mp4)
         } else {
             Ok(video)
@@ -298,53 +374,48 @@ pub fn run(
     let (path, duration) = match finalize() {
         Ok(path) => (path, duration),
         Err(e) => {
-            // Keep the screen recording playable even when a filter or AAC
+            // Keep the screen recording playable even when a timing or AAC
             // encoder is missing from the local FFmpeg build.
             log::error!("Recording export failed. {e:#}");
             warning = Some("Export failed. Saved the original silent MP4 instead.".into());
-            options.format = Format::Mp4;
             has_audio = false;
             (source, encoded)
         }
     };
-    let name = chrono::Local::now().format("Recording %Y-%m-%d %H.%M.%S").to_string();
-    let path = publish(&path, &directory, &name, options.format.extension())?;
-    Ok(Some(Movie { path, duration, audio: has_audio, options, warning }))
-}
-
-/// A hard link publishes the entire completed file without ever overwriting
-/// another take. Temp and output share a filesystem. Fall back to an exclusive
-/// copy on filesystems without hard links (exFAT, network drives).
-fn publish(path: &Path, dir: &Path, name: &str, ext: &str) -> Result<PathBuf> {
-    use std::io::ErrorKind::AlreadyExists;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    for n in 0..1000 {
-        let suffix = if n == 0 { String::new() } else { format!(" ({n})") };
-        let dest = dir.join(format!("{name}{suffix}.{ext}"));
-        match fs::hard_link(path, &dest) {
-            Ok(_) => return Ok(dest),
-            Err(e) if e.kind() == AlreadyExists => continue,
-            Err(_) => {
-                let mut file = tempfile::NamedTempFile::new_in(dir)?;
-                std::io::copy(&mut File::open(path)?, &mut file)?;
-                match file.persist_noclobber(&dest) {
-                    Ok(_) => return Ok(dest),
-                    Err(e) if e.error.kind() == AlreadyExists => continue,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-    }
-    anyhow::bail!("Could not choose a unique recording name")
+    let source = media::Source { path, duration, fps: CAPTURE_FPS, size: media::encoded_size(size) };
+    Ok(Take::Finished(Clip::new(source, directory, has_audio, warning, work)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mute_preserves_short_silences_and_discards_queued_samples() -> Result<()> {
+        struct Packets(i16);
+        impl Audio for Packets {
+            fn sample_rate(&self) -> u32 {
+                1000
+            }
+            fn drain(&mut self, samples: &mut Vec<i16>) -> Result<()> {
+                self.0 += 2000;
+                samples.extend([self.0; 20]);
+                Ok(())
+            }
+        }
+        let folder = tempfile::tempdir()?;
+        let mut mic = Sound::from_device(AudioSource::Mic, folder.path(), Box::new(Packets(0)))?;
+        let at = Duration::from_millis;
+        assert_eq!(mic.drain(Some(at(10)))?, 2);
+        mic.mute_boundary(at(10))?;
+        assert_eq!(mic.drain(None)?, 0);
+        mic.mute_boundary(at(20))?;
+        assert_eq!(mic.drain(Some(at(30)))?, 3);
+        let samples = fs::read(mic.finish(0.030)?.path)?;
+        let decoded = samples.as_chunks::<2>().0.iter().copied().map(i16::from_le_bytes).collect::<Vec<_>>();
+        assert_eq!(decoded, [[2000; 20], [0; 20], [10000; 20]].concat());
+        Ok(())
+    }
 
     #[test]
     fn pauses_never_advance_the_recording_clock() {
@@ -360,22 +431,10 @@ mod tests {
         assert_eq!(frames(clock.elapsed(later(13)), 30), 120);
     }
 
-    #[test]
-    fn publication_never_replaces_a_previous_take() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("source");
-        fs::write(&src, "movie").unwrap();
-        fs::write(dir.path().join("clip.mp4"), "old").unwrap();
-        let path = publish(&src, dir.path(), "clip", "mp4").unwrap();
-        assert_eq!(path, dir.path().join("clip (1).mp4"));
-        assert_eq!(fs::read_to_string(dir.path().join("clip.mp4")).unwrap(), "old");
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs FFmpeg and BLUESNAP_DEMO_SCREEN pointing at a PNG at least 320 × 240"]
     fn demo_recording_session() -> Result<()> {
-        use super::super::CameraShape;
         use std::sync::mpsc;
         let capture = bluesnap_platform::native().capture_display_under_cursor()?;
         let target = Target {
@@ -385,40 +444,71 @@ mod tests {
             display: capture.display,
             window: None,
         };
-        let options = Options { countdown: 0, camera: CameraShape::Circle, fps: 15, ..Options::default() };
+        let mut options = Options { countdown: 0, camera: CameraShape::Circle, ..Options::default() };
         let fonts = Arc::new(Fonts::empty());
         let dir = tempfile::tempdir()?;
         let (tx, rx) = mpsc::channel();
         let mut paused = false;
         let mut start = None;
-        let movie = run(target.clone(), options, fonts.clone(), dir.path().into(), rx, |status| match status {
-            Status::Live { .. } if start.is_none() => {
-                start = Some(Instant::now());
-                let tx = tx.clone();
-                std::thread::spawn(move || {
-                    for (delay, command) in [(550, Command::Pause), (1050, Command::Resume), (550, Command::Stop)] {
-                        std::thread::sleep(Duration::from_millis(delay));
-                        if tx.send(command).is_err() {
-                            return;
+        let mut clip =
+            run(target.clone(), &mut options, fonts.clone(), dir.path().into(), rx, |status| match status {
+                Status::Live { .. } if start.is_none() => {
+                    start = Some(Instant::now());
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        for (delay, command) in [(550, Command::Pause), (1050, Command::Resume), (550, Command::Stop)] {
+                            std::thread::sleep(Duration::from_millis(delay));
+                            if tx.send(command).is_err() {
+                                return;
+                            }
                         }
-                    }
-                });
-            }
-            Status::Paused(_) => paused = true,
-            _ => {}
-        })?
-        .unwrap();
+                    });
+                }
+                Status::Paused(_) => paused = true,
+                _ => {}
+            })?
+            .unwrap();
+        clip.keep_original();
         assert!(paused);
-        assert!((0.75..1.6).contains(&movie.duration), "duration {}", movie.duration);
-        assert!(movie.warning.is_none());
-        let edit = Edit::new(movie.duration, Format::Mp4);
-        assert_ne!(media::preview(&movie.path, 0., edit)?, media::preview(&movie.path, 0.8, edit)?);
+        assert!((0.75..1.6).contains(&clip.source.duration), "duration {}", clip.source.duration);
+        assert!(clip.warning.is_none());
+        assert_eq!(clip.source.size, (306, 224));
+        assert_ne!(media::preview(&clip.source, 0.)?, media::preview(&clip.source, 0.8)?);
+        // Restart tears down the first encoder. Only the second take is saved.
+        let (tx, rx) = mpsc::channel();
+        let mut starts = 0;
+        let mut ticks = 0;
+        let mut screen_only = Options { camera: CameraShape::Off, ..options };
+        let mut restarted =
+            run(target.clone(), &mut screen_only, fonts.clone(), dir.path().into(), rx, |status| match status {
+                Status::Starting => {
+                    starts += 1;
+                    ticks = 0;
+                }
+                Status::Live { .. } => {
+                    ticks += 1;
+                    if starts == 1 && ticks == 1 {
+                        tx.send(Command::Shortcuts(true)).unwrap();
+                    }
+                    if ticks == 3 {
+                        tx.send(if starts == 1 { Command::Restart } else { Command::Stop }).unwrap();
+                    }
+                }
+                _ => {}
+            })?
+            .unwrap();
+        restarted.keep_original();
+        assert_eq!(starts, 2);
+        assert!(screen_only.shortcuts);
+        assert_ne!(clip.source.path, restarted.source.path);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        fs::remove_file(&restarted.source.path)?;
         // Cancelling an active session and a countdown must publish nothing,
         // and neither path can leave the staging directory or encoder alive.
         for countdown in [0, 3] {
             let (tx, rx) = mpsc::channel();
-            let options = Options { countdown, camera: CameraShape::Off, ..options };
-            let result = run(target.clone(), options, fonts.clone(), dir.path().into(), rx, |status| {
+            let mut options = Options { countdown, camera: CameraShape::Off, ..options };
+            let result = run(target.clone(), &mut options, fonts.clone(), dir.path().into(), rx, |status| {
                 if matches!(status, Status::Live { .. } | Status::Countdown(_)) {
                     tx.send(Command::Cancel).unwrap();
                 }

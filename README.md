@@ -17,7 +17,9 @@ A fast screenshot and [screen recording](#screen-recording) tool for Windows and
 These are recorded from the real app by `demo/record.sh` (see
 [Demo recordings](#demo-recordings)).
 
-Press the hotkey, then:
+## Screenshots
+
+Start a screenshot with **Ctrl+Alt+A** on Windows or **Ctrl+Cmd+A** on macOS.
 
 - move the mouse: the window under the cursor is highlighted (blue border, size label)
 - a loupe beside the crosshair magnifies the pixels under it (17 × 17, each
@@ -26,6 +28,8 @@ Press the hotkey, then:
   dragged) and the color under the cursor. Press **I** to copy that color as
   `#RRGGBB`. The loupe stays on screen, flipping to the other side of the cursor
   near an edge, and goes away once a selection is made.
+- press **F** while picking to select the full display. Press **Enter** to
+  copy it, annotate it first, or press **R** to [record it](#screen-recording).
 - click to select the window under the pointer, or drag to select a region.
   On macOS, bluesnap uses the window’s own corner pixels to preserve its shape
   and anti-aliased transparency. On Windows 11, it clips rounded corners and
@@ -149,68 +153,96 @@ Login** on macOS (`~/Library/LaunchAgents/com.kevinwang15.bluesnap.plist`), star
 bluesnap when you log in. It's off by default. If the app has been moved, the entry
 is pointed at the new location the next time it runs.
 
-Default hotkeys: **Ctrl+Alt+A** (Windows) / **Ctrl+Cmd+A** (macOS) to capture, and **Ctrl+Alt+E** / **Ctrl+Cmd+E** to open a new Editor window. If a shortcut is already taken on startup, bluesnap opens an interactive **Shortcut Setup** dialog where you can record a replacement, pick a suggested alternative, or retry right away. Use **Edit Settings…** to change shortcuts or the default save folder anytime.
-Click the shortcut and press the new combination to activate it immediately. Esc cancels recording. The folder takes effect on save.
-Both settings are stored in `config.toml`, created on first run in the OS config directory
-(`%APPDATA%\bluesnap\` on Windows, `~/Library/Application Support/bluesnap/` on macOS).
-If bluesnap ever crashes, the details are appended to `crash.log` in the same
-folder.
+## Shortcuts and settings
+
+| Action | Windows default | macOS default |
+| --- | --- | --- |
+| Start a screenshot or stop a recording | Ctrl+Alt+A | Ctrl+Cmd+A |
+| Open a new Composition Editor window | Ctrl+Alt+E | Ctrl+Cmd+E |
+| Pause or resume a recording, when available | Ctrl+Alt+P | Ctrl+Cmd+P |
+
+If a shortcut is taken at startup, **Shortcut Setup** lets you choose a
+replacement or retry. In **Edit Settings…**, click a shortcut and press the
+new combination to apply it. **Esc** cancels the change. You can also set the
+default save folder here.
+
+Settings live in `config.toml` under `%APPDATA%\bluesnap` on Windows or
+`~/Library/Application Support/bluesnap` on macOS. Crash reports go to
+`crash.log` in the same folder.
 
 ## Screen recording
 
-Recording requires a separate **FFmpeg** installation with `libx264`, AAC and
-the GIF palette filters. Camera capture also uses DirectShow on Windows or
-AVFoundation on macOS. Put `ffmpeg.exe` or `ffmpeg` beside the app executable
-or on `PATH`, then restart bluesnap. On macOS, the app also checks
-`/opt/homebrew/bin` and `/usr/local/bin`. Set `BLUESNAP_FFMPEG` to the full
-executable path to override discovery. Screenshots work without FFmpeg.
+Install **[FFmpeg](https://ffmpeg.org/download.html)** with libx264, AAC
+and the GIF palette filters. Put `ffmpeg.exe` or `ffmpeg` beside the app or
+on `PATH`, then restart bluesnap. On macOS, bluesnap also checks
+`/opt/homebrew/bin` and `/usr/local/bin`. To choose a specific build, set
+`BLUESNAP_FFMPEG` to its full path. Screenshots work without FFmpeg.
 
-1. Choose **Record Screen…** in the tray or menu bar. Click a window or drag
-   an area and press **Enter**. Press **F** to record the whole display.
-   You can also press **R** in a regular screenshot session or use the
-   red camera button on a selection. With no selection, **R** uses the full display.
-2. Pick **MP4** (H.264, up to 60 fps) or **GIF** (silent loop, up to 24 fps).
-   Adjust area dimensions, maximum height, quality, countdown and control
-   placement. Window mode follows the selected window. Closing or resizing
-   the window can end the recording early and save the frames captured so far.
-3. Use **Pointer** for cursor size, smoothing, click highlights and click zoom.
-   **Keys** shows modifier shortcuts and navigation keys across apps. Ordinary
-   typing stays hidden. **Camera** supports a circle, square or full-frame
-   camera view. **Desktop** can cover desktop icons with a temporary background
-   and open Focus settings for manually silencing notifications.
-4. Click **Start recording**. Pause, resume or stop from the floating bar
-   or the tray menu. The capture hotkey also stops. When available,
-   **Ctrl+Alt+P** on Windows or **Ctrl+Cmd+P** on macOS toggles pause.
-   Confirm **Discard** on the bar to delete the unfinished take.
-5. Stop saves a timestamped file in the configured save folder (normally
-   Pictures). The review window lets you play, reveal or copy the saved file.
-   Drag either end of the trim range, adjust volume, aspect ratio, background or motion blur,
-   then choose **Export as…** to write a separate MP4 or GIF.
+### Start and stop
 
-**Quality and file size.** The default is H.264 MP4 at 30 fps with a 1080p
-height limit. Balanced uses x264 at CRF 22. The bitrate varies with the
-content, so a mostly static desktop takes less space than a playing video.
-Choose Compact (CRF 26) for smaller files or High (CRF 15) for fine detail.
-Lower the frame rate to 15 fps for slides or slow walkthroughs to reduce CPU
-use. Sound adds one AAC track at 128 kbps stereo or 96 kbps mono. Changing
-only the volume or muting an MP4 preserves the original H.264 video stream.
+1. Choose **Record Screen…** from the tray or menu bar. Click a window,
+   drag an area or press **F** for the full display. In the screenshot
+   overlay, **R** opens the recording toolbar for the current selection
+   or the full display if you haven’t selected anything.
+2. Choose your inputs and effects, then click **Record** or press **Enter**.
+   Recording follows a selected window as it moves. Closing or resizing
+   that window can end the recording early. Drag an area for a fixed frame.
+3. Use the floating controls or tray menu to pause, resume or stop.
+   The [capture shortcut](#shortcuts-and-settings) also stops the recording.
+   Restart and discard ask for confirmation.
 
-**Privacy.** The recording captures live content. Screenshot annotations and
-redactions do not cover the video. Camera, shortcut display, microphone and
-computer audio start off for each take. MP4 can mix the default microphone
-with system-wide audio, including sounds from other apps in window mode.
-Allow screen, camera, microphone and input monitoring access as needed.
-Computer audio requires macOS 13 or newer on Mac. Recordings and temporary
-tracks stay in the chosen save folder. Effects are rendered into the video
-during capture.
+### Inputs and privacy
 
-To exercise the media pipeline on Linux, install FFmpeg and ffprobe and
-provide a desktop PNG at least 320 × 240 pixels. The test uses the demo
-capture backend and a generated camera feed.
+**Screenshot redactions and annotations do not cover live video.** Allow
+screen, camera, microphone and input monitoring access as needed.
 
-```sh
-BLUESNAP_DEMO_SCREEN=/path/to/desktop.png cargo test -p bluesnap recording:: -- --include-ignored
-```
+- **Mic** records your voice. **Computer audio** includes other apps even
+  when you record one window. You can use both and mute each independently
+  by clicking its audio button. Computer audio on Mac requires macOS 13 or newer.
+- **Show shortcuts** displays combinations such as Ctrl+C or Cmd+C and
+  navigation keys in the video. Ordinary typing stays hidden. The arrow
+  beside the switch changes the corner, size and style. You can toggle
+  labels during recording. Camera-only recordings omit them.
+- **Camera** adds a circular or square overlay. **Full** fills the frame
+  with the camera feed. Pointer controls adjust the cursor and click effects.
+
+Mic, computer audio, camera and shortcut labels start off for each new
+recording. Once you start recording, bluesnap remembers the countdown and
+presentation settings until you quit.
+
+### Preview, trim and save
+
+- **Play** opens the original in your system player. **Save…** opens the
+  system dialog where you choose a name, folder and file type. MP4 is the
+  default. Choose **Animated GIF** for a silent loop. Canceling the dialog
+  keeps the preview open.
+- **Trim & Edit** opens from the scissors button. Drag the blue handles to
+  trim or drag inside the filmstrip to inspect a frame. Select **Start** or
+  **End** and use the left or right arrow to adjust by one frame. Use
+  **Volume** to adjust or mute a recording with audio.
+- **Crop** keeps the full frame by default. Choose **16:9**, **1:1** or
+  **9:16** and drag the blue frame to choose what to keep. The shaded
+  area is excluded from the entire exported clip. **Original** clears
+  the crop without changing your trim.
+- **Export** defaults to **Full** quality. For a smaller file, choose
+  **Balanced** or **Compact**, lower **Max height** or reduce the frame
+  rate for your file type. These settings apply only to this clip.
+  **Reset** clears all edits. **Back** returns to the unsaved original.
+  **Save…** exports a separate copy.
+
+Capture uses native resolution and targets 60 fps. MP4 uses H.264 with
+stereo AAC when sound is enabled. Saving an unchanged MP4 copies the file.
+Changing only the volume preserves the video stream.
+
+### Where unsaved recordings go
+
+Before you save, playback uses a temporary MP4 in your save folder. Copying
+the file or starting another capture with an unsaved preview keeps the
+original MP4 there. Use the trash button to discard it.
+
+After a crash or power loss, unsaved files may be removed on the next launch.
+At startup and every five minutes, bluesnap checks for abandoned files.
+It skips active recordings and retries files still open in a player.
 
 ## AI features
 
@@ -266,7 +298,7 @@ crates/
               and scrolling-screenshot stitcher.
   platform/   bluesnap-platform: every OS API call, behind the `Platform` trait.
               windows.rs  GDI capture, EnumWindows + DWM window bounds, topmost overlay,
-                          Win32 `.png` / `.bs` save & open dialogs
+                          Win32 image, document and recording dialogs
               macos.rs    CoreGraphics capture and window list, AppKit overlay & panels
               recording.rs, windows/audio.rs, recording_audio.m
                           pointer and shortcut state, WASAPI and macOS audio capture
@@ -278,7 +310,8 @@ crates/
               canvas_view.rs    first-class canvas view shared by the capture overlay
                                 and the multi-image Composition Editor
               capture.rs        configurable capture entry point (Standard / ForEditor / Record)
-              recording/        setup, capture loop, effects, camera, controls, FFmpeg and review
+              recording/        capture controls, effects, audio, camera and FFmpeg
+                                preview, trim, native Save As and temporary files
               editor_window.rs  Composition Editor session & `.bs` / image file loader
               scrolling.rs      scrolling capture session (dim layer, bar, stitching loop)
               toolbar.rs        reusable toolbars, style bars, and layer-order controls
@@ -297,8 +330,8 @@ Japanese and 46 Latin-script languages). The models are only compiled into non-m
 builds; with `float16` weight storage on the recognizer they add about 48 MB to the
 binary (about 36 MB compressed).
 
-The capture happens before the overlay window opens. The overlay shows the frozen
-screenshot, so the image is exactly what was on screen when the hotkey was pressed.
+The overlay displays a screenshot taken before the overlay opens. Video
+capture starts after the overlay closes and the countdown finishes.
 
 Adding Linux means implementing `Platform` in `crates/platform/src/linux.rs`
 (X11 `GetImage` + `_NET_CLIENT_LIST_STACKING`, or the XDG screenshot portal on Wayland).
@@ -347,6 +380,16 @@ re-enabling permission. If an old entry gets in the way:
 
 `cargo test --workspace` runs the editor, geometry, layout and rendering tests.
 `RUST_LOG=bluesnap=debug` logs capture and overlay timings.
+
+### Testing the recorder
+
+On Linux, install FFmpeg and ffprobe and supply a PNG at least 320 × 240
+pixels. The tests use the demo desktop and a generated camera feed. They
+exercise pause, restart, cleanup, audio mixing and MP4 and GIF export.
+
+```sh
+BLUESNAP_DEMO_SCREEN=/path/to/desktop.png cargo test -p bluesnap recording:: -- --include-ignored
+```
 
 ### Demo recordings
 

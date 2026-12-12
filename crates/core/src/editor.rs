@@ -988,6 +988,20 @@ impl Editor {
         }
     }
 
+    /// Pick this display without attaching the selection to the window under the pointer.
+    pub fn select_full_screen(&mut self) {
+        if self.drag.is_some() || !self.is_picking() {
+            return;
+        }
+        if let Workspace::Capture { doc, selection, snapped, picked, .. } = &mut self.workspace {
+            *selection = Some(doc.bounds());
+            *snapped = None;
+            *picked = None;
+            self.content_revision += 1;
+            self.touch();
+        }
+    }
+
     pub fn selection(&self) -> Option<Rect> {
         match &self.workspace {
             Workspace::Capture { selection, .. } => *selection,
@@ -3615,6 +3629,25 @@ mod tests {
         assert_eq!(e.active_rect(), Some(e.screen()));
         click(&mut e, 60.0, 60.0);
         assert_eq!(e.selection(), Some(Rect::new(50.0, 50.0, 100.0, 100.0)));
+    }
+
+    #[test]
+    fn full_screen_selects_the_display_only_while_picking() {
+        let mut e = editor();
+        e.pointer_move(Point::new(60., 60.), false);
+        assert_ne!(e.active_rect(), Some(e.screen()));
+        e.select_full_screen();
+        assert_eq!(e.selection(), Some(e.screen()));
+        assert_eq!(e.picked_window(), None);
+        assert!(e.toolbar_visible());
+        assert_eq!(e.right_click(), RightClick::Handled);
+        e.pointer_down(Point::new(60., 60.));
+        e.select_full_screen();
+        assert!(e.selection().is_none());
+        e.pointer_up(Point::new(60., 60.));
+        e.select_full_screen();
+        assert_eq!(e.picked_window(), Some(0));
+        assert_eq!(e.selection(), Some(Rect::new(50., 50., 100., 100.)));
     }
 
     #[test]
