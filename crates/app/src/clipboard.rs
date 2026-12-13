@@ -78,7 +78,7 @@ impl EditorClipboard {
                     [Element::Shape(Shape { geometry: Geometry::Text { content, .. }, .. })] => Some(content.clone()),
                     _ => None,
                 };
-                write_formats(clipboard, pixels, encoded, text)
+                write_formats(clipboard, ClipboardImage::encode(pixels)?, encoded, text)
             }
         })
     }
@@ -120,69 +120,78 @@ impl EditorClipboard {
     }
 }
 
+struct ClipboardImage {
+    png: Vec<u8>,
+    #[cfg(windows)]
+    dibv5: Vec<u8>,
+}
+
+impl ClipboardImage {
+    fn encode(pixels: Pixmap) -> Result<Self> {
+        use image::ImageEncoder;
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+
+        // We own the capture. Convert in place once and reuse the straight RGBA
+        // for both encodings, without cloning a full-resolution pixmap.
+        let (width, height) = (pixels.width(), pixels.height());
+        let rgba = pixels.take_demultiplied();
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(&mut png, CompressionType::Default, FilterType::Adaptive).write_image(
+            &rgba,
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        Ok(Self {
+            png,
+            #[cfg(windows)]
+            dibv5: encode_dibv5(width, height, &rgba),
+        })
+    }
+}
+
 #[cfg(not(windows))]
-fn write_formats(clipboard: &ClipboardContext, pixels: Pixmap, encoded: Option<Vec<u8>>, text: Option<String>) -> Result<()> {
+fn image_formats(
+    image: ClipboardImage,
+    encoded: Option<Vec<u8>>,
+    text: Option<String>,
+) -> Vec<clipboard_rs::ClipboardContent> {
     use clipboard_rs::ClipboardContent;
+
+    // Publish the encoded PNG directly. Passing an NSImage to the macOS
+    // pasteboard can expand it into a full-size bitmap TIFF.
     let png_format = if cfg!(target_os = "macos") { "public.png" } else { "image/png" };
-    let mut formats = vec![ClipboardContent::Other(png_format.into(), pixels.encode_png()?)];
+    let mut formats = vec![ClipboardContent::Other(png_format.into(), image.png)];
     if let Some(bytes) = encoded {
         formats.push(ClipboardContent::Other(ELEMENT_FORMAT.into(), bytes));
     }
     if let Some(text) = text {
         formats.push(ClipboardContent::Text(text));
     }
-    clipboard.set(formats).map_err(anyhow::Error::from_boxed)
+    formats
 }
 
-#[cfg(any(windows, test))]
-fn write_bottom_up_bgra(out: &mut Vec<u8>, pixels: &Pixmap) {
-    let bgra = bluesnap_core::render::to_bgra_straight(pixels);
-    let stride = pixels.width() as usize * 4;
-    for row in bgra.chunks_exact(stride).rev() {
-        out.extend_from_slice(row);
-    }
+#[cfg(not(windows))]
+fn write_formats(
+    clipboard: &ClipboardContext,
+    image: ClipboardImage,
+    encoded: Option<Vec<u8>>,
+    text: Option<String>,
+) -> Result<()> {
+    clipboard.set(image_formats(image, encoded, text)).map_err(anyhow::Error::from_boxed)
 }
 
-/// Encodes `pixels` as a standard 40-byte `BITMAPINFOHEADER` (`CF_DIB`) with
-/// `biCompression = BI_RGB (0)` and bottom-up 32-bit BGRA rows.
-///
-/// Using `BI_RGB` with a 40-byte header avoids the Windows `CF_DIB` bug where
-/// `BITMAPV4HEADER` + `BI_BITFIELDS` causes readers and the OS clipboard
-/// synthesizer to skip an extra 12 bytes (3 pixels), shifting the image left
-/// by 3 columns and wrapping the left edge onto the right border.
+/// Bottom-up straight BGRA with a BITMAPV5HEADER. Keep BI_RGB so readers
+/// don't skip an extra three mask words and wrap the first three columns.
 #[cfg(any(windows, test))]
-fn encode_dib(pixels: &Pixmap) -> Vec<u8> {
-    const HEADER_SIZE: u32 = 40;
-    const BI_RGB: u32 = 0;
-    let (w, h) = (pixels.width(), pixels.height());
-    let image_size = w * h * 4;
-    let mut out = Vec::with_capacity(HEADER_SIZE as usize + image_size as usize);
-    out.extend_from_slice(&HEADER_SIZE.to_le_bytes());
-    out.extend_from_slice(&(w as i32).to_le_bytes());
-    out.extend_from_slice(&(h as i32).to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
-    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
-    out.extend_from_slice(&BI_RGB.to_le_bytes());
-    out.extend_from_slice(&image_size.to_le_bytes());
-    out.extend_from_slice(&[0u8; 16]); // biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant
-    debug_assert_eq!(out.len(), HEADER_SIZE as usize);
-    write_bottom_up_bgra(&mut out, pixels);
-    out
-}
-
-/// Encodes `pixels` as a 124-byte `BITMAPV5HEADER` (`CF_DIBV5`) with
-/// `bV5Compression = BI_RGB (0)` and bottom-up 32-bit BGRA rows so alpha-aware
-/// Windows readers get straight BGRA without triggering `BI_BITFIELDS` 12-byte
-/// offset bugs in legacy consumers or Windows's `CF_DIB` synthesizer.
-#[cfg(any(windows, test))]
-fn encode_dibv5(pixels: &Pixmap) -> Vec<u8> {
+fn encode_dibv5(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     const HEADER_SIZE: u32 = 124;
     const BI_RGB: u32 = 0;
     const LCS_SRGB: u32 = 0x7352_4742;
     const LCS_GM_IMAGES: u32 = 4;
-    let (w, h) = (pixels.width(), pixels.height());
-    let image_size = w * h * 4;
-    let mut out = Vec::with_capacity(HEADER_SIZE as usize + image_size as usize);
+    let image_size = rgba.len() as u32;
+    let size = HEADER_SIZE as usize + rgba.len();
+    let mut out = Vec::with_capacity(size);
     out.extend_from_slice(&HEADER_SIZE.to_le_bytes());
     out.extend_from_slice(&(w as i32).to_le_bytes());
     out.extend_from_slice(&(h as i32).to_le_bytes());
@@ -200,20 +209,26 @@ fn encode_dibv5(pixels: &Pixmap) -> Vec<u8> {
     out.extend_from_slice(&LCS_GM_IMAGES.to_le_bytes());
     out.extend_from_slice(&[0u8; 12]); // bV5ProfileData, bV5ProfileSize, bV5Reserved
     debug_assert_eq!(out.len(), HEADER_SIZE as usize);
-    write_bottom_up_bgra(&mut out, pixels);
+    let stride = w as usize * 4;
+    out.resize(size, 0);
+    let rows = out[HEADER_SIZE as usize..].chunks_exact_mut(stride);
+    for (dst, src) in rows.zip(rgba.chunks_exact(stride).rev()) {
+        for (bgra, &[r, g, b, a]) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            *bgra = [b, g, r, a];
+        }
+    }
     out
 }
 
 #[cfg(windows)]
-pub(crate) fn write_windows_image(pixels: &Pixmap, encoded: Option<&[u8]>, text: Option<&str>) -> Result<()> {
-    use clipboard_win::{
-        formats::{CF_DIB, CF_DIBV5},
-        options::NoClear,
-        raw,
-    };
-    let png = pixels.encode_png()?;
-    let dibv5 = encode_dibv5(pixels);
-    let dib = encode_dib(pixels);
+fn write_formats(
+    _: &ClipboardContext,
+    image: ClipboardImage,
+    encoded: Option<Vec<u8>>,
+    text: Option<String>,
+) -> Result<()> {
+    use clipboard_win::{formats::CF_DIBV5, options::NoClear, raw};
+
     let png_format = clipboard_win::register_format("PNG").context("Could not register PNG clipboard format")?;
     let element_format = encoded
         .is_some()
@@ -221,21 +236,17 @@ pub(crate) fn write_windows_image(pixels: &Pixmap, encoded: Option<&[u8]>, text:
         .transpose()?;
     let _open = clipboard_win::Clipboard::new_attempts(10)?;
     raw::empty()?;
-    raw::set_without_clear(png_format.get(), &png)?;
-    raw::set_without_clear(CF_DIBV5, &dibv5)?;
-    raw::set_without_clear(CF_DIB, &dib)?;
+    raw::set_without_clear(png_format.get(), &image.png)?;
+    // Windows synthesizes CF_DIB and CF_BITMAP from CF_DIBV5 on request.
+    // Publishing a second bitmap here would cost four more bytes per pixel.
+    raw::set_without_clear(CF_DIBV5, &image.dibv5)?;
     if let (Some(fmt), Some(bytes)) = (element_format, encoded) {
-        raw::set_without_clear(fmt.get(), bytes)?;
+        raw::set_without_clear(fmt.get(), &bytes)?;
     }
     if let Some(text) = text {
-        raw::set_string_with(text, NoClear)?;
+        raw::set_string_with(&text, NoClear)?;
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn write_formats(_: &ClipboardContext, pixels: Pixmap, encoded: Option<Vec<u8>>, text: Option<String>) -> Result<()> {
-    write_windows_image(&pixels, encoded.as_deref(), text.as_deref())
 }
 
 #[cfg(test)]
@@ -243,27 +254,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_dib_and_dibv5_use_bi_rgb_and_preserve_edge_columns_without_shift() {
-        // 5x2 image: leftmost 3 cols dark (15, 16, 21), rightmost 2 cols white (255, 255, 255),
-        // with distinct top/bottom rows to verify bottom-up ordering too.
-        let mut rgba = Vec::new();
+    fn clipboard_image_preserves_transparency() {
+        let rgba = [[0, 0, 0, 0], [255, 0, 0, 128], [0, 255, 0, 64], [1, 2, 3, 255]].concat();
+        let pixels = pixmap_from_straight_rgba(2, 2, rgba.clone()).unwrap();
+        let image = ClipboardImage::encode(pixels).unwrap();
+        let decoded = image::load_from_memory_with_format(&image.png, image::ImageFormat::Png).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.into_raw(), rgba);
+        #[cfg(windows)]
+        assert_eq!(&image.dibv5[124..], &[0, 255, 0, 64, 3, 2, 1, 255, 0, 0, 0, 0, 0, 0, 255, 128]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn plain_capture_offers_only_a_compressed_png() {
+        let mut pixels = Pixmap::new(320, 180).unwrap();
+        pixels.fill(tiny_skia::Color::WHITE);
+        let formats = image_formats(ClipboardImage::encode(pixels).unwrap(), None, None);
+        let [clipboard_rs::ClipboardContent::Other(format, png)] = formats.as_slice() else {
+            panic!("Expected a single encoded image");
+        };
+        assert_eq!(format, if cfg!(target_os = "macos") { "public.png" } else { "image/png" });
+        assert!(png.len() < 320 * 180);
+        let decoded = Pixmap::decode_png(png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (320, 180));
+    }
+
+    #[test]
+    fn windows_dibv5_uses_bi_rgb_and_preserves_edge_columns_without_shift() {
+        // Distinct rows and a white right edge expose row flips and three-pixel shifts.
         let top = [[15, 16, 21, 255], [15, 16, 21, 255], [15, 16, 21, 255], [255, 255, 255, 255], [255, 255, 255, 255]];
         let bot = [[1, 2, 3, 255], [4, 5, 6, 255], [7, 8, 9, 255], [200, 210, 220, 255], [250, 251, 252, 255]];
-        for px in top.into_iter().chain(bot) {
-            rgba.extend_from_slice(&px);
-        }
-        let pixmap = pixmap_from_straight_rgba(5, 2, rgba).unwrap();
-
-        let dib = encode_dib(&pixmap);
-        assert_eq!(dib.len(), 40 + 5 * 2 * 4);
-        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
-        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0); // BI_RGB, never BI_BITFIELDS
-        // Bottom row starts right at offset 40, pixel 0 is [B, G, R, A] = [3, 2, 1, 255].
-        assert_eq!(&dib[40..44], &[3, 2, 1, 255]);
-        // Top row rightmost pixel (x=4, y=0) sits at the very end and stays pure white (no wrap from x=0..3).
-        assert_eq!(&dib[dib.len() - 4..], &[255, 255, 255, 255]);
-
-        let dibv5 = encode_dibv5(&pixmap);
+        let rgba: Vec<_> = top.into_iter().chain(bot).flatten().collect();
+        let dibv5 = encode_dibv5(5, 2, &rgba);
         assert_eq!(dibv5.len(), 124 + 5 * 2 * 4);
         assert_eq!(u32::from_le_bytes(dibv5[0..4].try_into().unwrap()), 124);
         assert_eq!(u32::from_le_bytes(dibv5[16..20].try_into().unwrap()), 0); // BI_RGB

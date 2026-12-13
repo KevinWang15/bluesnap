@@ -218,6 +218,11 @@ and use **Ctrl/Cmd+wheel** to zoom.
 | Choose again | Right-click to return to window picking. Right-click again to exit. |
 | Cancel | Click **✕** or press **Esc**. |
 
+BlueSnap copies screenshots as lossless PNGs at their original resolution.
+On Windows, it also supplies a bitmap for apps that need one. Some clipboard
+managers show the memory used by the decoded pixels, which can be much
+larger than the PNG.
+
 ### Composition Editor
 
 Click **Add to editor** to bring the screenshot and its annotations into
@@ -341,7 +346,8 @@ crates/
               scrolling.rs      scrolling capture session (dim layer, bar, stitching loop)
               toolbar.rs        reusable toolbars, style bars, and layer-order controls
               viewport.rs, gpu_image.rs  image <-> window mapping, tiled GPU atlases
-              output.rs         clipboard copy and `.png` / `.bs` save dialog
+              clipboard.rs      shared clipboard worker for captures, editor items and recordings
+              output.rs         finished captures and the `.png` / `.bs` save dialog
               settings.rs       general and AI settings windows
 packaging/          app icons (generated, source in packaging/icon), macOS Info.plist
 crates/platform/assets/fonts  Nunito (SIL Open Font License, Nunito-OFL.txt), the
