@@ -1,5 +1,84 @@
 //! Recording file types and live inputs.
 
+use crate::{CapturedWindow, DisplayInfo, Image, PixelRect, Platform, WindowRef};
+use anyhow::{Result, ensure};
+
+/// A selection can be restarted. Native capture resources belong to a single
+/// take and are only created after the selection overlay has gone away.
+#[derive(Clone)]
+pub struct Target {
+    pub display: DisplayInfo,
+    pub screen: (i32, i32),
+    pub rect: PixelRect,
+    pub window: Option<CapturedWindow>,
+    #[cfg(target_os = "macos")]
+    excluded: Vec<u32>,
+}
+
+impl Target {
+    pub fn new(display: DisplayInfo, screen: (i32, i32), rect: PixelRect, window: Option<CapturedWindow>) -> Self {
+        Self {
+            display,
+            screen,
+            rect,
+            window,
+            #[cfg(target_os = "macos")]
+            excluded: Vec::new(),
+        }
+    }
+
+    /// Resolve helper IDs on the UI thread. ScreenCaptureKit needs an explicit
+    /// exclusion list. Other platforms handle this during window placement.
+    pub fn exclude_helper(&mut self, _window: WindowRef) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        self.excluded.push(crate::macos::recording_window_id(_window)?);
+        Ok(())
+    }
+
+    pub fn open(&self, _fps: u32) -> Result<Screen<'_>> {
+        let (width, height) = (self.rect.width, self.rect.height);
+        ensure!(width > 0 && height > 0, "Empty recording area");
+        let image = Image { width: width as u32, height: height as u32, bgrx: Vec::new() };
+        Ok(Screen {
+            target: self,
+            image,
+            #[cfg(target_os = "macos")]
+            stream: crate::macos::live::Stream::open(self, &self.excluded, _fps)?,
+        })
+    }
+}
+
+pub struct Screen<'a> {
+    target: &'a Target,
+    image: Image,
+    #[cfg(target_os = "macos")]
+    stream: Option<crate::macos::live::Stream>,
+}
+
+impl Screen<'_> {
+    /// The caller can composite effects in place. The next read replaces
+    /// every pixel, even when the desktop itself hasn't changed.
+    pub fn frame(&mut self) -> Result<(&mut Image, PixelRect)> {
+        let target = self.target;
+        #[cfg(target_os = "macos")]
+        if let Some(stream) = &mut self.stream {
+            let rect = stream.read(target, &mut self.image)?;
+            return Ok((&mut self.image, rect));
+        }
+        // One-shot backends allocate their own frame. Release the previous
+        // allocation first, especially for high-resolution displays.
+        self.image.bgrx = Vec::new();
+        let platform = crate::native();
+        let (image, rect) = if let Some(window) = target.window {
+            platform.record_window(&target.display, window)?
+        } else {
+            (platform.capture_region(&target.display, target.rect)?, target.rect)
+        };
+        self.image = image;
+        Ok((&mut self.image, rect))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
     Mp4,
@@ -34,16 +113,28 @@ pub struct Input {
     pub pressed: bool,
 }
 
+/// The OS version can be checked without prompting for screen access or
+/// opening an audio device while the selection overlay is visible.
+pub fn computer_audio_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2::available!(macos = 13.0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    true
+}
+
 /// Stereo interleaved signed 16-bit PCM. Construct, poll and drop on the same
 /// worker thread (in particular, the same COM apartment on Windows).
 pub trait Audio {
     fn sample_rate(&self) -> u32;
+    /// The first call primes the input just before the recording clock starts.
+    /// The caller discards that batch, including any buffered setup audio.
     fn drain(&mut self, samples: &mut Vec<i16>) -> anyhow::Result<()>;
 }
 
 // Only check letter and number keys while a shortcut modifier is held. Neither the
 // screenshot overlay nor the recorder needs a global text/keyboard hook.
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn shortcut(
     modifiers: &[(bool, &str)],
     letters: &[u16; 26],

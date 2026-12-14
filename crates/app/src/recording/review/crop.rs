@@ -67,14 +67,14 @@ fn paint_crop(image: Bounds<Pixels>, crop: Bounds<Pixels>, moving: bool, window:
 impl Review {
     pub(super) fn crop_hint(&self) -> String {
         let (w, h) = self.clip.source.size;
-        match self.edit.crop((w, h)) {
+        match self.clip.edit.crop((w, h)) {
             Some(c) => format!("{} × {} px  ·  Drag the frame to reposition", c.width, c.height),
             None => format!("{w} × {h} px  ·  Full frame"),
         }
     }
 
     fn begin_crop(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || !self.crop.image.get().contains(&ev.position) {
+        if self.busy.is_some() || !self.crop.image.get().contains(&ev.position) {
             return;
         }
         self.move_crop(ev.position, cx);
@@ -82,7 +82,7 @@ impl Review {
 
     fn move_crop(&mut self, point: Point<Pixels>, cx: &mut Context<Self>) {
         let size = self.clip.source.size;
-        let Some(cut) = self.edit.crop(size) else { return };
+        let Some(cut) = self.clip.edit.crop(size) else { return };
         let image = self.crop.image.get();
         let frame = crop_bounds(image, size, cut);
         let (pointer, start, length, travel) = if cut.width < size.0 as i32 {
@@ -90,7 +90,7 @@ impl Review {
         } else {
             (point.y - image.top(), frame.top() - image.top(), frame.size.height, image.size.height - frame.size.height)
         };
-        if travel <= px(0.) || self.saving {
+        if travel <= px(0.) || self.busy.is_some() {
             return;
         }
         // Preserve the point grabbed inside the frame. Clicking a shaded
@@ -99,7 +99,7 @@ impl Review {
             .crop
             .grab
             .get_or_insert_with(|| f32::from(if frame.contains(&point) { pointer - start } else { length / 2. }));
-        self.edit.crop_position = ((f32::from(pointer) - *grab) / f32::from(travel)).clamp(0., 1.);
+        self.clip.edit.crop_position = ((f32::from(pointer) - *grab) / f32::from(travel)).clamp(0., 1.);
         self.message.clear();
         cx.notify();
     }
@@ -107,7 +107,7 @@ impl Review {
     pub(super) fn screen(&self, compact: bool, cx: &Context<Self>) -> Div {
         let frame = self.frame.clone();
         let size = self.clip.source.size;
-        let crop = self.edit.crop(size);
+        let crop = self.clip.edit.crop(size);
         let image_bounds = self.crop.image.clone();
         let moving = self.crop.grab.is_some();
         let view = cx.entity();
@@ -119,7 +119,7 @@ impl Review {
             .bg(rgb(SOFT))
             .when(compact, |d| d.flex_none().h(px(230.)))
             .when(!compact, |d| d.flex_1().min_h(px(185.)))
-            .when(crop.is_some() && frame.is_some() && !self.saving, |d| {
+            .when(crop.is_some() && frame.is_some() && self.busy.is_none(), |d| {
                 d.cursor(if moving { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_crop))
             })

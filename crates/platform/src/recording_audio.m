@@ -7,15 +7,20 @@
 @property(nonatomic, strong) AVAudioEngine *engine;
 @property(nonatomic, strong) SCStream *stream API_AVAILABLE(macos(13.0));
 @property(nonatomic, strong) NSMutableData *pcm;
+@property(nonatomic) BOOL recording;
+@property(nonatomic) NSUInteger capacity;
 @property(nonatomic) BOOL failed;
 @end
 
 @implementation BlueSnapAudio
 - (void)append:(AVAudioPCMBuffer *)buffer {
     @synchronized(self) {
+        // Other devices can still be asking for permission or starting up.
+        // Pre-roll has no place on the recording timeline.
+        if (!self.recording || self.failed) return;
         AVAudioFrameCount count = buffer.frameLength;
         float *const *planes = buffer.floatChannelData;
-        if (!planes || !buffer.format.channelCount || self.pcm.length + count * 4 > 4 * 192000) {
+        if (!planes || !buffer.format.channelCount || self.pcm.length + (NSUInteger)count * 4 > self.capacity) {
             self.failed = YES;
             return;
         }
@@ -58,7 +63,7 @@
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block SCDisplay *display;
     [shareable getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
-        completionHandler:^(SCShareableContent *content, NSError *error) {
+        completionHandler:^(SCShareableContent *content, NSError * __unused error) {
             display = content.displays.firstObject;
             dispatch_semaphore_signal(ready);
         }];
@@ -97,13 +102,14 @@
     if (!format.channelCount || !format.sampleRate) return NO;
     *rate = (uint32_t)format.sampleRate;
     __weak BlueSnapAudio *weak = self;
-    [input installTapOnBus:0 bufferSize:1024 format:nil block:^(AVAudioPCMBuffer *buffer, AVAudioTime *time) {
+    [input installTapOnBus:0 bufferSize:1024 format:nil block:^(AVAudioPCMBuffer *buffer, AVAudioTime * __unused time) {
         [weak append:buffer];
     }];
     return [self.engine startAndReturnError:NULL];
 }
 
 - (void)stop {
+    @synchronized(self) { self.recording = NO; }
     [self.engine stop];
     if (@available(macOS 13.0, *)) {
         [self.stream stopCaptureWithCompletionHandler:nil];
@@ -115,13 +121,19 @@
 void *bluesnap_audio_open(bool system, uint32_t *rate) {
     @autoreleasepool {
         BlueSnapAudio *audio = [BlueSnapAudio new];
-        audio.pcm = [NSMutableData data];
+        BOOL started = NO;
         if (system) {
             *rate = 48000;
             if (@available(macOS 13.0, *)) {
-                if ([audio startSystem]) return (__bridge_retained void *)audio;
+                started = [audio startSystem];
             }
-        } else if ([audio startMic:rate]) {
+        } else {
+            started = [audio startMic:rate];
+        }
+        if (started) {
+            // Four seconds of stereo i16 at the actual device rate.
+            audio.capacity = (NSUInteger)*rate * 4 * 2 * sizeof(int16_t);
+            audio.pcm = [NSMutableData dataWithCapacity:audio.capacity];
             return (__bridge_retained void *)audio;
         }
         [audio stop];
@@ -134,6 +146,8 @@ int bluesnap_audio_read(void *handle, int16_t *dst, size_t capacity) {
     @synchronized(audio) {
         NSUInteger bytes = audio.pcm.length;
         if (audio.failed || bytes > capacity * sizeof(*dst)) return -1;
+        // The engine primes every device once just before starting its clock.
+        audio.recording = YES;
         if (bytes) memcpy(dst, audio.pcm.bytes, bytes);
         audio.pcm.length = 0;
         return (int)(bytes / sizeof(*dst));

@@ -54,6 +54,12 @@ pub fn stop(cx: &mut App) -> bool {
 const SHORTCUT_BUTTON: f32 = 134.;
 const SOUND_BUTTON: f32 = 52.;
 
+// Prefer the requested side when both fit, or when the controls must float
+// inside the selection. Share the fallback with the setup hint.
+pub(super) fn above(top: bool, fits_above: bool, fits_below: bool) -> bool {
+    if fits_above == fits_below { top } else { fits_above }
+}
+
 fn bar_rect(target: &Target, top: bool, sources: usize) -> PixelRect {
     let scale = target.display.scale_factor;
     let (sw, sh) = target.screen;
@@ -62,14 +68,12 @@ fn bar_rect(target: &Target, top: bool, sources: usize) -> PixelRect {
     let width = (((222. + SHORTCUT_BUTTON + 3. + sound) * scale).round() as i32).min(sw);
     let height = (44. * scale).round() as i32;
     let gap = (12. * scale).round() as i32;
-    let above = r.y - gap - height;
-    let below = r.y + r.height + gap;
-    let y = if above >= 0 && (top || below + height > sh) {
-        above
-    } else if below + height <= sh {
-        below
-    } else if top {
-        gap
+    let upper = r.y - gap - height;
+    let lower = r.y + r.height + gap;
+    let y = if above(top, upper >= 0, lower + height <= sh) {
+        if upper >= 0 { upper } else { gap }
+    } else if lower + height <= sh {
+        lower
     } else {
         (sh - height - gap).max(0)
     };
@@ -77,7 +81,7 @@ fn bar_rect(target: &Target, top: bool, sources: usize) -> PixelRect {
     PixelRect { x, y, width, height }
 }
 
-pub(super) fn start(target: Target, mut options: Options, cx: &mut App) -> Result<()> {
+pub(super) fn start(mut target: Target, mut options: Options, cx: &mut App) -> Result<()> {
     let platform = bluesnap_platform::native();
     let display = cx
         .displays()
@@ -95,9 +99,41 @@ pub(super) fn start(target: Target, mut options: Options, cx: &mut App) -> Resul
     } else {
         None
     };
-    let bar = cx.open_window(helper(rect, true), |window, cx| {
+    // Desktop capture on Linux includes our own windows. A regular
+    // minimizable window keeps controls reachable via the task switcher
+    // when there is no safe place to pin them outside the selection.
+    #[cfg(target_os = "linux")]
+    let minimize = !bluesnap_platform::demo_mode()
+        && (bluesnap_platform::wayland()
+            || (target.window.is_none()
+                && rect.y < target.rect.y + target.rect.height
+                && rect.y + rect.height > target.rect.y));
+    #[cfg(not(target_os = "linux"))]
+    let minimize = false;
+    let controls = if minimize {
+        let width =
+            if bluesnap_platform::wayland() { if options.audio == [false; 2] { 250. } else { 320. } } else { 460. };
+        gpui::WindowOptions {
+            titlebar: Some(gpui::TitlebarOptions { title: Some("BlueSnap · Recording".into()), ..Default::default() }),
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+                Some(display.id()),
+                gpui::size(px(width), px(50.)),
+                cx,
+            ))),
+            is_minimizable: true,
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        }
+    } else {
+        helper(rect, true)
+    };
+    let bar = cx.open_window(controls, |window, cx| {
         window.on_window_should_close(cx, |_, cx| {
-            stop(cx);
+            // The native close callback already borrows the bar window.
+            // Finish after returning so the encoder can finalize its MP4.
+            cx.defer(|cx| {
+                stop(cx);
+            });
             false
         });
         cx.new(|cx: &mut Context<Controls>| {
@@ -184,10 +220,16 @@ pub(super) fn start(target: Target, mut options: Options, cx: &mut App) -> Resul
             if let Some(frame) = frame {
                 let handle = frame.update(cx, |_, w, _| bluesnap_platform::window_ref(w))??;
                 platform.place_floating_window(handle, &target.display, screen, Some(target.rect), None)?;
+                target.exclude_helper(handle)?;
                 above = Some(handle);
             }
+            if minimize {
+                bar.update(cx, |_, w, _| w.minimize_window())?;
+                return Ok(());
+            }
             let handle = bar.update(cx, |_, w, _| bluesnap_platform::window_ref(w))??;
-            platform.place_floating_window(handle, &target.display, rect, None, above)
+            platform.place_floating_window(handle, &target.display, rect, None, above)?;
+            target.exclude_helper(handle)
         })();
         if let Err(e) = setup {
             bar.update(cx, |_, w, _| w.remove_window()).ok();
@@ -378,7 +420,7 @@ impl Render for Controls {
                 let color = if muted || levels[index] <= i { 0xb7c4d5 } else { BLUE };
                 meter = meter.child(div().rounded_full().w(px(2.)).h(px(5. + i as f32 * 3.)).bg(rgb(color)));
             }
-            let compact = width < 385.;
+            let compact = width < if bluesnap_platform::wayland() { 310. } else { 385. };
             bar = bar.child(
                 button(source.mute_action(muted))
                     .w(px(if compact { 32. } else { SOUND_BUTTON }))
@@ -398,33 +440,35 @@ impl Render for Controls {
                     })),
             );
         }
-        let enabled = self.shortcuts;
-        let color = rgb(if enabled { LINK } else { INK });
-        let compact = width < 376. && self.audio != [false; 2];
-        let label = if enabled {
-            shortcut.map(|key| key.replace(" + ", "+")).unwrap_or_else(|| "Shortcuts on".to_owned())
-        } else {
-            "Shortcuts off".to_owned()
-        };
-        bar = bar.child(
-            button(if enabled { "Hide shortcuts in video" } else { "Show shortcuts in video" })
-                .w(px(if compact { 48. } else { SHORTCUT_BUTTON }))
-                .gap(px(6.))
-                .bg(rgb(if enabled { SELECTED } else { SOFT }))
-                .text_color(color)
-                .text_size(px(12.))
-                .whitespace_nowrap()
-                .when(compact || label.len() <= 14, |d| {
-                    d.child(svg().path("icons/keyboard.svg").flex_none().size(px(18.)).text_color(color))
-                })
-                .when(!compact, |d| d.child(div().truncate().child(label)))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    if s.commands.send(Command::Shortcuts(!enabled)).is_ok() {
-                        s.shortcuts = !enabled;
-                        cx.notify();
-                    }
-                })),
-        );
+        if !bluesnap_platform::wayland() {
+            let enabled = self.shortcuts;
+            let color = rgb(if enabled { LINK } else { INK });
+            let compact = width < 376. && self.audio != [false; 2];
+            let label = if enabled {
+                shortcut.map(|key| key.replace(" + ", "+")).unwrap_or_else(|| "Shortcuts on".to_owned())
+            } else {
+                "Shortcuts off".to_owned()
+            };
+            bar = bar.child(
+                button(if enabled { "Hide shortcuts in video" } else { "Show shortcuts in video" })
+                    .w(px(if compact { 48. } else { SHORTCUT_BUTTON }))
+                    .gap(px(6.))
+                    .bg(rgb(if enabled { SELECTED } else { SOFT }))
+                    .text_color(color)
+                    .text_size(px(12.))
+                    .whitespace_nowrap()
+                    .when(compact || label.len() <= 14, |d| {
+                        d.child(svg().path("icons/keyboard.svg").flex_none().size(px(18.)).text_color(color))
+                    })
+                    .when(!compact, |d| d.child(div().truncate().child(label)))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.commands.send(Command::Shortcuts(!enabled)).is_ok() {
+                            s.shortcuts = !enabled;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
         bar.child(icon("Restart", "icons/restart.svg", INK).on_click(cx.listener(|s, _, _, cx| {
             s.confirm = Some(Command::Restart);
             cx.notify();
@@ -444,16 +488,12 @@ mod tests {
     #[test]
     fn controls_use_physical_pixels_and_do_not_reduce_fullscreen_capture() {
         let rect = PixelRect { x: 0, y: 0, width: 2560, height: 1440 };
-        let mut target = Target {
-            display: DisplayInfo {
-                id: 1,
-                scale_factor: 2.,
-                bounds: NativeRect { x: -1280., y: 0., width: 1280., height: 720. },
-            },
-            screen: (2560, 1440),
+        let mut target = Target::new(
+            DisplayInfo::new(1, NativeRect { x: -1280., y: 0., width: 1280., height: 720. }, 2.),
+            (2560, 1440),
             rect,
-            window: None,
-        };
+            None,
+        );
         let bar = bar_rect(&target, false, 0);
         assert_eq!(bar.width, 718);
         assert_eq!(bar_rect(&target, false, 1).width, 800);

@@ -830,9 +830,12 @@ name = "bluesnap-platform"
 version = "0.5.1"
 dependencies = [
  "anyhow",
+ "ashpd",
  "bluesnap-core",
  "bluesnap-ocr",
  "cc",
+ "dlib",
+ "futures-lite",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -842,9 +845,11 @@ dependencies = [
  "objc2-vision",
  "png 0.18.1",
  "raw-window-handle",
+ "rustix",
  "tray-icon",
  "windows 0.62.2",
  "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]

@@ -176,6 +176,7 @@ pub fn exit_if_idle(cx: &mut App) {
     }
     if !state.editors.is_empty()
         || state.hidden_editor.is_some()
+        || state.selecting_source
         || state.overlay.is_some()
         || state.scrolling.is_some()
         || state.ai_window.is_some()

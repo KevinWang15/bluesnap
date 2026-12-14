@@ -5,11 +5,36 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use bluesnap_platform::{Platform, WindowRef, recording::Format};
-use gpui::{App, AsyncApp};
+use gpui::AsyncApp;
 
 use super::media::{self, Edit, Source};
 use super::scratch::Scratch;
 use crate::clipboard::EditorClipboard;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ClipAction {
+    Play,
+    Copy,
+    Save,
+}
+
+impl ClipAction {
+    pub fn progress(self) -> &'static str {
+        match self {
+            Self::Play => "Preparing preview…",
+            Self::Copy => "Copying…",
+            Self::Save => "Saving…",
+        }
+    }
+}
+
+// Only the most recent render is cached. The existing scratch registry
+// removes it on close, or after a crash if the player still has it open.
+struct Rendered {
+    edit: Edit,
+    path: PathBuf,
+    work: Option<Scratch>,
+}
 
 struct Draft {
     name: String,
@@ -19,6 +44,8 @@ struct Draft {
 
 pub(super) struct Clip {
     pub source: Source,
+    pub edit: Edit,
+    rendered: Option<Box<Rendered>>,
     pub folder: PathBuf,
     pub audio: bool,
     pub warning: Option<String>,
@@ -36,7 +63,8 @@ impl Clip {
         source.path = work.finish_take(&source.path)?;
         let name = chrono::Local::now().format("Recording %Y-%m-%d %H-%M-%S").to_string();
         let draft = Draft { name, work, saved: false };
-        Ok(Self { source, folder, audio, warning, draft: Some(Box::new(draft)) })
+        let edit = Edit::new(source.duration);
+        Ok(Self { source, edit, rendered: None, folder, audio, warning, draft: Some(Box::new(draft)) })
     }
 
     pub fn original(&self) -> Edit {
@@ -55,6 +83,8 @@ impl Clip {
     pub fn transfer(&mut self) -> Self {
         Self {
             source: self.source.clone(),
+            edit: self.edit,
+            rendered: self.rendered.take(),
             folder: self.folder.clone(),
             audio: self.audio,
             warning: self.warning.clone(),
@@ -66,10 +96,64 @@ impl Clip {
         self.draft = None;
     }
 
-    /// Clipboard references must outlive the window.
-    pub fn copy_original(&mut self, cx: &mut App) -> impl Future<Output = Result<()>> + use<> {
-        self.keep_original();
-        cx.default_global::<EditorClipboard>().copy_file(self.source.path.clone())
+    pub fn edited(&self) -> bool {
+        self.edit.effective(&self.source, Format::Mp4) != self.original()
+    }
+
+    /// Play and Copy use exactly the same cuts, crop and audio as MP4 export.
+    /// Never fall back to the unedited file if rendering an edit fails.
+    pub(super) fn prepare(&mut self, copy: bool) -> Result<PathBuf> {
+        if !self.edited() {
+            if copy {
+                self.keep_original();
+            }
+            return Ok(self.source.path.clone());
+        }
+        let edit = self.edit.effective(&self.source, Format::Mp4);
+        if !self.rendered.as_ref().is_some_and(|r| r.edit == edit && r.path.is_file()) {
+            let work = Scratch::new(&self.folder)?;
+            let path = media::render_mp4(&self.source, edit, &work)?;
+            self.rendered = Some(Box::new(Rendered { edit, path, work: Some(work) }));
+        }
+        let original = self
+            .name()
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.source.path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+        let rendered = self.rendered.as_mut().unwrap();
+        if copy && rendered.work.is_some() {
+            // The clipboard needs a durable file. Never publish the uncropped source.
+            rendered.path = publish(&rendered.path, &self.folder, &format!("{original} - edited"))?;
+            rendered.work = None;
+        }
+        Ok(rendered.path.clone())
+    }
+
+    pub async fn perform(
+        &mut self,
+        action: ClipAction,
+        owner: Option<WindowRef>,
+        cx: &mut AsyncApp,
+    ) -> Result<Option<PathBuf>> {
+        if action == ClipAction::Save {
+            return self.save_as(owner, cx).await;
+        }
+        let mut clip = self.transfer();
+        let (clip, result) = cx
+            .background_executor()
+            .spawn(async move {
+                let result = clip.prepare(action == ClipAction::Copy);
+                (clip, result)
+            })
+            .await;
+        *self = clip;
+        let path = result?;
+        if action == ClipAction::Play {
+            cx.update(|cx| cx.open_with_system(&path));
+            return Ok(None);
+        }
+        cx.update(|cx| cx.default_global::<EditorClipboard>().copy_file(path.clone())).await?;
+        self.mark_saved();
+        Ok(Some(path))
     }
 
     pub fn keep_original(&mut self) {
@@ -86,11 +170,18 @@ impl Clip {
 
     /// The editor keeps the original for additional exports. The corner
     /// preview switches to the file the user just saved.
-    pub fn show_saved(&mut self, path: PathBuf, edit: Edit) {
-        if Format::from_path(&path) == Some(Format::Gif) {
-            self.audio = false;
-            self.source.fps = edit.gif_fps.min(self.source.fps);
+    pub fn show_saved(&mut self, path: PathBuf) {
+        let edit = self.edit;
+        let gif = Format::from_path(&path) == Some(Format::Gif);
+        self.audio &= !gif && edit.volume != 0;
+        let rate = if gif { edit.gif_fps } else { edit.mp4_fps };
+        if rate != 0 {
+            self.source.fps = rate.min(self.source.fps);
         }
+        self.source.duration = edit.end - edit.start;
+        self.source.size = edit.output_size(self.source.size);
+        self.edit = self.original();
+        self.rendered = None;
         if let Some(folder) = path.parent() {
             self.folder = folder.to_owned();
         }
@@ -98,12 +189,7 @@ impl Clip {
         self.draft = None;
     }
 
-    pub async fn save_as(
-        &mut self,
-        edit: Edit,
-        owner: Option<WindowRef>,
-        cx: &mut AsyncApp,
-    ) -> Result<Option<PathBuf>> {
+    async fn save_as(&mut self, owner: Option<WindowRef>, cx: &mut AsyncApp) -> Result<Option<PathBuf>> {
         let folder = &self.folder;
         let stem = self.name().map(str::to_owned).unwrap_or_else(|| {
             let stem = self.source.path.file_stem().unwrap_or_default().to_string_lossy();
@@ -123,6 +209,7 @@ impl Clip {
         };
         let Some((path, format)) = choice else { return Ok(None) };
         let source = self.source.clone();
+        let edit = self.edit;
         let saved =
             cx.background_executor().spawn(async move { media::save_copy(&source, edit, format, &path) }).await?;
         self.mark_saved();
@@ -254,7 +341,14 @@ mod tests {
         let mut editor = preview.transfer();
         drop(preview);
         assert_eq!(fs::read(&path)?, b"clip");
+        editor.edit.start = 0.2;
+        editor.edit.end = 0.8;
+        editor.edit.aspect = media::Aspect::Square;
+        editor.edit.crop_position = 0.25;
+        editor.edit.quality = media::Quality::Balanced;
         let mut preview = editor.transfer();
+        assert!(preview.edit == editor.edit);
+        assert!(preview.edited());
         drop(editor);
         assert!(preview.unsaved());
         assert_eq!(preview.source.path, path);
@@ -268,6 +362,27 @@ mod tests {
     }
 
     #[test]
+    fn saved_edit_becomes_the_previews_new_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("pending.mp4");
+        fs::write(&src, b"clip")?;
+        let mut clip = draft(dir.path(), "take", src)?;
+        clip.audio = true;
+        clip.edit.start = 0.25;
+        clip.edit.end = 0.75;
+        clip.edit.aspect = media::Aspect::Square;
+        clip.edit.volume = 0;
+        clip.edit.max_height = 720;
+        clip.edit.mp4_fps = 30;
+        clip.show_saved(dir.path().join("result.mp4"));
+        assert_eq!(clip.source.size, (720, 720));
+        assert_eq!(clip.source.duration, 0.5);
+        assert_eq!(clip.source.fps, 30);
+        assert!(!clip.edited() && !clip.unsaved() && !clip.audio);
+        Ok(())
+    }
+
+    #[test]
     fn preview_of_saved_gif_uses_its_own_timing_and_releases_the_mp4() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let src = dir.path().join("pending.mp4");
@@ -276,7 +391,7 @@ mod tests {
         clip.audio = true;
         let gif = dir.path().join("loop.gif");
         fs::write(&gif, b"gif")?;
-        clip.show_saved(gif.clone(), clip.original());
+        clip.show_saved(gif.clone());
         assert!(!clip.audio && !clip.unsaved());
         assert_eq!(clip.source.fps, 15);
         assert_eq!(clip.source.path, gif);

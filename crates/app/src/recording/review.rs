@@ -14,7 +14,7 @@ mod crop;
 mod timeline;
 
 use super::media::{Aspect, Edit, Quality};
-use super::save::Clip;
+use super::save::{Clip, ClipAction};
 use super::widgets::{self, action, icon};
 use super::{busy, preview};
 use crate::theme::{BLUE, INK, LINE, MUTED};
@@ -25,14 +25,14 @@ use timeline::Timeline;
 struct Review {
     focus: FocusHandle,
     clip: Clip,
+    title: String,
     timeline: Timeline,
-    edit: Edit,
     frame: Option<Arc<RenderImage>>,
     seek: Option<Task<()>>,
     preview_at: f64,
     crop: CropOverlay,
     message: String,
-    saving: bool,
+    busy: Option<ClipAction>,
 }
 
 pub(super) fn open(clip: Clip, cx: &mut App) {
@@ -79,30 +79,34 @@ impl Review {
         window.on_window_should_close(cx, move |_, cx| view.update(cx, |s, cx| s.prepare_close(cx)).unwrap_or(true));
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let edit = clip.original();
+        let title = clip
+            .name()
+            .map(str::to_owned)
+            .unwrap_or_else(|| clip.source.path.file_name().unwrap().to_string_lossy().into_owned());
+        let start = clip.edit.start;
         let message = clip.warning.clone().unwrap_or_default();
         let mut view = Self {
             focus,
             clip,
+            title,
             timeline: Timeline::default(),
-            edit,
             frame: None,
             seek: None,
             preview_at: 0.,
             crop: CropOverlay::default(),
             message,
-            saving: false,
+            busy: None,
         };
-        view.preview(0., window, cx);
+        view.preview(start, window, cx);
         view.load_timeline(cx);
         view
     }
 
     fn reset(&mut self, w: &Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.busy.is_some() {
             return;
         }
-        self.edit = self.clip.original();
+        self.clip.edit = self.clip.original();
         self.timeline.clear_selection();
         self.crop.release();
         self.message = self.clip.warning.clone().unwrap_or_default();
@@ -132,7 +136,7 @@ impl Review {
     }
 
     fn prepare_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.saving {
+        if self.busy.is_some() {
             return false;
         }
         if self.clip.unsaved() {
@@ -148,48 +152,31 @@ impl Review {
         true
     }
 
-    fn copy(&mut self, cx: &mut Context<Self>) {
-        if self.saving {
+    fn run(&mut self, action: ClipAction, window: &Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
             return;
         }
-        let task = self.clip.copy_original(cx);
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |s, cx| {
-                s.message = match result {
-                    Ok(()) => "Copied original file".into(),
-                    Err(e) => format!("Copy failed. {e:#}"),
-                };
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn save(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.saving {
-            return;
-        }
-        if self.edit.start >= self.edit.end {
+        if self.clip.edit.start >= self.clip.edit.end {
             self.message = "Choose a longer trim range".into();
             return cx.notify();
         }
-        self.saving = true;
-        self.message.clear();
+        self.busy = Some(action);
+        self.message = action.progress().into();
         let owner = bluesnap_platform::window_ref(window).ok();
         let mut clip = self.clip.transfer();
-        let edit = self.edit;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = clip.save_as(edit, owner, cx).await;
+            let result = clip.perform(action, owner, cx).await;
             this.update(cx, |s, cx| {
-                s.saving = false;
+                s.busy = None;
                 s.clip = clip;
                 s.message = match result {
+                    Ok(Some(_)) if action == ClipAction::Copy => {
+                        if s.clip.edited() { "Copied edited MP4" } else { "Copied recording" }.into()
+                    }
                     Ok(Some(path)) => format!("Saved {}", path.file_name().unwrap().to_string_lossy()),
                     Ok(None) => String::new(),
-                    Err(e) => format!("Save failed. {e:#}"),
+                    Err(e) => format!("Recording error. {e:#}"),
                 };
                 cx.notify();
             })
@@ -235,10 +222,13 @@ fn choices<T: Copy + PartialEq + 'static>(
     cx: &Context<Review>,
 ) -> Div {
     widgets::choices(title, value, items, cx, move |s, v, _, cx| {
-        if s.saving {
+        if s.busy.is_some() {
             return;
         }
-        change(&mut s.edit, v);
+        change(&mut s.clip.edit, v);
+        if s.clip.edit.max_height >= s.clip.edit.cropped_size(s.clip.source.size).1 {
+            s.clip.edit.max_height = 0;
+        }
         s.message.clear();
         cx.notify();
     })
@@ -246,7 +236,10 @@ fn choices<T: Copy + PartialEq + 'static>(
 
 impl Review {
     fn settings(&self, short: bool, cx: &Context<Self>) -> Div {
-        let e = self.edit;
+        let e = self.clip.edit;
+        let height = e.cropped_size(self.clip.source.size).1;
+        let mut limits = vec![(0, "Original")];
+        limits.extend([(1440, "1440p"), (1080, "1080p"), (720, "720p")].into_iter().filter(|(cap, _)| *cap < height));
         let section = || div().flex().flex_col().gap(px(if short { 5. } else { 9. })).flex_none();
         div()
             .flex()
@@ -300,13 +293,9 @@ impl Review {
                         Quality::Balanced => "A smaller file for sharing everyday recordings.",
                         Quality::Compact => "Smallest file. Fine details may look softer.",
                     }))
-                    .child(choices(
-                        "Max height",
-                        e.max_height,
-                        &[(0, "Original"), (1440, "1440p"), (1080, "1080p"), (720, "720p")],
-                        |e, v| e.max_height = v,
-                        cx,
-                    ))
+                    .when(limits.len() > 1, |d| {
+                        d.child(choices("Max height", e.max_height, &limits, |e, v| e.max_height = v, cx))
+                    })
                     .child(choices(
                         "MP4 frame rate",
                         e.mp4_fps,
@@ -325,13 +314,7 @@ impl Review {
     }
 
     fn header(&self, compact: bool, short: bool, cx: &Context<Self>) -> Div {
-        let file = self.clip.name().map(str::to_owned).unwrap_or_else(|| {
-            if self.saving {
-                "Recording".into()
-            } else {
-                self.clip.source.path.file_name().unwrap().to_string_lossy().into_owned()
-            }
-        });
+        let edited = self.clip.edited();
         let tool =
             |name, path| action(name, false).w(px(34.)).px(px(0.)).tooltip(tooltip(name)).child(icon(path, 17., INK));
         div()
@@ -359,28 +342,34 @@ impl Review {
                     .flex()
                     .flex_col()
                     .child(heading("Trim & Edit"))
-                    .child(div().truncate().text_size(px(12.)).text_color(rgb(MUTED)).child(file)),
+                    .child(div().truncate().text_size(px(12.)).text_color(rgb(MUTED)).child(self.title.clone())),
             )
-            .when(self.clip.name().is_none() && !self.saving, |d| {
+            .when(self.clip.name().is_none() && self.busy.is_none(), |d| {
                 d.child(
                     tool("Show in folder", "icons/folder.svg")
                         .on_click(cx.listener(|s, _, _, cx| cx.reveal_path(&s.clip.source.path))),
                 )
             })
-            .child(tool("Copy original file", "icons/copy.svg").on_click(cx.listener(|s, _, _, cx| s.copy(cx))))
+            .child(
+                tool(if edited { "Copy edited MP4" } else { "Copy recording" }, "icons/copy.svg")
+                    .when(self.busy.is_some(), |b| b.opacity(0.5))
+                    .on_click(cx.listener(|s, _, w, cx| s.run(ClipAction::Copy, w, cx))),
+            )
             .child(
                 action("play", false)
                     .child(icon("icons/play.svg", 16., BLUE))
                     .text_color(rgb(0x1165cd))
-                    .tooltip(tooltip("Play original in the system player  ·  Space"))
-                    .child(if compact { "Play" } else { "Play original" })
-                    .on_click(cx.listener(|s, _, _, cx| cx.open_with_system(&s.clip.source.path))),
+                    .tooltip(tooltip("Play in the system player  ·  Space"))
+                    .child(if edited && !compact { "Play edit" } else { "Play" })
+                    .when(!compact, |b| b.min_w(px(112.)))
+                    .when(self.busy.is_some(), |b| b.opacity(0.5))
+                    .on_click(cx.listener(|s, _, w, cx| s.run(ClipAction::Play, w, cx))),
             )
     }
 
     fn footer(&self, short: bool, cx: &Context<Self>) -> Div {
         let back = if self.clip.unsaved() { "Back" } else { "Done" };
-        let changed = self.edit != self.clip.original();
+        let changed = self.busy.is_none() && self.clip.edit != self.clip.original();
         div()
             .flex()
             .flex_none()
@@ -414,19 +403,20 @@ impl Review {
                     .text_color(rgb(MUTED))
                     .child(self.message.clone()),
             )
-            .child(action("back", false).child(back).when(self.saving, |b| b.opacity(0.5)).on_click(cx.listener(
-                |s, _, w, cx| {
+            .child(action("back", false).child(back).when(self.busy.is_some(), |b| b.opacity(0.5)).on_click(
+                cx.listener(|s, _, w, cx| {
                     if s.prepare_close(cx) {
                         w.remove_window()
                     }
-                },
-            )))
+                }),
+            ))
             .child(
                 action("save", true)
                     .min_w(px(96.))
+                    .when(self.busy.is_some(), |b| b.opacity(0.65))
                     .child(icon("icons/save.svg", 16., 0xffffff))
-                    .child(if self.saving { "Saving…" } else { "Save…" })
-                    .on_click(cx.listener(|s, _, w, cx| s.save(w, cx))),
+                    .child(if self.busy == Some(ClipAction::Save) { "Saving…" } else { "Save…" })
+                    .on_click(cx.listener(|s, _, w, cx| s.run(ClipAction::Save, w, cx))),
             )
     }
 }
@@ -464,12 +454,14 @@ impl Render for Review {
             .text_color(rgb(INK))
             .text_size(px(13.))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| match e.keystroke.key.as_str() {
-                "escape" if s.prepare_close(cx) => w.remove_window(),
-                "enter" => s.save(w, cx),
-                "s" if e.keystroke.modifiers.secondary(cx) => s.save(w, cx),
-                "space" => cx.open_with_system(&s.clip.source.path),
                 "left" => s.nudge(-1., w, cx),
                 "right" => s.nudge(1., w, cx),
+                _ if e.is_held => {}
+                "escape" if s.prepare_close(cx) => w.remove_window(),
+                "enter" => s.run(ClipAction::Save, w, cx),
+                "s" if e.keystroke.modifiers.secondary(cx) => s.run(ClipAction::Save, w, cx),
+                "c" if e.keystroke.modifiers.secondary(cx) => s.run(ClipAction::Copy, w, cx),
+                "space" => s.run(ClipAction::Play, w, cx),
                 _ => {}
             }))
             .child(self.header(compact, short, cx))

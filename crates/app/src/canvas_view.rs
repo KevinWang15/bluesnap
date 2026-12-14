@@ -539,6 +539,17 @@ impl CanvasView {
         match &mut self.surface {
             Surface::Capture { .. } => {
                 self.viewport = native;
+                // A shared Wayland window can be larger than the local
+                // output. Fit the picker, retaining native pixels for export.
+                if bluesnap_platform::wayland() {
+                    let screen = self.editor.screen();
+                    let win_h = f32::from(window.viewport_size().height);
+                    let zoom = native.zoom.min(win_w / screen.w).min(win_h / screen.h).max(0.01);
+                    self.viewport = Viewport {
+                        zoom,
+                        origin: point(px((win_w - screen.w * zoom) / 2.), px((win_h - screen.h * zoom) / 2.)),
+                    };
+                }
             }
             Surface::Editor { pan, zoom_override, .. } => {
                 self.top_bar = editor_top_bar.unwrap_or(0.0);
@@ -737,8 +748,10 @@ impl CanvasView {
     }
 
     pub fn finish(&mut self, how: Finish, window: &mut Window, cx: &mut Context<Self>) {
+        // Screenshot completion gestures (including double-click) must never
+        // start a take. Only the explicit recording controls call start_recording.
         if self.recording.is_some() && how != Finish::Cancel {
-            return self.start_recording(window, cx);
+            return;
         }
         // In the Composition Editor, `Save` keeps the session open so the user
         // can save a `.bs` project and continue editing or click `Tick` to copy.
@@ -888,14 +901,14 @@ impl CanvasView {
         let screen = self.editor.screen();
         let region = region.round();
         let picked = self.editor.picked_window().and_then(|i| windows.get(i)).copied();
-        let target = crate::recording::Target {
-            display: display.clone(),
-            screen: (screen.w as i32, screen.h as i32),
-            rect: picked.map(|w| w.bounds).unwrap_or(bluesnap_platform::PixelRect {
+        let target = crate::recording::Target::new(
+            display.clone(),
+            (screen.w as i32, screen.h as i32),
+            picked.map(|w| w.bounds).unwrap_or(bluesnap_platform::PixelRect {
                 x: region.x as i32, y: region.y as i32, width: region.w as i32, height: region.h as i32,
             }),
-            window: picked,
-        };
+            picked,
+        );
         if !setup.start(target, cx) {
             return;
         }
@@ -1090,8 +1103,7 @@ impl CanvasView {
             let bar = toolbar_at;
             items.push(("recording-bar".into(), (bar.x, bar.y, bar.w, bar.h)));
         } else if visible {
-            let slots = toolbar::toolbar_slots(self.toolbar_groups(), 0.0);
-            items.extend(toolbar::row_items(&slots, 32.0, (toolbar_at.x, toolbar_at.y)));
+            items.extend(toolbar::toolbar_items(self.toolbar_groups(), toolbar_at));
         }
         let layer_ops = self.layer_ops();
         if let (true, Some(at)) = (visible && self.recording.is_none(), style_at) {
@@ -1931,14 +1943,21 @@ impl CanvasView {
         if self.is_capture() {
             let sel = self.editor.selection().unwrap_or_default();
             let screen = self.viewport.to_window_rect(self.editor.screen());
-            place_panels(
-                self.viewport.to_window_rect(sel),
-                screen,
-                toolbar::panel_size(groups, 0.0),
-                style,
-                toolbar::tallest_style_bar(),
-                PANEL_GAP,
-            )
+            let area = self.viewport.to_window_rect(sel);
+            let size = toolbar::toolbar_size(groups, screen.w);
+            let mut panels = place_panels(area, screen, size, style, toolbar::tallest_style_bar(), PANEL_GAP);
+            if size.1 > toolbar::panel_size(groups, 0.).1 {
+                // A wrapped toolbar has room to center on a portrait selection.
+                let center = |w: f32| {
+                    let inset = PANEL_GAP.min(((screen.w - w) / 2.).max(0.));
+                    (area.center().x - w / 2.).min(screen.right() - w - inset).max(screen.x + inset).round()
+                };
+                panels.toolbar.x = center(size.0);
+                if let Some(style) = &mut panels.style_bar {
+                    style.x = center(style.w);
+                }
+            }
+            panels
         } else {
             let (tw, th) = toolbar::panel_size(groups, 0.0);
             let width = f32::from(window.viewport_size().width);
@@ -2109,11 +2128,11 @@ impl Render for CanvasView {
                         .py(px(7.))
                         .child(div().text_color(rgb(theme::LINK)).font_weight(gpui::FontWeight::SEMIBOLD).child(hint))
                         .child(div().h(px(16.)).w(px(1.)).mx(px(3.)).bg(rgb(theme::LINE)))
-                        .child("Click a window or drag an area")
+                        .child(if bluesnap_platform::wayland() { "Drag an area" } else { "Click a window or drag an area" })
                         .child(div().h(px(16.)).w(px(1.)).mx(px(3.)).bg(rgb(theme::LINE)))
                         .child(div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(rgb(theme::SELECTED))
                             .text_color(rgb(theme::LINK)).font_weight(gpui::FontWeight::SEMIBOLD).child("F"))
-                        .child("Full screen"),
+                        .child(if bluesnap_platform::wayland() { "Entire source" } else { "Full screen" }),
                 ),
             ));
         }
@@ -2161,7 +2180,7 @@ impl Render for CanvasView {
             let layer_ops = self.layer_ops();
             root = root.child(overlay(
                 OverlayLayer::Toolbar,
-                toolbar::toolbar(self, groups, toolbar_mode, toolbar_at.x, toolbar_at.y, cx),
+                toolbar::toolbar(self, groups, toolbar_mode, toolbar_at, cx),
             ));
             if let (Some((tool, style)), Some(at)) = (self.editor.current_style(), style_at) {
                 root = root.child(overlay(

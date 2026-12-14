@@ -195,18 +195,20 @@ fn record_take(
         }
     }
     status(Status::Starting);
-    let camera = (options.camera != CameraShape::Off).then(|| Camera::open(*options, size)).transpose()?;
+    let mut camera = (options.camera != CameraShape::Off).then(|| Camera::open(*options, size)).transpose()?;
     let mut audio = Vec::new();
     for source in AudioSource::ALL {
         if options.audio[source as usize] {
             audio.push(Sound::open(source, dir).with_context(|| format!("Cannot record {}", source.label()))?);
         }
     }
+    let mut screen = target.open(CAPTURE_FPS)?;
     let mut encoder = media::encoder(CAPTURE_FPS, size, &source)?;
     let mut clock = Clock::default();
     let mut effects = Effects::default();
     let mut shortcut = None;
     let mut written: u64 = 0;
+    let mut captured: u64 = 0;
     let mut warning = None;
     let mut next_status = Instant::now();
     let mut levels = [0; 2];
@@ -291,24 +293,19 @@ fn record_take(
             Err(RecvTimeoutError::Timeout) if !running || !wait.is_zero() => continue,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        let capture = (|| -> Result<_> {
-            let (mut frame, rect) = if let Some(window) = target.window {
-                platform.record_window(&target.display, window)?
-            } else {
-                (platform.capture_region(&target.display, target.rect)?, target.rect)
-            };
+        let capture = screen.frame().and_then(|(frame, rect)| {
             ensure!(
                 (frame.width, frame.height) == size && frame.bgrx.len() == size.0 as usize * size.1 as usize * 4,
                 "The recorded area changed size"
             );
             let input = platform.recording_input(&target.display);
-            effects.draw(&mut frame, rect, input, *options, elapsed.as_secs_f64());
-            if let Some(ref camera) = camera {
-                camera.draw(&mut frame, *options)?;
+            effects.draw(frame, rect, input, *options, elapsed.as_secs_f64());
+            if let Some(camera) = &mut camera {
+                camera.draw(frame, *options)?;
             }
-            effects.shortcut(&mut frame, shortcut.take(), *options, elapsed.as_secs_f64(), fonts);
+            effects.shortcut(frame, shortcut.take(), *options, elapsed.as_secs_f64(), fonts);
             Ok(frame)
-        })();
+        });
         let frame = match capture {
             Ok(frame) => frame,
             Err(e) if written > 0 => {
@@ -319,6 +316,7 @@ fn record_take(
         };
         // FFmpeg's raw pipe has a fixed time base. Repeat missed slots, but
         // never queue a backlog of full-resolution frames in memory.
+        captured += 1;
         let due = frames(elapsed, CAPTURE_FPS) + 1;
         // A sustained slowdown needs timestamp correction below. Feeding
         // four duplicate 4K frames per capture would compound the slowdown.
@@ -331,15 +329,18 @@ fn record_take(
             written += 1;
         }
     }
+    let elapsed = clock.elapsed(Instant::now());
+    drop(screen);
     drop(camera);
     if written == 0 {
         return Ok(Take::Cancelled);
     }
     status(Status::Saving);
+    log::debug!("Collected {captured} frames in {elapsed:.2?} of active recording, repeated {}", written - captured);
     let encoded = written as f64 / CAPTURE_FPS as f64;
     // If a sustained overload prevented the encoder from catching up, scale
     // the timestamps during remux instead of truncating the end of the audio.
-    let duration = clock.elapsed(Instant::now()).as_secs_f64().max(encoded);
+    let duration = elapsed.as_secs_f64().max(encoded);
     let duration = if duration - encoded > 0.1 { duration } else { encoded };
     let tracks = audio.into_iter().map(|a| a.finish(duration)).collect::<Result<Vec<_>>>()?;
     encoder.finish()?;
@@ -426,13 +427,13 @@ mod tests {
     fn demo_recording_session() -> Result<()> {
         use std::sync::mpsc;
         let capture = bluesnap_platform::native().capture_display_under_cursor()?;
-        let target = Target {
-            screen: (capture.image.width as i32, capture.image.height as i32),
+        let target = Target::new(
+            capture.display,
+            (capture.image.width as i32, capture.image.height as i32),
             // The 24% camera overlay also has an odd edge (53 px).
-            rect: bluesnap_platform::PixelRect { x: 8, y: 4, width: 305, height: 223 },
-            display: capture.display,
-            window: None,
-        };
+            bluesnap_platform::PixelRect { x: 8, y: 4, width: 305, height: 223 },
+            None,
+        );
         let mut options = Options { countdown: 0, camera: CameraShape::Circle, ..Options::default() };
         let fonts = Arc::new(Fonts::empty());
         let dir = tempfile::tempdir()?;

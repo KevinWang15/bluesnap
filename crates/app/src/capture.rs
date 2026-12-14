@@ -40,7 +40,9 @@ pub struct CapturedSlice {
 /// The capture shortcut stops a recording, finishes a scrolling capture or
 /// starts a new screenshot.
 pub fn start_capture(cx: &mut App) {
-    if crate::recording::stop(cx) { return }
+    if crate::recording::stop(cx) {
+        return;
+    }
     if let Some(session) = cx.global_mut::<AppState>().scrolling.take() {
         session.update(cx, |s, cx| s.finish(Finish::Copy, cx)).ok();
         return;
@@ -50,16 +52,21 @@ pub fn start_capture(cx: &mut App) {
 
 /// Opens the capture picker in the requested mode.
 pub fn start_with_mode(mode: CaptureMode, cx: &mut App) {
-    if crate::recording::busy(cx) || cx.global::<AppState>().overlay.is_some() || cx.global::<AppState>().scrolling.is_some() {
+    if crate::recording::busy(cx)
+        || cx.global::<AppState>().selecting_source
+        || cx.global::<AppState>().overlay.is_some()
+        || cx.global::<AppState>().scrolling.is_some()
+    {
         log::debug!("capture ignored: an overlay is already open");
         if mode == CaptureMode::ForEditor {
             crate::editor_window::restore_if_hidden(cx);
         }
         return;
     }
+    cx.global_mut::<AppState>().selecting_source = true;
     let toast = crate::toast::dismiss_startup(cx);
     let preview = crate::recording::dismiss_preview(cx);
-    if toast || preview {
+    if toast || preview || cfg!(target_os = "linux") {
         // Give the OS time to unmap floating windows before capturing pixels.
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_millis(40)).await;
@@ -72,13 +79,36 @@ pub fn start_with_mode(mode: CaptureMode, cx: &mut App) {
 }
 
 fn launch_overlay(mode: CaptureMode, cx: &mut App) {
-    if cx.global::<AppState>().overlay.is_some() || crate::recording::busy(cx) {
-        return;
+    let started = Instant::now();
+    if bluesnap_platform::wayland() {
+        cx.spawn(async move |cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { bluesnap_platform::native().capture_display_under_cursor() })
+                .await;
+            cx.update(|cx| present(result, mode, started, cx));
+        })
+        .detach();
+    } else {
+        present(bluesnap_platform::native().capture_display_under_cursor(), mode, started, cx);
     }
-    if let Err(e) = open_overlay(mode, cx) {
+}
+
+fn present(result: anyhow::Result<bluesnap_platform::Capture>, mode: CaptureMode, started: Instant, cx: &mut App) {
+    cx.global_mut::<AppState>().selecting_source = false;
+    if let Err(e) = result.and_then(|capture| open_overlay(mode, capture, started, cx)) {
+        #[cfg(target_os = "linux")]
+        crate::launcher::restore_if_idle(cx);
+        #[cfg(target_os = "linux")]
+        if bluesnap_platform::portal_cancelled(&e) {
+            if mode == CaptureMode::ForEditor {
+                crate::editor_window::restore_if_hidden(cx);
+            }
+            return;
+        }
         log::error!("capture failed: {e:#}");
-        if mode == CaptureMode::Record {
-            crate::show_error(format!("Cannot select a recording area. {e:#}"), cx);
+        if mode == CaptureMode::Record || cfg!(target_os = "linux") {
+            crate::show_error(format!("Cannot start capture. {e:#}"), cx);
         }
         if mode == CaptureMode::ForEditor {
             crate::editor_window::restore_if_hidden(cx);
@@ -86,13 +116,26 @@ fn launch_overlay(mode: CaptureMode, cx: &mut App) {
     }
 }
 
-fn open_overlay(mode: CaptureMode, cx: &mut App) -> anyhow::Result<()> {
-    let started = Instant::now();
+fn open_overlay(
+    mode: CaptureMode,
+    mut capture: bluesnap_platform::Capture,
+    started: Instant,
+    cx: &mut App,
+) -> anyhow::Result<()> {
     let mut stages = Vec::new();
     let platform = bluesnap_platform::native();
-    let capture = platform.capture_display_under_cursor()?;
+
     stages.push(("capture", started.elapsed()));
 
+    if bluesnap_platform::wayland() {
+        let display = cx
+            .active_display()
+            .or_else(|| cx.primary_display())
+            .or_else(|| cx.displays().into_iter().next())
+            .context("No active display")?;
+        capture.display.id = display.id().into();
+        capture.display.scale_factor = display.scale_factor();
+    }
     let display = cx
         .displays()
         .into_iter()
@@ -120,11 +163,28 @@ fn open_overlay(mode: CaptureMode, cx: &mut App) -> anyhow::Result<()> {
     };
     stages.push(("editor", started.elapsed()));
 
+    let bounds = display.bounds();
+    #[cfg(target_os = "linux")]
+    let bounds = if !bluesnap_platform::wayland() && !bluesnap_platform::demo_mode() {
+        let native = capture.display.bounds;
+        crate::scrolling::logical_bounds(
+            bounds.origin,
+            bluesnap_platform::PixelRect {
+                x: native.x as i32,
+                y: native.y as i32,
+                width: width as i32,
+                height: height as i32,
+            },
+            scale,
+        )
+    } else {
+        bounds
+    };
     let options = WindowOptions {
-        window_bounds: Some(if Native::OVERLAY_FULLSCREEN {
-            WindowBounds::Fullscreen(display.bounds())
+        window_bounds: Some(if Native::OVERLAY_FULLSCREEN || bluesnap_platform::wayland() {
+            WindowBounds::Fullscreen(bounds)
         } else {
-            WindowBounds::Windowed(display.bounds())
+            WindowBounds::Windowed(bounds)
         }),
         titlebar: None,
         focus: true,
@@ -156,7 +216,11 @@ fn open_overlay(mode: CaptureMode, cx: &mut App) -> anyhow::Result<()> {
         window.on_next_frame(move |window, _| {
             window.on_next_frame(move |_, _| {
                 let timeline: Vec<String> = stages.iter().map(|(name, t)| format!("{name} {t:.1?}")).collect();
-                log::debug!("overlay timeline: {}, first frame presented {:.1?}", timeline.join(", "), started.elapsed());
+                log::debug!(
+                    "overlay timeline: {}, first frame presented {:.1?}",
+                    timeline.join(", "),
+                    started.elapsed()
+                );
             });
         });
     })?;

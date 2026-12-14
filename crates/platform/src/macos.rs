@@ -31,6 +31,7 @@ use crate::{
     TextLine, Tray, TrayCommand, WindowRef,
 };
 
+pub(crate) mod live;
 pub struct Native;
 
 /// gpui puts pop-up windows at `NSPopUpMenuWindowLevel` (101); helper bars and
@@ -647,6 +648,12 @@ fn raw_ns_window(raw: RawWindowHandle) -> anyhow::Result<Retained<objc2_app_kit:
     Ok(raw_ns_view_and_window(raw)?.1)
 }
 
+pub(crate) fn recording_window_id(window: WindowRef) -> anyhow::Result<u32> {
+    let id = raw_ns_window(window.0)?.windowNumber();
+    anyhow::ensure!(id > 0, "Could not identify the recording controls");
+    Ok(id.try_into()?)
+}
+
 fn ns_view_and_window(
     window: &dyn HasWindowHandle,
 ) -> anyhow::Result<(Retained<NSView>, Retained<objc2_app_kit::NSWindow>)> {
@@ -818,9 +825,8 @@ pub(super) fn window_image(window: &CapturedWindow) -> Option<bluesnap_core::Pix
     pixmap.pixels().iter().any(|p| p.alpha() != 0).then_some(pixmap)
 }
 
-/// Synchronous fallback for macOS 11–13 and unavailable ScreenCaptureKit services.
-fn quartz_window_image(window: &CapturedWindow) -> Option<(CFRetained<CGImage>, CGPoint)> {
-    use objc2_core_graphics::{CGRectNull, CGWindowImageOption};
+/// Window metadata only. Used to keep pointer effects aligned when a window moves.
+fn window_origin(window: &CapturedWindow) -> Option<CGPoint> {
     let which = CGWindowListOption::OptionIncludingWindow;
     let list = CGWindowListCopyWindowInfo(which, window.window_id)?;
     if list.count() != 1 {
@@ -832,7 +838,15 @@ fn quartz_window_image(window: &CapturedWindow) -> Option<(CFRetained<CGImage>, 
         return None;
     }
 
-    #[allow(deprecated)] // Same synchronous Quartz capture path as the display snapshot.
+    Some(origin)
+}
+
+/// Synchronous fallback for older releases and one-off screenshots.
+fn quartz_window_image(window: &CapturedWindow) -> Option<(CFRetained<CGImage>, CGPoint)> {
+    use objc2_core_graphics::{CGRectNull, CGWindowImageOption};
+    let origin = window_origin(window)?;
+    let which = CGWindowListOption::OptionIncludingWindow;
+    #[allow(deprecated)]
     objc2_core_graphics::CGWindowListCreateImage(
         unsafe { CGRectNull }, which, window.window_id,
         CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
@@ -925,7 +939,8 @@ impl crate::recording::Audio for MacAudio {
 
     fn drain(&mut self, samples: &mut Vec<i16>) -> anyhow::Result<()> {
         samples.clear();
-        samples.reserve(384000);
+        // Four seconds of interleaved stereo, including high-rate USB inputs.
+        samples.reserve(self.rate as usize * 4 * 2);
         // The bridge writes at most capacity initialized i16s and retains
         // no pointer into the vector after the call.
         let n = unsafe { bluesnap_audio_read(self.handle.as_ptr(), samples.as_mut_ptr(), samples.capacity()) };

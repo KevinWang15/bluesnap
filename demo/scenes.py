@@ -76,17 +76,17 @@ def recording_setup(layout):
     rec.caption("Choose a corner and a style", top=True)
     arrow = (x + w - 122 * desktop.SCALE, y + h / 2)
     rec.click(arrow)
-    # The menu opens below this toolbar, aligned to its right edge.
-    right = x + w - 22 * desktop.SCALE
-    rec.click((right, y + h + 74 * desktop.SCALE))  # bottom right
+    # The menu opens above this toolbar, clear of the selected window.
+    right = x + w - 36 * desktop.SCALE
+    rec.click((right, y - 135 * desktop.SCALE))  # bottom right
     rec.pause(600)
-    rec.click((right - 14 * desktop.SCALE, y + h + 112 * desktop.SCALE))  # light
+    rec.click((right, y - 98 * desktop.SCALE))  # light
     rec.pause(600)
     rec.click(arrow)
     rec.caption("Click Record or press Enter to start", top=True)
     rec.goto((x + w - 54 * desktop.SCALE, y + h / 2))
     rec.pause(1300)
-    rec.save(crop=(*logical(570, 240), *logical(710, 480)), width=960)
+    rec.save(crop=(*logical(570, 40), *logical(710, 680)), width=960)
     app.close()
 
 

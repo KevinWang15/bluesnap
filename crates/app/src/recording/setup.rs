@@ -35,16 +35,18 @@ const LABELED_INPUTS: f32 = INPUTS + MIC_WIDTH + COMPUTER_WIDTH - 2. * BUTTON;
 const ACTIONS: f32 = KEYS + GROUP_GAP + RECORD;
 
 fn input_width(viewport: f32) -> f32 {
-    if viewport >= LABELED_INPUTS + 2. * EDGE + 16. { LABELED_INPUTS } else { INPUTS }
+    let base = if viewport >= LABELED_INPUTS + 2. * EDGE + 16. { LABELED_INPUTS } else { INPUTS };
+    if bluesnap_platform::wayland() { base - STEP } else { base }
 }
 
 fn bar_size(viewport: f32) -> (f32, f32) {
     let inputs = input_width(viewport);
-    let width = inputs + GROUP_GAP + ACTIONS + 2. * EDGE;
+    let actions = if bluesnap_platform::wayland() { RECORD } else { ACTIONS };
+    let width = inputs + GROUP_GAP + actions + 2. * EDGE;
     if width + 16. <= viewport {
         (width, SINGLE_ROW)
     } else {
-        (inputs.max(ACTIONS) + 2. * EDGE, 2. * BUTTON + GROUP_GAP + 2. * EDGE)
+        (inputs.max(actions) + 2. * EDGE, 2. * BUTTON + GROUP_GAP + 2. * EDGE)
     }
 }
 
@@ -96,7 +98,14 @@ impl Setup {
         true
     }
 
-    fn panel_content(&self, panel: Panel, window_source: bool, cx: &mut Context<CanvasView>) -> Div {
+    fn panel_content(
+        &self,
+        panel: Panel,
+        window_source: bool,
+        above: bool,
+        live_hint: &'static str,
+        cx: &mut Context<CanvasView>,
+    ) -> Div {
         let o = self.options;
         match panel {
             Panel::TooSmall => div().text_color(rgb(DANGER)).child("Select an area of at least 2 × 2 pixels."),
@@ -105,6 +114,7 @@ impl Setup {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("FFmpeg is ready"))
                 .child(note("Click Record or press Enter to start.")),
             Panel::Camera => group()
+                .when(above, |d| d.flex_col_reverse())
                 .child(choice(
                     "Camera",
                     o.camera,
@@ -121,7 +131,7 @@ impl Setup {
                         cx,
                     ))
                 })
-                .child(note("Use your default camera to add a corner overlay.")),
+                .child(note("Your camera turns on when recording starts.")),
             Panel::Keys => group()
                 .child(choice("Show shortcuts", o.shortcuts, TOGGLE, |o, v| o.shortcuts = v, cx))
                 .child(position_picker(o.key_position, |o, v| o.key_position = v, cx))
@@ -133,8 +143,9 @@ impl Setup {
                     |o, v| o.key_size = v,
                     cx,
                 ))
-                .child(note("Shortcuts appear in the video across apps. Ordinary typing stays hidden.")),
+                .child(note("Shows shortcuts only. Normal typing stays hidden.")),
             Panel::Pointer => group()
+                .when(above, |d| d.flex_col_reverse())
                 .child(choice(
                     "Pointer",
                     o.cursor,
@@ -142,7 +153,9 @@ impl Setup {
                     |o, v| o.cursor = v,
                     cx,
                 ))
-                .child(choice("Smooth motion", o.smooth, TOGGLE, |o, v| o.smooth = v, cx))
+                .when(o.cursor != Cursor::Off, |d| {
+                    d.child(choice("Smooth motion", o.smooth, TOGGLE, |o, v| o.smooth = v, cx))
+                })
                 .child(choice("Zoom on click", o.zoom, TOGGLE, |o, v| o.zoom = v, cx))
                 .child(choice(
                     "Clicks",
@@ -176,8 +189,11 @@ impl Setup {
                     |o, v| o.countdown = v,
                     cx,
                 ))
-                .child(choice("Toolbar position", o.top, &[(true, "Above"), (false, "Below")], |o, v| o.top = v, cx))
-                .when(!window_source, |d| {
+                .when(!bluesnap_platform::wayland(), |d| {
+                    d.child(choice("Live controls", o.top, &[(true, "Above"), (false, "Below")], |o, v| o.top = v, cx))
+                })
+                .child(note(live_hint))
+                .when(!window_source && !cfg!(target_os = "linux"), |d| {
                     d.child(choice("Hide desktop", o.hide_desktop, TOGGLE, |o, v| o.hide_desktop = v, cx))
                 }),
         }
@@ -203,7 +219,8 @@ impl Setup {
         let o = self.options;
         let (sw, sh) = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
         let shortcuts = o.shortcuts;
-        let Rect { x, y, w: width, h: bar_height } = Self::toolbar_bounds(rect, window);
+        let toolbar = Self::toolbar_bounds(rect, window);
+        let Rect { x, y, w: width, h: bar_height } = toolbar;
         let narrow = bar_height > SINGLE_ROW;
         let menu = |kind, label, icon, enabled, cx: &Context<CanvasView>| {
             let active = self.panel == Some(kind) || enabled;
@@ -225,21 +242,29 @@ impl Setup {
         let audio = |source: AudioSource, cx: &Context<CanvasView>| {
             let index = source as usize;
             let enabled = o.audio[index];
-            let show_label = input_width(sw) == LABELED_INPUTS;
+            let show_label = input_width(sw) > INPUTS;
             let (width, tip) = match source {
                 AudioSource::Mic => (MIC_WIDTH, if enabled { "Turn off microphone" } else { "Record microphone" }),
                 AudioSource::Computer => {
                     (COMPUTER_WIDTH, if enabled { "Turn off computer audio" } else { "Record sound from all apps" })
                 }
             };
-            button_base(tip)
+            let supported = source != AudioSource::Computer || bluesnap_platform::recording::computer_audio_supported();
+            let button = button_base(if supported { tip } else { "Computer audio requires macOS 13 or later" })
                 .w(px(if show_label { width } else { BUTTON }))
                 .gap(px(6.))
                 .text_color(rgb(if enabled { LINK } else { INK }))
+                .child(glyph(source.icon(enabled), 18., if enabled { BLUE } else { INK }))
+                .when(show_label, |b| b.font_weight(FontWeight::MEDIUM).child(source.label()));
+            if !supported {
+                return button
+                    .cursor(gpui::CursorStyle::Arrow)
+                    .opacity(0.5)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            }
+            button
                 .when(enabled, |b| b.bg(rgb(SELECTED)).hover(|d| d.bg(rgb(0xd6e8ff))))
                 .when(!enabled, |b| b.bg(rgb(SOFT)).hover(|d| d.bg(rgb(0xe4e9f0))))
-                .child(glyph(source.icon(enabled), 18., if enabled { BLUE } else { INK }))
-                .when(show_label, |b| b.font_weight(FontWeight::MEDIUM).child(source.label()))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, _, _, cx| {
@@ -279,13 +304,15 @@ impl Setup {
                 o.camera != CameraShape::Off,
                 cx,
             ))
-            .child(menu(
-                Panel::Pointer,
-                "Pointer and clicks",
-                "icons/clicks.svg",
-                o.cursor != Cursor::Normal || o.smooth || o.zoom || o.click != Click::Off,
-                cx,
-            ))
+            .when(!bluesnap_platform::wayland(), |d| {
+                d.child(menu(
+                    Panel::Pointer,
+                    "Pointer and clicks",
+                    "icons/clicks.svg",
+                    o.cursor != Cursor::Normal || o.smooth || o.zoom || o.click != Click::Off,
+                    cx,
+                ))
+            })
             .child(menu(Panel::Settings, "Recording options", "icons/adjust.svg", false, cx));
         let keys = div()
             .flex()
@@ -330,18 +357,24 @@ impl Setup {
             )
             .child(div().flex_none().w(px(1.)).h(px(18.)).bg(rgb(LINE)))
             .child(menu(Panel::Keys, "Shortcut appearance", "icons/down.svg", shortcuts, cx));
-        let actions = div().flex().items_center().flex_none().gap(px(GROUP_GAP)).child(keys).child(
-            button_base(if cfg!(target_os = "macos") { "Record  ·  ↩" } else { "Record  ·  Enter" })
-                .w(px(RECORD))
-                .gap(px(7.))
-                .bg(rgb(0xe6384b))
-                .hover(|s| s.bg(rgb(DANGER)))
-                .text_color(white())
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(div().size(px(9.)).rounded_full().bg(white()))
-                .child("Record")
-                .on_click(cx.listener(|v, _, w, cx| v.start_recording(w, cx))),
-        );
+        let actions = div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .gap(px(GROUP_GAP))
+            .when(!bluesnap_platform::wayland(), |d| d.child(keys))
+            .child(
+                button_base(if cfg!(target_os = "macos") { "Record  ·  ↩" } else { "Record  ·  Enter" })
+                    .w(px(RECORD))
+                    .gap(px(7.))
+                    .bg(rgb(0xe6384b))
+                    .hover(|s| s.bg(rgb(DANGER)))
+                    .text_color(white())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(div().size(px(9.)).rounded_full().bg(white()))
+                    .child("Record")
+                    .on_click(cx.listener(|v, _, w, cx| v.start_recording(w, cx))),
+            );
         let bar = toolbar::panel()
             .absolute()
             .left(px(x))
@@ -355,34 +388,29 @@ impl Setup {
             .child(inputs)
             .child(actions);
         let mut result = div().absolute().size_full().text_color(rgb(INK)).text_size(px(13.));
-        if shortcuts {
+        let [camera, keys_sample] = samples(o, rect, toolbar);
+        if let Some(at) = camera {
+            let icon = (at.w * 0.43).min(44.);
+            result = result.child(
+                sample(at)
+                    .when(o.camera == CameraShape::Circle, |d| d.rounded_full())
+                    .border_2()
+                    .border_color(white())
+                    .bg(rgba(0x173459ca))
+                    .shadow_md()
+                    .child(glyph("icons/webcam.svg", icon, 0xffffff)),
+            );
+        }
+        if let Some(at) = keys_sample {
             let label = if cfg!(target_os = "macos") { "Cmd + C" } else { "Ctrl + C" };
-            let (w, h) = (o.key_size * 4.5, o.key_size * 1.75);
-            let (dx, dy) = o.key_position.origin(rect.w as u32, rect.h as u32, w as u32, h as u32);
-            let left = rect.x + dx as f32;
-            let mut top = rect.y + dy as f32;
-            // Keep the sample clear of the toolbar on full-screen selections.
-            if left < x + width && left + w > x && top < y + bar_height && top + h > y {
-                top = y - h - GAP;
-            }
-            if w < rect.w && h < rect.h && top >= rect.y {
-                result = result.child(
-                    div()
-                        .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        .w(px(w))
-                        .h(px(h))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(7.))
-                        .bg(rgb(if o.light_keys { 0xf4f5f7 } else { 0x191c24 }))
-                        .text_color(rgb(if o.light_keys { 0x191c24 } else { 0xffffff }))
-                        .text_size(px(o.key_size))
-                        .child(label),
-                );
-            }
+            result = result.child(
+                sample(at)
+                    .rounded(px(7.))
+                    .bg(rgb(if o.light_keys { 0xf4f5f7 } else { 0x191c24 }))
+                    .text_color(rgb(if o.light_keys { 0x191c24 } else { 0xffffff }))
+                    .text_size(px(o.key_size))
+                    .child(label),
+            );
         }
         result = result.child(bar);
         let warning = editor.has_shapes();
@@ -391,15 +419,22 @@ impl Setup {
             let inputs = input_width(sw);
             let last_input = if narrow { (width + inputs) / 2. } else { EDGE + inputs } - BUTTON / 2.;
             let pivot = match self.panel {
-                Some(Panel::Camera) => last_input - 2. * STEP,
+                Some(Panel::Camera) => last_input - if bluesnap_platform::wayland() { STEP } else { 2. * STEP },
                 Some(Panel::Pointer) => last_input - STEP,
                 Some(Panel::Keys) => width - EDGE - RECORD - GROUP_GAP - ARROW / 2.,
                 Some(Panel::Settings) => last_input,
                 Some(Panel::Install | Panel::StillMissing | Panel::Ready) => width - EDGE - RECORD / 2.,
                 Some(Panel::TooSmall) | None => width / 2.,
             };
-            let left = (x + pivot - panel_w / 2.).clamp(8., (sw - panel_w - 8.).max(8.));
-            let above = y > sh - y - bar_height;
+            let (left, above) = panel_position(
+                self.panel,
+                rect,
+                toolbar,
+                (sw, sh),
+                (x + pivot, panel_w),
+                warning,
+                [camera, keys_sample],
+            );
             let room = if above { y } else { sh - y - bar_height };
             let mut panel = toolbar::panel()
                 .absolute()
@@ -412,7 +447,8 @@ impl Setup {
                 .when(above, |d| d.bottom(px(sh - y + 8.)))
                 .when(!above, |d| d.top(px(y + bar_height + 8.)));
             if let Some(kind) = self.panel {
-                panel = panel.child(self.panel_content(kind, is_window, cx));
+                panel =
+                    panel.child(self.panel_content(kind, is_window, above, live_position_hint(rect, sh, o.top), cx));
             }
             if warning {
                 panel = panel.child(note("Screenshot annotations and redactions are excluded from live video."));
@@ -489,6 +525,117 @@ fn installation_help(rechecked: bool, cx: &Context<CanvasView>) -> Div {
     } else {
         "Opening the guide closes this capture."
     }))
+}
+
+fn sample(at: Rect) -> Div {
+    div()
+        .absolute()
+        .left(px(at.x))
+        .top(px(at.y))
+        .w(px(at.w))
+        .h(px(at.h))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+}
+
+// Preview the actual overlay positions without accessing the webcam. When
+// the toolbar is inside a full-screen capture, lift the samples above it.
+fn samples(o: Options, area: Rect, bar: Rect) -> [Option<Rect>; 2] {
+    let (w, h) = (area.w as u32, area.h as u32);
+    let camera = (o.camera != CameraShape::Off).then(|| {
+        let side = o.camera_edge(w, h);
+        let (x, y) = o.camera_position.origin(w, h, side, side);
+        Rect::new(area.x + x as f32, area.y + y as f32, side as f32, side as f32)
+    });
+    let (kw, kh) = (o.key_size * 4.5, o.key_size * 1.75);
+    let keys = (o.shortcuts && kw < area.w && kh < area.h).then(|| {
+        let (x, y) = o.shortcut_origin(w, h, kw.ceil() as u32, kh.ceil() as u32);
+        Rect::new(area.x + x as f32, area.y + y as f32, kw, kh)
+    });
+    let mut overlays = [camera, keys];
+    let lift = overlays
+        .iter()
+        .flatten()
+        .filter(|r| r.intersect(&bar).is_some())
+        .map(|r| r.bottom() + GAP - bar.y)
+        .fold(0., f32::max);
+    for r in overlays.iter_mut().flatten() {
+        if r.bottom() > area.center().y {
+            r.y = (r.y - lift).max(area.y);
+        }
+    }
+    overlays
+}
+
+fn live_position_hint(area: Rect, height: f32, top: bool) -> &'static str {
+    // 44 px live bar and 12 px of space between it and the recording.
+    let up = area.y >= 56.;
+    let down = height - area.bottom() >= 56.;
+    #[cfg(target_os = "linux")]
+    if bluesnap_platform::wayland() {
+        return "Switch to BlueSnap to stop. If controls stay visible, move them outside the recording.";
+    }
+    #[cfg(target_os = "linux")]
+    if !bluesnap_platform::demo_mode() && !(up || down) {
+        return "Controls start minimized. Switch to BlueSnap to stop recording.";
+    }
+    if up != down && top != up {
+        return if up { "Only the space above fits the controls." } else { "Only the space below fits the controls." };
+    }
+    match (controls::above(top, up, down), up || down) {
+        (true, true) => "Controls will appear above the recording.",
+        (false, true) => "Controls will appear below the recording.",
+        (true, false) => "Controls will float at the top of the screen.",
+        (false, false) => "Controls will float at the bottom of the screen.",
+    }
+}
+
+fn panel_position(
+    kind: Option<Panel>,
+    area: Rect,
+    bar: Rect,
+    (sw, sh): (f32, f32),
+    (anchor, width): (f32, f32),
+    warning: bool,
+    samples: [Option<Rect>; 2],
+) -> (f32, bool) {
+    // Reserve the expanded height so choosing a shape or enabling click
+    // effects never moves the menu to the opposite side of its button.
+    let height = match kind {
+        Some(Panel::Camera) => 162.,
+        Some(Panel::Keys) => 198.,
+        Some(Panel::Pointer) => 286.,
+        Some(Panel::Settings) => 166.,
+        _ => 200.,
+    } + if warning { 52. } else { 0. };
+    let below = sh - bar.bottom();
+    let above = if bar.bottom() <= area.y && bar.y >= height + 16. {
+        true
+    } else if bar.y >= area.bottom() && below >= height + 16. {
+        false
+    } else {
+        bar.y > below
+    };
+    let clamp = |x: f32| x.clamp(8., (sw - width - 8.).max(8.));
+    let preferred = clamp(anchor - width / 2.);
+    let y = if above { bar.y - height - 8. } else { bar.bottom() + 8. };
+    // If the panel has to cover part of the selection, choose the nearest
+    // horizontal position clear of both live samples.
+    let overlaps = |x| {
+        let rect = Rect::new(x, y, width, height);
+        samples.iter().flatten().filter_map(|s| s.inflate(8.).intersect(&rect)).map(|r| r.w * r.h).sum::<f32>()
+    };
+    let mut best = preferred;
+    for sample in samples.iter().flatten() {
+        for x in [clamp(sample.x - width - 8.), clamp(sample.right() + 8.)] {
+            if (overlaps(x), (x - preferred).abs()) < (overlaps(best), (best - preferred).abs()) {
+                best = x;
+            }
+        }
+    }
+    (best, above)
 }
 
 fn bar_position(r: Rect, width: f32, height: f32, bar_width: f32, bar_height: f32) -> (f32, f32) {
@@ -578,6 +725,30 @@ mod tests {
         for (&(position, label, path), expected) in POSITIONS.iter().zip(corners) {
             assert_eq!(position.origin(700, 350, 70, 70), expected, "{label}");
             assert!(crate::assets::Assets.load(path).unwrap().is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn menus_leave_the_shortcut_and_camera_visible() {
+        let area = Rect::new(365., 128., 550., 310.);
+        let bar = Rect::new(303., 448., 675., 48.);
+        let options = Options {
+            camera: CameraShape::Circle,
+            shortcuts: true,
+            key_position: Position::BottomRight,
+            ..Options::default()
+        };
+        let overlays = samples(options, area, bar);
+        let [Some(cam), Some(label)] = overlays else { panic!("missing preview") };
+        assert!(label.bottom() < cam.y);
+        for height in [720., 640.] {
+            let (left, above) =
+                panel_position(Some(Panel::Keys), area, bar, (1280., height), (856., 352.), false, overlays);
+            let top = if above { bar.y - 206. } else { bar.bottom() + 8. };
+            let panel = Rect::new(left, top, 352., 198.);
+            assert!(panel.bottom() <= height && top >= 0.);
+            assert!(panel.intersect(&cam).is_none());
+            assert!(panel.intersect(&label).is_none());
         }
     }
 

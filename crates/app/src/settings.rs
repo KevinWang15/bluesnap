@@ -538,7 +538,7 @@ impl Render for Settings {
                     .child(shortcut)
                     .child(div().mx(px(18.)).h(px(1.)).bg(theme.border))
                     .child(editor_shortcut);
-                body.child(section("Keyboard shortcuts").child(shortcuts))
+                body.when(!bluesnap_platform::wayland(), |body| body.child(section("Keyboard shortcuts").child(shortcuts)))
                     .when_some(NOTIFICATION_SETTINGS, |body, url| {
                         let notifications = setting_row("Do Not Disturb")
                             .description("Silence notifications before you start recording.")

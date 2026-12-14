@@ -145,7 +145,7 @@ impl Effects {
                 self.clear_shortcut();
                 return;
             }
-            let (x, y) = options.key_position.origin(w, h, label.width(), label.height());
+            let (x, y) = options.shortcut_origin(w, h, label.width(), label.height());
             let mut dest = PixmapMut::from_bytes(&mut image.bgrx, w, h).unwrap();
             dest.draw_pixmap(x as i32, y as i32, label.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }

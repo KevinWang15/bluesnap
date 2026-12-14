@@ -7,7 +7,7 @@ use bluesnap_platform::{Native, Platform};
 use gpui::prelude::*;
 use gpui::{App, Context, FontWeight, RenderImage, Window, div, img, px, rgb, rgba};
 
-use super::save::Clip;
+use super::save::{Clip, ClipAction};
 use super::widgets::{action, icon as glyph};
 use super::{media, review, timestamp};
 use crate::AppState;
@@ -21,7 +21,7 @@ pub(super) fn frame(source: &media::Source, time: f64) -> Option<Arc<RenderImage
 }
 
 pub(super) struct Preview {
-    saving: bool,
+    busy: Option<ClipAction>,
     confirm_discard: bool,
     clip: Clip,
     frame: Option<Arc<RenderImage>>,
@@ -45,6 +45,24 @@ pub(super) fn open(clip: Clip, cx: &mut App) {
 }
 
 fn show(clip: Clip, cx: &mut App) -> Result<()> {
+    if bluesnap_platform::wayland() {
+        let opts = gpui::WindowOptions {
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("BlueSnap · Recording preview".into()),
+                ..Default::default()
+            }),
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+                None,
+                gpui::size(px(300.), px(203.)),
+                cx,
+            ))),
+            ..Default::default()
+        };
+        let handle = cx.open_window(opts, |window, cx| cx.new(|cx| Preview::new(clip, window, cx)))?;
+        cx.global_mut::<AppState>().recorder.preview = Some(handle);
+        return Ok(());
+    }
     let platform = bluesnap_platform::native();
     let (display, work) = platform.notification_area()?;
     let screen = cx.displays().into_iter().find(|d| u64::from(d.id()) == display.id).context("Display disconnected")?;
@@ -87,8 +105,17 @@ impl Preview {
         })
         .detach();
         let source = clip.source.clone();
+        let edit = clip.edit;
         cx.spawn(async move |this, cx| {
-            if let Some(image) = cx.background_executor().spawn(async move { frame(&source, 0.) }).await {
+            let poster = cx
+                .background_executor()
+                .spawn(async move {
+                    let crop = edit.crop(source.size);
+                    let (w, h, pixels) = media::preview_crop(&source, edit.start, crop).ok()?;
+                    crate::gpu_image::render_image(w, h, pixels)
+                })
+                .await;
+            if let Some(image) = poster {
                 this.update(cx, |s, cx| {
                     s.frame = Some(image);
                     cx.notify();
@@ -98,7 +125,7 @@ impl Preview {
         })
         .detach();
         Self {
-            saving: false,
+            busy: None,
             confirm_discard: false,
             clip,
             frame: None,
@@ -108,48 +135,42 @@ impl Preview {
         }
     }
 
-    fn save(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.saving {
+    fn run(&mut self, action: ClipAction, window: &Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.confirm_discard || (action == ClipAction::Save && !self.clip.unsaved()) {
             return;
         }
-        if !self.clip.unsaved() {
-            return;
-        }
-        self.saving = true;
+        self.busy = Some(action);
         let mut clip = self.clip.transfer();
-        let edit = clip.original();
         let handle = window.window_handle();
-        cx.activate(true);
+        if action == ClipAction::Save {
+            cx.activate(true);
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
-            // The floating preview is nonactivating. Give the native dialog
-            // its own foreground owner, just like saving a screenshot.
-            let result = clip.save_as(edit, None, cx).await;
-            let path = match result {
-                Ok(Some(path)) => path,
-                other => {
-                    this.update(cx, |s, cx| {
-                        s.saving = false;
-                        s.clip = clip;
-                        cx.notify();
-                    })
-                    .ok();
-                    if let Err(e) = other {
-                        cx.update(|cx| crate::show_error(format!("Could not save the recording. {e:#}"), cx));
-                    }
-                    return;
-                }
-            };
-            clip.show_saved(path, edit);
+            // The preview is nonactivating. The file dialog gets a foreground owner.
+            let result = clip.perform(action, None, cx).await;
+            let completed = matches!(result, Ok(Some(_)));
+            if let Ok(Some(path)) = &result {
+                clip.show_saved(path.clone());
+            }
             if this
                 .update(cx, |s, cx| {
-                    s.saving = false;
+                    s.busy = None;
                     s.clip = clip;
-                    s.dismiss_at = Instant::now() + Duration::from_secs(6);
+                    if completed {
+                        s.copied = action == ClipAction::Copy;
+                        s.dismiss_at = Instant::now() + Duration::from_secs(6);
+                    }
                     cx.notify();
                 })
                 .is_err()
             {
+                return;
+            }
+            if let Err(e) = result {
+                cx.update(|cx| crate::show_error(format!("Recording error. {e:#}"), cx));
+            }
+            if !completed {
                 return;
             }
             loop {
@@ -169,30 +190,12 @@ impl Preview {
     }
 
     fn edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.busy.is_some() {
             return;
         }
         let clip = self.clip.transfer();
         w.remove_window();
         cx.defer(move |cx| review::open(clip, cx));
-    }
-
-    fn copy(&mut self, cx: &mut Context<Self>) {
-        if self.saving {
-            return;
-        }
-        let copy = self.clip.copy_original(cx);
-        cx.spawn(async move |this, cx| match copy.await {
-            Ok(()) => {
-                this.update(cx, |s, cx| {
-                    s.copied = true;
-                    cx.notify();
-                })
-                .ok();
-            }
-            Err(e) => cx.update(|cx| crate::show_error(format!("Copy failed. {e:#}"), cx)),
-        })
-        .detach();
     }
 }
 
@@ -216,7 +219,7 @@ impl Render for Preview {
         } else if self.copied {
             "Copied".to_owned()
         } else {
-            timestamp(self.clip.source.duration.round().max(1.) as u64)
+            timestamp((self.clip.edit.end - self.clip.edit.start).round().max(1.) as u64)
         };
         let play =
             div()
@@ -244,11 +247,7 @@ impl Render for Preview {
                             .child(glyph("icons/play.svg", 20., LINK)),
                     ),
                 )
-                .on_click(cx.listener(|s, _, _, cx| {
-                    if !s.saving {
-                        cx.open_with_system(&s.clip.source.path);
-                    }
-                }));
+                .on_click(cx.listener(|s, _, w, cx| s.run(ClipAction::Play, w, cx)));
         let text_button = |name: &'static str, primary: bool| {
             action(name, primary).h(px(32.)).font_weight(FontWeight::SEMIBOLD).child(name)
         };
@@ -264,8 +263,8 @@ impl Render for Preview {
                     s.clip.discard();
                     w.remove_window();
                 })));
-        } else if self.saving {
-            actions = actions.justify_center().child("Saving…");
+        } else if let Some(action) = self.busy {
+            actions = actions.justify_center().child(action.progress());
         } else {
             let pending = self.clip.unsaved();
             actions = actions
@@ -284,10 +283,16 @@ impl Render for Preview {
                 .child(icon("Trim and edit", "icons/cut.svg").on_click(cx.listener(|s, _, w, cx| s.edit(w, cx))))
                 .child(
                     icon(
-                        if pending { "Keep and copy MP4" } else { "Copy recording" },
+                        if self.clip.edited() {
+                            "Copy edited MP4"
+                        } else if pending {
+                            "Keep and copy MP4"
+                        } else {
+                            "Copy recording"
+                        },
                         if self.copied { "icons/done.svg" } else { "icons/copy.svg" },
                     )
-                    .on_click(cx.listener(|s, _, _, cx| s.copy(cx))),
+                    .on_click(cx.listener(|s, _, w, cx| s.run(ClipAction::Copy, w, cx))),
                 );
             if pending {
                 actions = actions
@@ -295,7 +300,11 @@ impl Render for Preview {
                         s.confirm_discard = true;
                         cx.notify();
                     })))
-                    .child(text_button("Save…", true).ml(px(5.)).on_click(cx.listener(|s, _, w, cx| s.save(w, cx))));
+                    .child(
+                        text_button("Save…", true)
+                            .ml(px(5.))
+                            .on_click(cx.listener(|s, _, w, cx| s.run(ClipAction::Save, w, cx))),
+                    );
             } else {
                 actions = actions
                     .child(

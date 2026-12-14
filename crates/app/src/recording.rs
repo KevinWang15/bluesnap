@@ -12,7 +12,7 @@ mod scratch;
 mod setup;
 mod widgets;
 
-use bluesnap_platform::{CapturedWindow, DisplayInfo, PixelRect};
+pub use bluesnap_platform::recording::Target;
 use global_hotkey::hotkey::HotKey;
 use gpui::{App, WindowHandle};
 
@@ -35,14 +35,6 @@ pub struct Recorder {
 
 pub fn busy(cx: &App) -> bool {
     cx.global::<AppState>().recorder.controls.is_some()
-}
-
-#[derive(Clone)]
-pub struct Target {
-    pub display: DisplayInfo,
-    pub screen: (i32, i32),
-    pub rect: PixelRect,
-    pub window: Option<CapturedWindow>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -170,6 +162,35 @@ impl Default for Options {
 }
 
 impl Options {
+    fn camera_edge(self, w: u32, h: u32) -> u32 {
+        (w.min(h) * self.camera_percent / 100).max(2)
+    }
+
+    // Setup and the compositor share this placement. Keep the chosen corner,
+    // stacking the shortcut inward when it would cover the camera.
+    fn shortcut_origin(self, w: u32, h: u32, width: u32, height: u32) -> (u32, u32) {
+        let (x, y) = self.key_position.origin(w, h, width, height);
+        if self.camera == CameraShape::Off {
+            return (x, y);
+        }
+        let edge = self.camera_edge(w, h);
+        let (cx, cy) = self.camera_position.origin(w, h, edge, edge);
+        if x + width <= cx || cx + edge <= x || y + height <= cy || cy + edge <= y {
+            return (x, y);
+        }
+        let gap = (w.min(h) / 70).clamp(1, 16);
+        if cy + edge + gap + height <= h {
+            return (x, cy + edge + gap);
+        }
+        if cy >= height + gap {
+            return (x, cy - height - gap);
+        }
+        if cx + edge + gap + width <= w {
+            return (cx + edge + gap, y);
+        }
+        (cx.saturating_sub(width + gap), y)
+    }
+
     /// Remember presentation choices for this app session.
     /// A new recording needs a fresh opt-in for these four inputs.
     fn for_next_recording(self) -> Self {
@@ -184,6 +205,27 @@ fn timestamp(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_clears_the_camera_in_each_corner() {
+        for corner in [Position::TopLeft, Position::TopRight, Position::BottomLeft, Position::BottomRight] {
+            let options = Options {
+                camera: CameraShape::Circle,
+                camera_position: corner,
+                key_position: corner,
+                ..Options::default()
+            };
+            let (w, h) = (1100, 620);
+            let edge = options.camera_edge(w, h);
+            let (cx, cy) = corner.origin(w, h, edge, edge);
+            let (x, y) = options.shortcut_origin(w, h, 242, 64);
+            assert!(x < cx + edge && cx < x + 242);
+            assert!(y + 64 < cy || cy + edge < y);
+            assert!(x + 242 <= w && y + 64 <= h);
+            let off = Options { camera: CameraShape::Off, ..options };
+            assert_eq!(off.shortcut_origin(w, h, 242, 64), corner.origin(w, h, 242, 64));
+        }
+    }
 
     #[test]
     fn new_recordings_reuse_styling_but_reset_sensitive_inputs() {

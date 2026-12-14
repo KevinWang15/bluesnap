@@ -15,16 +15,8 @@ use raw_window_handle::HasWindowHandle;
 /// `Window` so [`Platform::place_floating_window`] can run after releasing
 /// gpui's borrow on `App` (OS resize/show callbacks re-enter gpui).
 #[derive(Clone, Copy, Debug)]
-pub struct WindowRef(#[cfg(not(target_os = "linux"))] pub(crate) raw_window_handle::RawWindowHandle);
+pub struct WindowRef(pub(crate) raw_window_handle::RawWindowHandle);
 
-// Linux's platform operations are stubs and do not consume a native handle.
-// GPUI's X11 backend panics if asked for one, including during editor paint.
-#[cfg(target_os = "linux")]
-pub fn window_ref(_: &dyn HasWindowHandle) -> anyhow::Result<WindowRef> {
-    Ok(WindowRef())
-}
-
-#[cfg(not(target_os = "linux"))]
 pub fn window_ref(window: &dyn HasWindowHandle) -> anyhow::Result<WindowRef> {
     Ok(WindowRef(window.window_handle().map_err(|e| anyhow::anyhow!("{e:?}"))?.as_raw()))
 }
@@ -55,6 +47,21 @@ pub struct DisplayInfo {
     pub bounds: NativeRect,
     /// Physical pixels per logical pixel.
     pub scale_factor: f32,
+    /// Keep X11 resources or a portal grant only while a selection or capture owns them.
+    #[cfg(target_os = "linux")]
+    pub(crate) source: Option<linux::Source>,
+}
+
+impl DisplayInfo {
+    pub fn new(id: u64, bounds: NativeRect, scale_factor: f32) -> Self {
+        Self {
+            id,
+            bounds,
+            scale_factor,
+            #[cfg(target_os = "linux")]
+            source: None,
+        }
+    }
 }
 
 /// Captured pixels in the layout every supported OS produces natively: BGRX,
@@ -93,6 +100,8 @@ pub struct CapturedWindow {
     window_id: u32,
     #[cfg(target_os = "macos")]
     point_size: (f64, f64),
+    #[cfg(target_os = "linux")]
+    xid: Option<u32>,
 }
 
 impl bluesnap_core::outline::PickableWindow for CapturedWindow {
@@ -439,11 +448,18 @@ pub use windows::Native;
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::Native;
+#[cfg(target_os = "macos")]
+pub use macos::live::Camera;
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::Native;
+pub use linux::{Native, camera_device, demo_mode, portal_cancelled, wayland};
+
+#[cfg(not(target_os = "linux"))]
+pub fn wayland() -> bool {
+    false
+}
 
 /// A rounded face for platforms without one (OFL, see assets/fonts).
 #[cfg(not(target_os = "macos"))]

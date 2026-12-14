@@ -48,6 +48,15 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      - name: Test macOS recording with synthetic frames and audio
+        if: runner.os == 'macOS'
+        run: |
+          xcrun clang -fobjc-arc -Wall -Wextra crates/platform/tests/macos_recording.m \
+            -framework Foundation -framework AVFoundation -framework CoreMedia \
+            -framework CoreVideo -framework CoreGraphics -framework Accelerate \
+            -o "$RUNNER_TEMP/recording-tests"
+          "$RUNNER_TEMP/recording-tests"
+
       - name: Build release
         run: cargo build --release --locked -p bluesnap
 

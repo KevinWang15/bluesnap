@@ -87,10 +87,10 @@ impl Review {
     }
 
     fn move_to(&mut self, target: Target, time: f64, w: &Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.busy.is_some() {
             return;
         }
-        let at = set_time(target, &mut self.edit, time, self.clip.source.duration, self.clip.source.fps);
+        let at = set_time(target, &mut self.clip.edit, time, self.clip.source.duration, self.clip.source.fps);
         self.timeline.selected = Some(target);
         if target != Target::Playhead {
             self.message.clear();
@@ -104,8 +104,8 @@ impl Review {
     pub(super) fn nudge(&mut self, direction: f64, w: &Window, cx: &mut Context<Self>) {
         let target = self.timeline.selected.unwrap_or(Target::Playhead);
         let time = match target {
-            Target::Start => self.edit.start,
-            Target::End => self.edit.end,
+            Target::Start => self.clip.edit.start,
+            Target::End => self.clip.edit.end,
             Target::Playhead => self.preview_at,
         };
         self.move_to(target, time + direction / self.clip.source.fps as f64, w, cx);
@@ -118,15 +118,15 @@ impl Review {
     }
 
     fn begin_drag(&mut self, event: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.busy.is_some() {
             return;
         }
         let at = self.at_x(event.position.x);
         let margin = 4. * self.clip.source.duration / f32::from(self.timeline.bounds.get().size.width).max(1.) as f64;
-        let middle = (self.edit.start + self.edit.end) / 2.;
-        let target = if at <= self.edit.start + margin && at <= middle {
+        let middle = (self.clip.edit.start + self.clip.edit.end) / 2.;
+        let target = if at <= self.clip.edit.start + margin && at <= middle {
             Target::Start
-        } else if at >= self.edit.end - margin && at > middle {
+        } else if at >= self.clip.edit.end - margin && at > middle {
             Target::End
         } else {
             Target::Playhead
@@ -135,8 +135,8 @@ impl Review {
         // so pressing a grip does not move the cut before dragging.
         let grip = margin * HANDLE as f64 / 4.;
         let time = match target {
-            Target::Start if at >= self.edit.start - grip => self.edit.start,
-            Target::End if at <= self.edit.end + grip => self.edit.end,
+            Target::Start if at >= self.clip.edit.start - grip => self.clip.edit.start,
+            Target::End if at <= self.clip.edit.end + grip => self.clip.edit.end,
             _ => at,
         };
         self.timeline.grab_offset = time - at;
@@ -146,8 +146,8 @@ impl Review {
 
     pub(super) fn timeline(&self, cx: &mut Context<Self>) -> Div {
         let duration = self.clip.source.duration;
-        let start = (self.edit.start / duration) as f32;
-        let end = (self.edit.end / duration) as f32;
+        let start = (self.clip.edit.start / duration) as f32;
+        let end = (self.clip.edit.end / duration) as f32;
         let pos = (self.preview_at / duration) as f32;
         let bounds = self.timeline.bounds.clone();
         let drag = self.timeline.drag;
@@ -269,7 +269,7 @@ impl Review {
                         div()
                             .text_color(rgb(MUTED))
                             .text_size(px(12.))
-                            .child(format!("{} selected", clock(self.edit.end - self.edit.start))),
+                            .child(format!("{} selected", clock(self.clip.edit.end - self.clip.edit.start))),
                     ),
             )
             .child(
@@ -287,8 +287,8 @@ impl Review {
                     .justify_between()
                     .items_center()
                     .text_size(px(12.))
-                    .child(endpoint(Target::Start, "Start", self.edit.start))
-                    .child(endpoint(Target::End, "End", self.edit.end)),
+                    .child(endpoint(Target::Start, "Start", self.clip.edit.start))
+                    .child(endpoint(Target::End, "End", self.clip.edit.end)),
             )
     }
 }

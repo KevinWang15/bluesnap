@@ -14,6 +14,8 @@ mod demo;
 mod editor_window;
 mod gpu_image;
 mod loupe;
+#[cfg(target_os = "linux")]
+mod launcher;
 mod output;
 mod recording;
 mod run_mode;
@@ -69,6 +71,9 @@ pub struct AppState {
     pub(crate) pending_jobs: usize,
     /// The open capture overlay, if any. Cleared when its view is released.
     pub overlay: Option<AnyWindowHandle>,
+    selecting_source: bool,
+    #[cfg(target_os = "linux")]
+    return_to_launcher: bool,
     /// All open multi-image Composition Editor windows, most recently focused last.
     pub(crate) editors: Vec<EditorEntry>,
     /// Editor window temporarily hidden during an `"Add image"` capture.
@@ -115,7 +120,14 @@ fn main() {
             log::warn!("could not register .bs file association: {e:#}");
         }
         recording::start_cleanup(cx);
-        let keepalive = open_keepalive_window(cx);
+        // Some Wayland compositors map even a hidden keepalive as a normal
+        // tiled window. Linux can keep the event loop alive directly.
+        let keepalive = if cfg!(target_os = "linux") {
+            cx.set_quit_mode(gpui::QuitMode::Explicit);
+            None
+        } else {
+            open_keepalive_window(cx)
+        };
 
         // In daemon mode, registers the global capture & new-editor shortcuts;
         // in standalone `.bs` editor mode, skips global shortcut registration while
@@ -132,7 +144,7 @@ fn main() {
             log::warn!("could not update the login item: {e:#}");
         }
         let capture_label = settings::display_spec(&config.hotkey);
-        let tray = if mode.uses_tray() {
+        let tray = if mode.uses_tray() && !cfg!(target_os = "linux") {
             match create_tray(&platform, &capture_label, &settings::display_spec(&config.editor_hotkey), cx) {
                 Ok(tray) => Some(tray),
                 Err(e) => {
@@ -167,6 +179,9 @@ fn main() {
             keepalive,
             pending_jobs: 0,
             overlay: None,
+            selecting_source: false,
+            #[cfg(target_os = "linux")]
+            return_to_launcher: false,
             editors: Vec::new(),
             hidden_editor: None,
             scrolling: None,
@@ -202,6 +217,10 @@ fn main() {
         })
         .detach();
 
+        #[cfg(target_os = "linux")]
+        if mode.uses_tray() && !bluesnap_platform::demo_mode() {
+            launcher::init(cx);
+        }
         if let Some(issue) = hotkey_issue {
             settings::open_hotkey_conflict(issue, cx);
         } else if tray_ready && mode.shows_startup_toast() {
@@ -318,6 +337,10 @@ fn init_hotkeys(
     Option<HotKey>,
     Option<settings::HotkeyIssue>,
 ) {
+    // The X11 hotkey API cannot register system-wide shortcuts on Wayland.
+    if bluesnap_platform::wayland() {
+        return (None, None, None, None);
+    }
     let manager = match GlobalHotKeyManager::new().context("global hotkeys unavailable") {
         Ok(m) => Rc::new(m),
         Err(e) => {

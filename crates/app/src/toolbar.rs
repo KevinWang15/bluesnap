@@ -288,7 +288,45 @@ pub fn toolbar_slots(groups: &[&[Action]], extra: f32) -> Vec<Slot> {
 
 /// Logical size of a panel of button `groups`.
 pub fn panel_size(groups: &[&[Action]], extra: f32) -> (f32, f32) {
-    row_size(&toolbar_slots(groups, extra), BUTTON)
+    let buttons = groups.iter().map(|g| g.len()).sum::<usize>();
+    let separators = groups.len().saturating_sub(1) + usize::from(extra > 0.);
+    let gaps = (buttons + separators + usize::from(extra > 0.)).saturating_sub(1);
+    let frame = 2. * (BORDER + PAD);
+    (frame + buttons as f32 * BUTTON + separators as f32 * SEP + gaps as f32 * GAP + extra, frame + BUTTON)
+}
+
+// Wrap between groups, keeping the finish actions together. Size, drawing
+// and the demo's hit targets all use the same row boundaries.
+fn toolbar_rows<'a>(groups: &'a [&'a [Action]], width: f32) -> Vec<&'a [&'a [Action]]> {
+    // Put drawing tools in their own row when wrapping. Keep Undo/Redo
+    // together with the actions unless even those need a separate row.
+    if panel_size(groups, 0.).0 <= width {
+        return vec![groups];
+    }
+    let mut rows = vec![&groups[..1]];
+    if panel_size(&groups[1..], 0.).0 <= width {
+        rows.push(&groups[1..]);
+    } else {
+        rows.extend(groups[1..].chunks(1));
+    }
+    rows
+}
+
+pub fn toolbar_size(groups: &[&[Action]], width: f32) -> (f32, f32) {
+    let rows = toolbar_rows(groups, width);
+    let w = rows.iter().map(|row| panel_size(row, 0.).0).fold(0., f32::max);
+    let h = 2. * (BORDER + PAD) + rows.len() as f32 * (BUTTON + GAP) - GAP;
+    (w, h)
+}
+
+pub fn toolbar_items(groups: &[&[Action]], rect: bluesnap_core::Rect) -> Vec<(String, (f32, f32, f32, f32))> {
+    let mut items = Vec::new();
+    for (i, row) in toolbar_rows(groups, rect.w).iter().enumerate() {
+        let x = rect.x + (rect.w - panel_size(row, 0.).0) / 2.;
+        let y = rect.y + i as f32 * (BUTTON + GAP);
+        items.extend(row_items(&toolbar_slots(row, 0.), BUTTON, (x, y)));
+    }
+    items
 }
 
 /// Slots for `tool`'s style bar. When `with_layer_ops` is `true` (an element is
@@ -487,17 +525,24 @@ fn on_press(
     })
 }
 
-/// Renders the main toolbar with `groups` of actions at (`x`, `y`).
+/// Render the same action groups in one or more centered rows.
 pub fn toolbar(
     view: &CanvasView,
     groups: &[&[Action]],
     mode: ToolbarMode,
-    x: f32,
-    y: f32,
+    rect: bluesnap_core::Rect,
     cx: &mut Context<CanvasView>,
 ) -> AnyElement {
+    let mut panel = floating_panel((rect.w, rect.h), rect.x, rect.y).flex_col();
+    for row in toolbar_rows(groups, rect.w) {
+        panel = panel.child(action_row(view, row, mode, cx));
+    }
+    panel.into_any_element()
+}
+
+fn action_row(view: &CanvasView, groups: &[&[Action]], mode: ToolbarMode, cx: &mut Context<CanvasView>) -> Div {
     let editor = view.editor();
-    let mut bar = floating_panel(panel_size(groups, 0.0), x, y);
+    let mut bar = div().flex().items_center().gap(px(GAP)).flex_none();
     for (i, group) in groups.iter().enumerate() {
         if i > 0 {
             bar = bar.child(separator());
@@ -517,7 +562,7 @@ pub fn toolbar(
             }));
         }
     }
-    bar.into_any_element()
+    bar
 }
 
 fn style_button(active: bool) -> Div {
@@ -1251,6 +1296,25 @@ fn slider_track(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_actions_fit_portrait_displays_and_stay_in_order() {
+        for groups in [CAPTURE_TOOLBAR, CAPTURE_FOR_EDITOR_TOOLBAR] {
+            for width in [320., 540., 640., 768., 1280.] {
+                let (w, h) = toolbar_size(groups, width);
+                assert!(w <= width);
+                let items = toolbar_items(groups, bluesnap_core::Rect::new(0., 0., w, h));
+                assert_eq!(items.len(), groups.iter().map(|g| g.len()).sum::<usize>());
+                for (_, (x, y, bw, bh)) in &items {
+                    assert!(*x >= PAD && *y >= PAD && x + bw <= w - PAD && y + bh <= h - PAD);
+                }
+                for ((name, (_, y, _, _)), expected) in items.iter().rev().zip(["Done", "Cancel", "Save"]) {
+                    assert_eq!(name, expected);
+                    assert_eq!(*y, h - BUTTON - BORDER - PAD);
+                }
+            }
+        }
+    }
 
     #[test]
     fn panel_size_counts_buttons_separators_and_gaps() {

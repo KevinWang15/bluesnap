@@ -154,28 +154,92 @@ pub fn encoded_size((w, h): (u32, u32)) -> (u32, u32) {
     (w.next_multiple_of(2), h.next_multiple_of(2))
 }
 
+#[derive(Clone, Copy, Debug)]
+enum LiveEncoder {
+    X264,
+    #[cfg(any(target_os = "macos", test))]
+    VideoToolbox,
+}
+
+impl LiveEncoder {
+    fn configure(self, cmd: &mut Command, fps: u32, size: (u32, u32), input: &str) {
+        let (width, height) = size;
+        let (w, h) = encoded_size(size);
+        cmd.args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr0",
+            "-s",
+            &format!("{width}x{height}"),
+            "-framerate",
+            &fps.to_string(),
+            "-i",
+            input,
+        ]);
+        // Pad only the right/bottom edge of an odd selection. No pixels
+        // outside the selected area may enter the encoder.
+        if (w, h) != size {
+            cmd.args(["-vf", &format!("pad={w}:{h}")]);
+        }
+        match self {
+            Self::X264 => h264(cmd, Quality::Full, fps, h),
+            #[cfg(any(target_os = "macos", test))]
+            Self::VideoToolbox => {
+                // Request hardware explicitly. If unavailable, use our bounded
+                // x264 settings instead of Apple's implicit software fallback.
+                cmd.args([
+                    "-c:v",
+                    "h264_videotoolbox",
+                    "-allow_sw",
+                    "0",
+                    "-realtime",
+                    "1",
+                    "-q:v",
+                    "80",
+                    "-pix_fmt",
+                    "nv12",
+                    "-movflags",
+                    "+faststart",
+                ]);
+            }
+        }
+    }
+
+    /// A codec in FFmpeg's list does not guarantee the current hardware can
+    /// encode the selected size. Exercise the actual path with one black frame
+    /// before the recording clock starts, without writing a temporary file.
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    fn probe(self, fps: u32, size: (u32, u32)) -> bool {
+        use std::time::{Duration, Instant};
+        let Ok(mut cmd) = ffmpeg() else { return false };
+        self.configure(&mut cmd, fps, size, "/dev/zero");
+        cmd.args(["-frames:v", "1", "-f", "h264", "pipe:1"]).stdin(Stdio::null()).stdout(Stdio::null());
+        let Ok(mut process) = Process::spawn(&mut cmd) else { return false };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match process.child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                _ => return false, // Process::drop terminates and reaps a stuck probe.
+            }
+        }
+    }
+
+    fn select(_fps: u32, _size: (u32, u32)) -> Self {
+        #[cfg(target_os = "macos")]
+        if Self::VideoToolbox.probe(_fps, _size) {
+            return Self::VideoToolbox;
+        }
+        Self::X264
+    }
+}
+
 pub fn encoder(fps: u32, size: (u32, u32), path: &Path) -> Result<Process> {
     let mut cmd = ffmpeg()?;
-    let (width, height) = size;
-    let (w, h) = encoded_size(size);
-    cmd.args([
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "bgr0",
-        "-s",
-        &format!("{width}x{height}"),
-        "-framerate",
-        &fps.to_string(),
-        "-i",
-        "pipe:0",
-    ]);
-    // Avoid copying every frame through a pad filter when the source is
-    // already even. When padding is needed never capture outside the crop.
-    if (w, h) != size {
-        cmd.args(["-vf", &format!("pad={w}:{h}")]);
-    }
-    h264(&mut cmd, Quality::Full, fps, h);
+    let codec = LiveEncoder::select(fps, size);
+    log::debug!("Recording {}×{} at {fps} fps with {codec:?}", size.0, size.1);
+    codec.configure(&mut cmd, fps, size, "pipe:0");
     Process::spawn(cmd.arg(path).stdin(Stdio::piped()).stdout(Stdio::null()))
 }
 
@@ -278,16 +342,49 @@ impl Edit {
         Some(PixelRect { x: offset(w - width), y: offset(h - height), width: width as i32, height: height as i32 })
     }
 
+    pub fn cropped_size(&self, size: (u32, u32)) -> (u32, u32) {
+        self.crop(size).map_or(size, |r| (r.width as u32, r.height as u32))
+    }
+
+    pub fn output_size(&self, size: (u32, u32)) -> (u32, u32) {
+        let (w, h) = self.cropped_size(size);
+        if self.max_height == 0 || self.max_height >= h {
+            return (w, h);
+        }
+        let width = (w as f64 * self.max_height as f64 / h as f64 / 2.).round() as u32;
+        (width.max(1) * 2, self.max_height)
+    }
+
+    // Match the encoder's effective choices before deciding if a stream
+    // can be reused. A limit above the source must never force a transcode.
+    pub fn effective(mut self, source: &Source, format: Format) -> Self {
+        if self.crop(source.size).is_none() {
+            self.aspect = Aspect::Original;
+            self.crop_position = 0.5;
+        }
+        if self.max_height >= self.cropped_size(source.size).1 {
+            self.max_height = 0;
+        }
+        if format == Format::Mp4 {
+            self.gif_fps = Self::new(source.duration).gif_fps;
+            if self.mp4_fps >= source.fps {
+                self.mp4_fps = 0;
+            }
+        } else {
+            self.mp4_fps = 0;
+            self.volume = 100;
+        }
+        self
+    }
+
     fn filter(&self, size: (u32, u32)) -> String {
         let mut filters = Vec::new();
         if let Some(PixelRect { x, y, width, height }) = self.crop(size) {
             filters.push(format!("crop={width}:{height}:{x}:{y}"));
         }
-        if self.max_height > 0 {
-            // A resolution choice is an upper bound. Never enlarge a small clip.
-            let h = self.max_height;
-            filters
-                .push(format!("scale=w='max(2,round(iw*min(ih,{h})/ih/2)*2)':h='min(ih,{h})':flags=lanczos,setsar=1"));
+        let (w, h) = self.output_size(size);
+        if h < self.cropped_size(size).1 {
+            filters.push(format!("scale={w}:{h}:flags=lanczos,setsar=1"));
         }
         if filters.is_empty() { "null".to_owned() } else { filters.join(",") }
     }
@@ -361,17 +458,8 @@ fn check_destination(source: &Path, selected: &Path, format: Format) -> Result<P
 
 fn stage_copy(source: &Source, edit: Edit, format: Format, stage: &Scratch) -> Result<tempfile::TempPath> {
     let tmp = stage.export_file()?.into_temp_path();
-    // Settings for the other file type have no effect on this export.
-    let mut original = Edit::new(source.duration);
-    // Selecting a ratio the source already has still permits a lossless copy.
-    if edit.crop(source.size).is_none() {
-        original.aspect = edit.aspect;
-        original.crop_position = edit.crop_position;
-    }
-    match format {
-        Format::Mp4 => original.gif_fps = edit.gif_fps,
-        Format::Gif => original.mp4_fps = edit.mp4_fps,
-    }
+    let edit = edit.effective(source, format);
+    let original = Edit::new(source.duration);
     let same_format = Format::from_path(&source.path) == Some(format);
     if same_format && edit == original {
         std::fs::copy(&source.path, &tmp)?;
@@ -385,6 +473,11 @@ fn stage_copy(source: &Source, edit: Edit, format: Format, stage: &Scratch) -> R
         export(source, edit, format, &tmp)?;
     }
     Ok(tmp)
+}
+
+pub fn render_mp4(source: &Source, edit: Edit, stage: &Scratch) -> Result<PathBuf> {
+    let file = stage_copy(source, edit, Format::Mp4, stage)?;
+    Ok(stage.finish_take(&file)?)
 }
 
 fn publish_copy(tmp: tempfile::TempPath, selected: &Path, destination: &Path) -> Result<()> {
@@ -408,11 +501,20 @@ pub fn save_copy(source: &Source, edit: Edit, format: Format, selected: &Path) -
 /// Decode the original frame once per seek. Changing the crop only moves
 /// the overlay, so the image stays still and dragging never starts FFmpeg.
 pub fn preview(source: &Source, time: f64) -> Result<(u32, u32, Vec<u8>)> {
-    let (w, h) = source.size;
+    preview_crop(source, time, None)
+}
+
+pub fn preview_crop(source: &Source, time: f64, crop: Option<PixelRect>) -> Result<(u32, u32, Vec<u8>)> {
+    let (w, h) = crop.map_or(source.size, |r| (r.width as u32, r.height as u32));
     let scale = (960. / w as f64).min(540. / h as f64).min(1.);
     let scaled = |n| (n as f64 * scale).round().max(1.) as u32;
     let (width, height) = (scaled(w), scaled(h));
-    let pixels = decode_frame(&source.path, time, &format!("scale={width}:{height}"), (width * height * 4) as usize)?;
+    let scale = format!("scale={width}:{height}");
+    let filter = match crop {
+        Some(r) => format!("crop={}:{}:{}:{},{scale}", r.width, r.height, r.x, r.y),
+        None => scale,
+    };
+    let pixels = decode_frame(&source.path, time, &filter, (width * height * 4) as usize)?;
     Ok((width, height, pixels))
 }
 
@@ -442,6 +544,22 @@ fn with_extension(path: PathBuf, format: Format) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_and_software_paths_share_the_exact_capture_bounds() {
+        let args = |codec: LiveEncoder, size| {
+            let mut command = Command::new("ffmpeg");
+            codec.configure(&mut command, 60, size, "pipe:0");
+            command.get_args().map(|v| v.to_string_lossy()).collect::<Vec<_>>().join(" ")
+        };
+        let software = args(LiveEncoder::X264, (303, 205));
+        let hardware = args(LiveEncoder::VideoToolbox, (303, 205));
+        assert_eq!(hardware.split(" -c:v").next(), software.split(" -c:v").next());
+        assert!(hardware.contains("-s 303x205 -framerate 60 -i pipe:0 -vf pad=304:206"));
+        assert!(hardware.contains("-c:v h264_videotoolbox -allow_sw 0"));
+        assert!(software.contains("-c:v libx264"));
+        assert!(!args(LiveEncoder::VideoToolbox, (304, 206)).contains("pad="));
+    }
 
     #[test]
     fn ffmpeg_can_be_installed_between_checks_and_an_override_never_falls_back() -> Result<()> {
@@ -492,7 +610,9 @@ mod tests {
         edit.aspect = Aspect::Wide;
         assert_eq!(edit.filter(tall), "crop=1080:608:0:1312");
         edit.max_height = 720;
-        assert!(edit.filter(tall).starts_with("crop=1080:608:0:1312,scale="));
+        assert_eq!(edit.filter(tall), "crop=1080:608:0:1312");
+        assert_eq!(edit.output_size(tall), (1080, 608));
+        assert_eq!(edit.output_size(wide), (1280, 720));
     }
 
     #[test]
@@ -560,6 +680,10 @@ mod tests {
             assert!(output.status.success());
             serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["streams"].clone()
         };
+        #[cfg(unix)]
+        assert!(LiveEncoder::X264.probe(60, (303, 205)));
+        #[cfg(target_os = "linux")]
+        assert!(!LiveEncoder::VideoToolbox.probe(60, (303, 205)));
         let native = path("native.mp4");
         let mut source = encoder(super::super::CAPTURE_FPS, (1920, 1200), &native)?;
         let frame = vec![64u8; 1920 * 1200 * 4];
@@ -591,20 +715,23 @@ mod tests {
         assert_ne!(preview(&source(&src), 0.)?, preview(&source(&src), 1.)?);
         assert_ne!(thumbnail(&src, 0.)?, thumbnail(&src, 1.)?);
 
-        let tone = |rate: u32| -> Result<Track> {
+        // Put one source on each side so dropping either input is audible in the decoded mix.
+        let tone = |rate: u32, channel: usize| -> Result<Track> {
             let path = path(&format!("tone-{rate}.pcm"));
             let mut audio = fs::File::create(&path)?;
             let samples = (0..rate * 2)
                 .flat_map(|i| {
-                    let v = ((i as f64 / rate as f64 * 2764.6).sin() * 6000.) as i16;
-                    [v.to_le_bytes(), v.to_le_bytes()].concat()
+                    let mut frame = [0i16; 2];
+                    let phase = i as f64 / rate as f64 * 440. * std::f64::consts::TAU;
+                    frame[channel] = (phase.sin() * 6000.) as i16;
+                    frame.into_iter().flat_map(i16::to_le_bytes)
                 })
                 .collect::<Vec<_>>();
             audio.write_all(&samples)?;
             Ok(Track { path, rate })
         };
         let mix = path("mixed.mp4");
-        mux(&src, &[tone(48000)?, tone(44100)?], &mix)?;
+        mux(&src, &[tone(48000, 0)?, tone(44100, 1)?], &mix)?;
         let streams = probe(&mix);
         assert_eq!(streams[1]["codec_name"], "aac");
         assert_eq!(streams[1]["channels"], 2);
@@ -614,23 +741,31 @@ mod tests {
         retime(&src, 1.5, &timed)?;
         assert!((duration(&probe(&timed)[0]) - 3.).abs() < 0.1);
         let single = path("single.mp4");
-        mux(&src, &[tone(48000)?], &single)?;
+        mux(&src, &[tone(48000, 0)?], &single)?;
         assert_eq!(probe(&single)[1]["channels"], 2);
 
         // Recording muted computer audio must not halve microphone volume.
         let silence = path("silence.pcm");
         fs::File::create(&silence)?.set_len(2 * 48000 * 4)?;
         let with_silence = path("mic and silent computer.mp4");
-        mux(&src, &[tone(48000)?, Track { path: silence, rate: 48000 }], &with_silence)?;
-        let rms = |file: &Path| -> Result<f64> {
+        mux(&src, &[tone(48000, 0)?, Track { path: silence, rate: 48000 }], &with_silence)?;
+        let rms = |file: &Path| -> Result<[f64; 2]> {
             let output = ffmpeg()?.arg("-i").arg(file).args(["-vn", "-f", "s16le", "pipe:1"]).output()?;
             ensure!(output.status.success() && !output.stdout.is_empty());
-            let samples = output.stdout.as_chunks::<2>().0.iter();
-            let n = samples.len() as f64;
-            Ok((samples.map(|s| f64::from(i16::from_le_bytes(*s)).powi(2)).sum::<f64>() / n).sqrt())
+            let frames = output.stdout.as_chunks::<4>().0;
+            Ok([0, 2].map(|i| {
+                let samples = frames.iter().map(|f| f64::from(i16::from_le_bytes([f[i], f[i + 1]])));
+                (samples.map(|s| s * s).sum::<f64>() / frames.len() as f64).sqrt()
+            }))
         };
-        let ratio = rms(&with_silence)? / rms(&single)?;
-        assert!((0.95..=1.05).contains(&ratio), "relative volume {ratio}");
+        let [reference, quiet] = rms(&single)?;
+        assert!(reference > 3500. && quiet < 100.);
+        let [left, right] = rms(&mix)?;
+        let [mic, muted] = rms(&with_silence)?;
+        assert!(muted < 100.);
+        for level in [left, right, mic] {
+            assert!((0.95..=1.05).contains(&(level / reference)), "level {level}, expected {reference}");
+        }
 
         let bitstream = |file: &Path| -> Result<Vec<u8>> {
             let output =
@@ -651,6 +786,7 @@ mod tests {
         let small = path("keep-small.mp4");
         save_copy(&source(&single), Edit { max_height: 720, ..original }, Format::Mp4, &small)?;
         assert_eq!(probe(&small)[0]["height"], 78);
+        assert_eq!(fs::read(&single)?, fs::read(&small)?);
         let compact = path("compact.mp4");
         save_copy(&source(&single), Edit { quality: Quality::Compact, ..original }, Format::Mp4, &compact)?;
         assert!(bitstream(&single)? != bitstream(&compact)?);
@@ -676,6 +812,30 @@ mod tests {
         assert_eq!(streams[0]["height"], 78);
         assert_eq!(streams[0]["width"], 78);
         assert!((duration(&streams[0]) - 1.).abs() < 0.1);
+
+        // The player and clipboard must receive the same edited video as Save,
+        // even after transferring a draft back to the corner preview.
+        let input = path("draft.mp4");
+        fs::copy(&mix, &input)?;
+        let mut clip = super::super::save::Clip::new(
+            source(&input),
+            folder.path().into(),
+            true,
+            None,
+            Scratch::new(folder.path())?,
+        )?;
+        clip.edit = edit;
+        let mut draft = clip.transfer();
+        let played = draft.prepare(false)?;
+        assert_eq!(bitstream(&played)?, bitstream(&trimmed)?);
+        assert_eq!(probe(&played).as_array().unwrap().len(), 1);
+        let copied = draft.prepare(true)?;
+        assert_eq!(draft.prepare(true)?, copied);
+        assert_ne!(copied, draft.source.path);
+        draft.discard();
+        drop(draft);
+        assert!(!played.exists());
+        assert_eq!(bitstream(&copied)?, bitstream(&trimmed)?);
 
         let gif = path("loop.gif");
         assert_eq!(save_copy(&source(&mix), edit, Format::Gif, &gif)?, gif);
