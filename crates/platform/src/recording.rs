@@ -128,6 +128,13 @@ pub fn computer_audio_supported() -> bool {
 /// worker thread (in particular, the same COM apartment on Windows).
 pub trait Audio {
     fn sample_rate(&self) -> u32;
+
+    /// Continuous devices deliver silence as PCM. Some loopback APIs omit
+    /// silent packets altogether, so only those inputs need gap detection.
+    fn skips_silence(&self) -> bool {
+        false
+    }
+
     /// The first call primes the input just before the recording clock starts.
     /// The caller discards that batch, including any buffered setup audio.
     fn drain(&mut self, samples: &mut Vec<i16>) -> anyhow::Result<()>;

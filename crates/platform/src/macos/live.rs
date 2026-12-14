@@ -1,4 +1,4 @@
-//! One native input per recording take. Handles stay on the capture worker.
+//! Native screen and camera inputs. Only the camera may move from preview to recording.
 //! The Objective-C delegates retain the latest sample on their own queues.
 
 use std::{ffi::c_void, ptr::NonNull};
@@ -20,7 +20,8 @@ unsafe extern "C" {
         exclude: *const u32,
         count: usize,
     ) -> *mut c_void;
-    fn bluesnap_camera_open(denied: *mut bool) -> *mut c_void;
+    fn bluesnap_camera_access() -> bool;
+    fn bluesnap_camera_open() -> *mut c_void;
     fn bluesnap_video_read(handle: *mut c_void, dst: *mut u8, width: u32, height: u32) -> bool;
     fn bluesnap_video_close(handle: *mut c_void);
 }
@@ -34,8 +35,8 @@ impl Input {
             .and_then(|n| n.checked_mul(4))
             .context("Invalid capture size")?;
         image.bgrx.resize(len, 0);
-        // SAFETY: this input owns a retained handle, dimensions stay fixed
-        // during a take and the bridge writes at most width * height * 4 bytes.
+        // SAFETY: this input owns a retained handle. The buffer above and
+        // the bridge use the same current width * height * 4 byte length.
         Ok(unsafe { bluesnap_video_read(self.0.as_ptr(), image.bgrx.as_mut_ptr(), image.width, image.height) })
     }
 }
@@ -108,18 +109,34 @@ pub struct Camera {
     image: Image,
 }
 
+// SAFETY: The preview worker relinquishes the sole handle before the
+// recording worker uses it. Its AVCaptureSession has no UI or thread-bound
+// objects. The delegate protects shared frames with NSCondition, and all
+// reads, resizes and teardown are serialized by exclusive Rust ownership.
+unsafe impl Send for Camera {}
+
 impl Camera {
-    pub fn open(edge: u32) -> Result<Self> {
+    pub fn open(edge: u32, active: impl FnOnce() -> bool) -> Result<Self> {
         ensure!(edge > 0, "Empty camera overlay");
-        let mut denied = false;
-        // SAFETY: the synchronous call initializes denied and transfers ownership.
-        let handle = unsafe { bluesnap_camera_open(&mut denied) };
-        ensure!(!denied, "Allow BlueSnap under System Settings → Privacy & Security → Camera and try again.");
+        // SAFETY: the synchronous permission check takes no pointers.
+        let granted = unsafe { bluesnap_camera_access() };
+        ensure!(granted, "Allow BlueSnap under System Settings → Privacy & Security → Camera and try again.");
+        // The user may have closed setup while macOS was asking permission.
+        ensure!(active(), "Camera preview closed");
+        // SAFETY: the bridge transfers one retained reference on success.
+        let handle = unsafe { bluesnap_camera_open() };
         let input = Input(
             NonNull::new(handle)
                 .context("Could not start the camera. Check the connection and close other camera apps.")?,
         );
         Ok(Self { input, image: Image { width: edge, height: edge, bgrx: Vec::new() } })
+    }
+
+    pub fn resize(&mut self, edge: u32) -> Result<()> {
+        ensure!(edge > 0, "Empty camera overlay");
+        self.image.width = edge;
+        self.image.height = edge;
+        Ok(())
     }
 
     pub fn frame(&mut self) -> Result<&[u8]> {

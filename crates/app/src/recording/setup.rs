@@ -2,8 +2,11 @@
 //! panels are transient, so resizing and switching back keep the same region.
 use bluesnap_core::{Editor, Rect};
 use gpui::prelude::*;
-use gpui::{App, ClipboardItem, Context, Div, FontWeight, MouseButton, Stateful, Window, div, px, rgb, rgba, white};
+use gpui::{ClipboardItem, Context, Div, FontWeight, MouseButton, Stateful, Window, div, px, rgb, rgba, white};
+use gpui::{ObjectFit, RenderImage, StyledImage, Task};
+use std::{sync::Arc, time::Duration};
 
+use super::camera::Session;
 use super::widgets::{self, icon as glyph, row};
 use super::{AudioSource, CameraShape, Click, Cursor, Options, Position, Target, controls, media};
 use crate::output::Finish;
@@ -62,14 +65,61 @@ enum Panel {
     Ready,
 }
 
+struct Viewfinder {
+    session: Session,
+    _updates: Task<()>,
+    frame: Option<Arc<RenderImage>>,
+    error: Option<String>,
+}
+
 pub(crate) struct Setup {
     panel: Option<Panel>,
-    options: Options,
+    camera: Option<Viewfinder>,
 }
 
 impl Setup {
-    pub fn new(cx: &App) -> Self {
-        Self { panel: None, options: cx.global::<AppState>().recorder.options }
+    pub fn new() -> Self {
+        Self { panel: None, camera: None }
+    }
+
+    pub(crate) fn stop_camera(&mut self, window: &mut Window) {
+        if let Some(camera) = self.camera.take()
+            && let Some(frame) = camera.frame
+        {
+            window.drop_image(frame).ok();
+        }
+    }
+
+    // Demand-driven at 15 fps. Never queue frames or keep unbounded GPU
+    // textures while the user is deciding where to place the camera.
+    fn start_camera(&mut self, edge: u32, window: &Window, cx: &Context<CanvasView>) {
+        let session = Session::start(edge.clamp(2, 480));
+        let reader = session.clone();
+        let updates = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let frame = reader.preview().await;
+                let failed = frame.is_err();
+                let result = this.update_in(cx, |view, window, cx| {
+                    let camera = view.recording.as_mut()?.camera.as_mut()?;
+                    if let Some(old) = camera.frame.take() {
+                        window.drop_image(old).ok();
+                    }
+                    match frame {
+                        Ok(image) => {
+                            camera.frame = crate::gpu_image::render_image(image.width, image.height, image.bgrx)
+                        }
+                        Err(e) => camera.error = Some(e.to_string()),
+                    }
+                    cx.notify();
+                    Some(())
+                });
+                if failed || !matches!(result, Ok(Some(()))) {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(67)).await;
+            }
+        });
+        self.camera = Some(Viewfinder { session, _updates: updates, frame: None, error: None });
     }
 
     pub fn dismiss(&mut self) -> bool {
@@ -77,10 +127,14 @@ impl Setup {
     }
 
     pub fn start(&mut self, target: Target, cx: &mut Context<CanvasView>) -> bool {
+        let options = Options { scale: target.display.scale_factor, ..cx.global::<AppState>().recorder.options() };
+        let camera = self.camera.as_ref().filter(|_| options.camera != CameraShape::Off);
         self.panel = if target.rect.width < 2 || target.rect.height < 2 {
             Some(Panel::TooSmall)
         } else if media::ffmpeg_path().is_none() {
             Some(Panel::Install)
+        } else if camera.is_some_and(|c| c.error.is_some()) {
+            Some(Panel::Camera)
         } else {
             None
         };
@@ -88,10 +142,9 @@ impl Setup {
             cx.notify();
             return false;
         }
-        cx.global_mut::<AppState>().recorder.options = self.options.for_next_recording();
-        let options = Options { scale: target.display.scale_factor, ..self.options };
+        let camera = camera.map(|c| c.session.clone());
         cx.defer(move |cx| {
-            if let Err(e) = controls::start(target, options, cx) {
+            if let Err(e) = controls::start(target, options, camera, cx) {
                 crate::show_error(format!("Cannot start recording. {e:#}"), cx);
             }
         });
@@ -106,7 +159,7 @@ impl Setup {
         live_hint: &'static str,
         cx: &mut Context<CanvasView>,
     ) -> Div {
-        let o = self.options;
+        let o = cx.global::<AppState>().recorder.options();
         match panel {
             Panel::TooSmall => div().text_color(rgb(DANGER)).child("Select an area of at least 2 × 2 pixels."),
             Panel::Install | Panel::StillMissing => installation_help(panel == Panel::StillMissing, cx),
@@ -131,7 +184,7 @@ impl Setup {
                         cx,
                     ))
                 })
-                .child(note("Your camera turns on when recording starts.")),
+                .child(self.camera_note(cx)),
             Panel::Keys => group()
                 .child(choice("Show shortcuts", o.shortcuts, TOGGLE, |o, v| o.shortcuts = v, cx))
                 .child(position_picker(o.key_position, |o, v| o.key_position = v, cx))
@@ -199,6 +252,24 @@ impl Setup {
         }
     }
 
+    fn camera_note(&self, cx: &Context<CanvasView>) -> Div {
+        match self.camera.as_ref() {
+            None => note("Choose a shape to start a live camera preview."),
+            Some(Viewfinder { error: Some(message), .. }) => group()
+                .child(div().text_size(px(12.)).text_color(rgb(DANGER)).child(message.clone()))
+                .child(div().id("camera-retry").cursor_pointer().text_color(rgb(LINK)).child("Retry camera").on_click(
+                    cx.listener(|view, _, window, cx| {
+                        if let Some(setup) = &mut view.recording {
+                            setup.stop_camera(window);
+                            cx.notify();
+                        }
+                    }),
+                )),
+            Some(cam) if cam.frame.is_none() => note("Starting camera…"),
+            Some(_) => note("Live preview is on. Choose Off to stop the camera."),
+        }
+    }
+
     pub(crate) fn toolbar_bounds(area: Rect, window: &Window) -> Rect {
         let size = window.viewport_size();
         let (sw, sh) = (f32::from(size.width), f32::from(size.height));
@@ -208,16 +279,23 @@ impl Setup {
     }
 
     pub fn render(
-        &self,
+        &mut self,
         rect: Rect,
         editor: &Editor,
         back: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<CanvasView>,
     ) -> Div {
         let is_window = editor.picked_window().is_some();
-        let o = self.options;
+        let o = cx.global::<AppState>().recorder.options();
         let (sw, sh) = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
+        if o.camera == CameraShape::Off {
+            self.stop_camera(window);
+        } else if self.camera.is_none()
+            && let Some(area) = editor.selection()
+        {
+            self.start_camera(o.camera_edge(area.w as u32, area.h as u32), window, cx);
+        }
         let shortcuts = o.shortcuts;
         let toolbar = Self::toolbar_bounds(rect, window);
         let Rect { x, y, w: width, h: bar_height } = toolbar;
@@ -271,7 +349,7 @@ impl Setup {
                         cx.stop_propagation();
                         if let Some(rec) = &mut v.recording {
                             rec.dismiss();
-                            rec.options.audio[index] = !enabled;
+                            cx.global_mut::<AppState>().recorder.change(|o| o.audio[index] = !enabled);
                         }
                         cx.notify();
                     }),
@@ -349,7 +427,7 @@ impl Setup {
                         cx.stop_propagation();
                         if let Some(rec) = &mut v.recording {
                             rec.dismiss();
-                            rec.options.shortcuts = !rec.options.shortcuts;
+                            cx.global_mut::<AppState>().recorder.change(|o| o.shortcuts = !o.shortcuts);
                         }
                         cx.notify();
                     }),
@@ -390,16 +468,24 @@ impl Setup {
         let mut result = div().absolute().size_full().text_color(rgb(INK)).text_size(px(13.));
         let [camera, keys_sample] = samples(o, rect, toolbar);
         if let Some(at) = camera {
-            let icon = (at.w * 0.43).min(44.);
-            result = result.child(
-                sample(at)
-                    .when(o.camera == CameraShape::Circle, |d| d.rounded_full())
-                    .border_2()
-                    .border_color(white())
-                    .bg(rgba(0x173459ca))
-                    .shadow_md()
-                    .child(glyph("icons/webcam.svg", icon, 0xffffff)),
-            );
+            let circle = o.camera == CameraShape::Circle;
+            let shell = sample(at)
+                .when(circle, |d| d.rounded_full())
+                .border_2()
+                .border_color(white())
+                .bg(rgb(SOFT))
+                .shadow_md();
+            let camera = self.camera.as_ref();
+            let shell = if let Some(frame) = camera.and_then(|c| c.frame.clone()) {
+                shell.child(
+                    gpui::img(frame).size_full().object_fit(ObjectFit::Fill).when(circle, |img| img.rounded_full()),
+                )
+            } else if camera.is_some_and(|c| c.error.is_some()) {
+                shell.child(glyph("icons/webcam-off.svg", (at.w * 0.4).min(28.), DANGER))
+            } else {
+                shell.text_color(rgb(LINK)).text_size(px(12.)).child(if at.w >= 108. { "Starting…" } else { "…" })
+            };
+            result = result.child(shell);
         }
         if let Some(at) = keys_sample {
             let label = if cfg!(target_os = "macos") { "Cmd + C" } else { "Ctrl + C" };
@@ -540,7 +626,7 @@ fn sample(at: Rect) -> Div {
         .justify_center()
 }
 
-// Preview the actual overlay positions without accessing the webcam. When
+// Preview the live camera and the shortcut sample in their chosen corners. When
 // the toolbar is inside a full-screen capture, lift the samples above it.
 fn samples(o: Options, area: Rect, bar: Rect) -> [Option<Rect>; 2] {
     let (w, h) = (area.w as u32, area.h as u32);
@@ -687,8 +773,8 @@ fn position_picker(value: Position, change: fn(&mut Options, Position), cx: &Con
                 .tooltip(toolbar::tooltip(label))
                 .child(glyph(path, 22., if selected { LINK } else { MUTED }))
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    if let Some(setup) = &mut view.recording {
-                        change(&mut setup.options, position);
+                    if view.recording.is_some() {
+                        cx.global_mut::<AppState>().recorder.change(|o| change(o, position));
                         cx.notify();
                     }
                 })),
@@ -705,8 +791,8 @@ fn choice<T: Copy + PartialEq + 'static>(
     cx: &Context<CanvasView>,
 ) -> Div {
     widgets::choices(title, value, items, cx, move |view, v, _, cx| {
-        if let Some(setup) = &mut view.recording {
-            change(&mut setup.options, v);
+        if view.recording.is_some() {
+            cx.global_mut::<AppState>().recorder.change(|o| change(o, v));
             cx.notify();
         }
     })

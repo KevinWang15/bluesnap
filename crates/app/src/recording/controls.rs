@@ -81,7 +81,12 @@ fn bar_rect(target: &Target, top: bool, sources: usize) -> PixelRect {
     PixelRect { x, y, width, height }
 }
 
-pub(super) fn start(mut target: Target, mut options: Options, cx: &mut App) -> Result<()> {
+pub(super) fn start(
+    mut target: Target,
+    mut options: Options,
+    camera: Option<super::camera::Session>,
+    cx: &mut App,
+) -> Result<()> {
     let platform = bluesnap_platform::native();
     let display = cx
         .displays()
@@ -238,7 +243,7 @@ pub(super) fn start(mut target: Target, mut options: Options, cx: &mut App) -> R
         }
         let (events, mut changes) = futures::channel::mpsc::unbounded();
         let task = cx.background_executor().spawn(async move {
-            engine::run(target, &mut options, fonts, directory, rx, |s| {
+            engine::run(target, &mut options, fonts, directory, rx, camera, |s| {
                 events.unbounded_send(s).ok();
             })
         });
@@ -435,6 +440,7 @@ impl Render for Controls {
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.commands.send(Command::Mute(source, !muted)).is_ok() {
                             s.muted[index] = !muted;
+                            cx.global_mut::<AppState>().recorder.change(|o| o.audio[index] = !s.muted[index]);
                             cx.notify();
                         }
                     })),
@@ -464,6 +470,7 @@ impl Render for Controls {
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.commands.send(Command::Shortcuts(!enabled)).is_ok() {
                             s.shortcuts = !enabled;
+                            cx.global_mut::<AppState>().recorder.change(|o| o.shortcuts = s.shortcuts);
                             cx.notify();
                         }
                     })),

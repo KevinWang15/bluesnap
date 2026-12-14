@@ -229,7 +229,7 @@ void *bluesnap_screen_open(uint32_t display, uint32_t window, int32_t x, int32_t
     }
 }
 
-void *bluesnap_camera_open(bool *denied) {
+bool bluesnap_camera_access(void) {
     @autoreleasepool {
         dispatch_semaphore_t ready = dispatch_semaphore_create(0);
         __block BOOL allowed = NO;
@@ -237,8 +237,12 @@ void *bluesnap_camera_open(bool *denied) {
             allowed = granted;
             dispatch_semaphore_signal(ready);
         }];
-        *denied = dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)) || !allowed;
-        if (*denied) return NULL;
+        return !dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)) && allowed;
+    }
+}
+
+void *bluesnap_camera_open(void) {
+    @autoreleasepool {
         BlueSnapVideo *video = [BlueSnapVideo new];
         if ([video startCamera]) return (__bridge_retained void *)video;
         [video stop];
@@ -278,14 +282,17 @@ bool bluesnap_video_read(void *handle, uint8_t *dst, uint32_t width, uint32_t he
         id frame = video.latest;
         BOOL valid = frame && !video.ended &&
             (!camera || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - video.lastFrame < 3 * NSEC_PER_SEC);
-        BOOL copy = valid && (!camera || video.changed);
+        // The capture worker can take over at a different overlay size.
+        size_t bytes = (size_t)width * height * 4;
+        BOOL resized = camera && video.scaled.length != bytes;
+        BOOL copy = valid && (!camera || video.changed || resized);
         video.changed = NO;
         [video.ready unlock];
         if (!copy) return valid;
         // vImage reflection requires a distinct destination. Resize only on
         // the capture thread, never on AVFoundation's sample delivery queue.
-        if (camera && !video.scaled) {
-            video.scaled = [NSMutableData dataWithLength:(size_t)width * height * 4];
+        if (resized) {
+            video.scaled = [NSMutableData dataWithLength:bytes];
             if (!video.scaled) return false;
         }
         // Keep the frame alive through unlock, even if a newer sample arrives.

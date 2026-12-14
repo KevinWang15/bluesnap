@@ -1,17 +1,19 @@
 //! The native Mac camera and the FFmpeg camera pipe retain only the latest
 //! frame. Both use the same placement and shape when drawing the overlay.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bluesnap_platform::Image;
+use futures::channel::oneshot;
+use std::sync::{Arc, mpsc};
 
 use super::{CameraShape, Options};
 #[cfg(any(not(target_os = "macos"), test))]
 use {
     super::media::{Process, ffmpeg},
-    anyhow::{Context, bail, ensure},
+    anyhow::{bail, ensure},
     std::io::Read,
     std::process::Stdio,
-    std::sync::{Arc, Condvar, Mutex},
+    std::sync::{Condvar, Mutex},
     std::time::{Duration, Instant},
 };
 
@@ -112,14 +114,21 @@ pub struct Camera {
 }
 
 impl Camera {
-    pub fn open(options: Options, (w, h): (u32, u32)) -> Result<Self> {
-        let edge = options.camera_edge(w, h);
+    pub fn open(edge: u32) -> Result<Self> {
+        Self::open_if(edge, || true)
+    }
+
+    fn open_if(edge: u32, active: impl FnOnce() -> bool) -> Result<Self> {
         #[cfg(target_os = "macos")]
         {
-            Ok(Self { edge, feed: Feed::Native(bluesnap_platform::Camera::open(edge)?) })
+            Ok(Self { edge, feed: Feed::Native(bluesnap_platform::Camera::open(edge, active)?) })
         }
         #[cfg(not(target_os = "macos"))]
-        Self::from_input(edge, device()?)
+        {
+            let input = device()?;
+            ensure!(active(), "Camera preview closed");
+            Self::from_input(edge, input)
+        }
     }
 
     #[cfg(any(not(target_os = "macos"), test))]
@@ -174,7 +183,7 @@ impl Camera {
         Ok(Self { feed: Feed::Pipe { _process: process, latest }, edge })
     }
 
-    pub fn draw(&mut self, image: &mut Image, options: Options) -> Result<()> {
+    fn with_pixels<T>(&mut self, consume: impl FnOnce(&[u8]) -> T) -> Result<T> {
         #[cfg(any(not(target_os = "macos"), test))]
         let frame;
         let pixels = match &mut self.feed {
@@ -190,23 +199,133 @@ impl Camera {
                 frame.pixels.as_slice()
             }
         };
-        let edge = self.edge;
-        let (x, y) = options.camera_position.origin(image.width, image.height, edge, edge);
-        for row in 0..edge {
-            let inset = if options.camera == CameraShape::Circle {
-                let radius = edge as f32 * 0.5;
-                let dy = row as f32 + 0.5 - radius;
-                (radius - (radius * radius - dy * dy).sqrt()).round() as u32
-            } else {
-                0
-            };
-            let dst = (((y + row) * image.width + x + inset) * 4) as usize;
-            let src = ((row * edge + inset) * 4) as usize;
-            let len = ((edge - 2 * inset) * 4) as usize;
-            image.bgrx[dst..dst + len].copy_from_slice(&pixels[src..src + len]);
-        }
-        Ok(())
+        Ok(consume(pixels))
     }
+
+    fn preview(&mut self) -> Result<Image> {
+        let mut bgra = self.with_pixels(<[u8]>::to_vec)?;
+        // The camera pipe is BGRX. GPUI needs an explicit opaque alpha.
+        for a in bgra.iter_mut().skip(3).step_by(4) {
+            *a = 255;
+        }
+        Ok(Image { width: self.edge, height: self.edge, bgrx: bgra })
+    }
+
+    fn for_recording(mut self, edge: u32) -> Result<Self> {
+        if self.edge == edge {
+            return Ok(self);
+        }
+        match &mut self.feed {
+            #[cfg(target_os = "macos")]
+            Feed::Native(camera) => {
+                camera.resize(edge)?;
+                self.edge = edge;
+                Ok(self)
+            }
+            #[cfg(any(not(target_os = "macos"), test))]
+            Feed::Pipe { .. } => {
+                // FFmpeg's raw pipe has fixed dimensions. Release the device
+                // first if the user changed the selection or overlay size.
+                drop(self);
+                Self::open(edge)
+            }
+        }
+    }
+
+    pub fn draw(&mut self, image: &mut Image, options: Options) -> Result<()> {
+        let edge = self.edge;
+        self.with_pixels(|pixels| {
+            let (x, y) = options.camera_position.origin(image.width, image.height, edge, edge);
+            for row in 0..edge {
+                let inset = if options.camera == CameraShape::Circle {
+                    let radius = edge as f32 * 0.5;
+                    let dy = row as f32 + 0.5 - radius;
+                    (radius - (radius * radius - dy * dy).sqrt()).round() as u32
+                } else {
+                    0
+                };
+                let dst = (((y + row) * image.width + x + inset) * 4) as usize;
+                let src = ((row * edge + inset) * 4) as usize;
+                let len = ((edge - 2 * inset) * 4) as usize;
+                image.bgrx[dst..dst + len].copy_from_slice(&pixels[src..src + len]);
+            }
+        })
+    }
+}
+
+// A single owner opens the device off the UI thread. The view requests one
+// frame at a time, then the recorder takes ownership of the running camera.
+// Dropping both senders on Off, Back or Esc releases the camera on its worker.
+#[derive(Clone)]
+pub(super) struct Session(Arc<mpsc::Sender<Request>>);
+
+enum Request {
+    Preview(oneshot::Sender<Result<Image>>),
+    Record(mpsc::Sender<Result<Camera>>),
+}
+
+impl Session {
+    pub fn start(edge: u32) -> Self {
+        Self::spawn(move |active| Camera::open_if(edge, active))
+    }
+
+    fn spawn(open: impl FnOnce(&dyn Fn() -> bool) -> Result<Camera> + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(tx);
+        let owner = Arc::downgrade(&tx);
+        std::thread::spawn(move || {
+            let Ok(first) = rx.recv() else { return };
+            let mut camera = open(&|| owner.strong_count() != 0);
+            for request in std::iter::once(first).chain(rx) {
+                match request {
+                    Request::Preview(reply) => {
+                        let frame = match &mut camera {
+                            Ok(camera) => camera.preview(),
+                            Err(e) => Err(anyhow::anyhow!("{e}")),
+                        };
+                        let failed = frame.is_err();
+                        let _ = reply.send(frame);
+                        if failed {
+                            break;
+                        }
+                    }
+                    Request::Record(reply) => {
+                        let _ = reply.send(camera);
+                        break;
+                    }
+                }
+            }
+        });
+        Self(tx)
+    }
+
+    pub async fn preview(&self) -> Result<Image> {
+        let (tx, rx) = oneshot::channel();
+        self.0.send(Request::Preview(tx)).ok();
+        rx.await.context("Camera preview stopped")?
+    }
+
+    pub fn into_camera(self, edge: u32) -> Result<Camera> {
+        let (tx, rx) = mpsc::channel();
+        self.0.send(Request::Record(tx)).ok();
+        rx.recv().context("Camera preview stopped")??.for_recording(edge)
+    }
+}
+
+#[test]
+fn closing_setup_while_permission_is_pending_cancels_the_open() {
+    let (resume, granted) = mpsc::channel();
+    let (checked, result) = mpsc::channel();
+    let session = Session::spawn(move |active| {
+        granted.recv()?;
+        checked.send(active())?;
+        bail!("Mock camera closed")
+    });
+    let (reply, _frame) = oneshot::channel();
+    session.0.send(Request::Preview(reply)).unwrap();
+    drop(session);
+    resume.send(()).unwrap();
+    assert!(!result.recv_timeout(Duration::from_secs(2)).unwrap());
 }
 
 #[test]
@@ -216,7 +335,11 @@ fn camera_pipe_updates_both_shapes_without_drawing_outside_the_overlay() -> Resu
     let mut options = Options::default();
     let edge = options.camera_edge(width, height);
     assert_eq!(edge, 53); // Odd dimensions exercise exact cropping of chroma-subsampled frames.
-    let mut camera = Camera::from_input(edge, demo_input())?;
+    let session = Session::spawn(move |_| Camera::from_input(edge, demo_input()));
+    let preview = futures::executor::block_on(session.preview())?;
+    assert_eq!((preview.width, preview.height), (edge, edge));
+    assert!(preview.bgrx.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+    let mut camera = session.into_camera(edge)?;
     let (left, top) = options.camera_position.origin(width, height, edge, edge);
     let mut draw = |options| -> Result<Vec<u8>> {
         let mut image = Image { width, height, bgrx: vec![80; (width * height * 4) as usize] };

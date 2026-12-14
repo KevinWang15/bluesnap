@@ -185,7 +185,7 @@ fn main() {
             editors: Vec::new(),
             hidden_editor: None,
             scrolling: None,
-            recorder: Default::default(),
+            recorder: recording::Recorder::load(),
             startup_toast: None,
             hotkeys,
             capture_hotkey,

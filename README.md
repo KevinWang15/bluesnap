@@ -68,17 +68,22 @@ permissions as needed.
   combinations such as Ctrl+C or Cmd+C and navigation keys. Ordinary typing
   stays hidden. You can turn labels on or off during a recording.
 - **Camera** adds a circle or square overlay from your default camera.
-  Choose a corner and size using the on-screen outline. The camera turns
-  on when recording starts. Shortcut labels stack clear of the camera
-  when you choose the same corner for both.
+  Choose a shape to see a live preview in the selected area. Adjust its
+  corner and size before you record. If you keep the camera enabled, the
+  preview starts when you next open the recording controls for a selection.
+  Choose **Off** or leave recording mode to stop the preview. Shortcut
+  labels move clear of the camera when you choose the same corner for both.
 - **Pointer** lets you hide or enlarge the cursor, smooth its movement,
   highlight clicks or zoom in when you click.
 - **Live controls** sets where the pause and stop buttons appear during
   recording. The hint shows which side has enough room.
 
-Mic, computer audio, camera and shortcut labels start off for every new
-recording. BlueSnap remembers your countdown and presentation choices,
-including label style and pointer effects, until you quit.
+Mic, computer audio, camera and shortcut labels start off the first time
+you record. BlueSnap remembers all recording toolbar choices as you change
+them, even if you cancel or quit. Muting an input or changing shortcut
+labels during a recording also sets the default for your next recording.
+Check the highlighted buttons before you start. Audio capture starts only
+when you record.
 
 To silence notifications before recording, choose **Edit Settings…** from
 the BlueSnap tray menu. Under **Recording**, click **Open system settings…**
@@ -307,8 +312,10 @@ new combination to apply it. **Esc** cancels the change. You can also set the
 default save folder here.
 
 Settings live in `config.toml` under `%APPDATA%\bluesnap` on Windows or
-`~/Library/Application Support/bluesnap` on macOS. Crash reports go to
-`crash.log` in the same folder.
+`~/Library/Application Support/bluesnap` on macOS. Recording toolbar
+preferences live in `recording.toml` in the same folder. To reset those
+preferences, quit BlueSnap and delete `recording.toml`. Crash reports go
+to `crash.log` in that folder.
 
 ## AI features
 

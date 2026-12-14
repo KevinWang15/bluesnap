@@ -17,6 +17,7 @@ impl Drop for Apartment {
 struct Stream {
     capture: IAudioCaptureClient,
     client: IAudioClient,
+    loopback: bool,
     // Release COM interfaces before uninitializing the apartment.
     _apartment: Apartment,
 }
@@ -44,11 +45,15 @@ pub(super) fn open(system: bool) -> anyhow::Result<Box<dyn Audio>> {
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
         let capture = client.GetService()?;
         client.Start()?;
-        Ok(Box::new(Stream { capture, client, _apartment: apartment }))
+        Ok(Box::new(Stream { capture, client, loopback: system, _apartment: apartment }))
     }
 }
 
 impl Audio for Stream {
+    fn skips_silence(&self) -> bool {
+        self.loopback
+    }
+
     fn sample_rate(&self) -> u32 {
         48000
     }

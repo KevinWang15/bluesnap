@@ -281,7 +281,7 @@ impl CanvasView {
         });
         let _bg_hex_sub = cx.subscribe(&bg_hex_input, Self::on_bg_hex_event);
         let recording = matches!(surface, Surface::Capture { mode: CaptureMode::Record, permission_url: None, .. })
-            .then(|| crate::recording::Setup::new(cx));
+            .then(crate::recording::Setup::new);
         Self {
             editor,
             surface,
@@ -711,6 +711,9 @@ impl CanvasView {
     }
 
     fn drop_gpu_images(&mut self, window: &mut Window) {
+        if let Some(setup) = &mut self.recording {
+            setup.stop_camera(window);
+        }
         match &mut self.surface {
             Surface::Capture { screenshot, .. } => screenshot.drop_images(window),
             Surface::Editor { images, backdrop, bg_thumbs, .. } => {
@@ -876,13 +879,15 @@ impl CanvasView {
         self.editor.activate_pointer();
         self.editor.clear_tool_or_selection();
         self.text_menu = false;
-        self.recording.get_or_insert_with(|| crate::recording::Setup::new(cx)).dismiss();
+        self.recording.get_or_insert_with(crate::recording::Setup::new).dismiss();
         self.editor.select_full_screen();
         cx.notify();
     }
 
     pub(crate) fn leave_recorder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.recording = None;
+        if let Some(mut setup) = self.recording.take() {
+            setup.stop_camera(window);
+        }
         if self.capture_mode() == Some(CaptureMode::Record) {
             self.finish(Finish::Cancel, window, cx);
         } else {
@@ -2166,12 +2171,14 @@ impl Render for CanvasView {
         if crate::demo::enabled() {
             self.report_layout(window);
         }
-        if let Some(setup) = &self.recording {
+        let back = self.capture_mode() == Some(CaptureMode::Standard);
+        if let Some(setup) = &mut self.recording {
             if self.editor.toolbar_visible() && let Some(area) = self.editor.selection() {
                 let rect = self.viewport.to_window_rect(area);
-                let back = self.capture_mode() == Some(CaptureMode::Standard);
                 root = root.child(overlay(OverlayLayer::Toolbar,
                     setup.render(rect, &self.editor, back, window, cx)));
+            } else if self.editor.selection().is_none() {
+                setup.stop_camera(window);
             }
         } else if let Some(PanelLayout { toolbar: toolbar_at, style_bar: style_at }) = panels {
             let groups = self.toolbar_groups();

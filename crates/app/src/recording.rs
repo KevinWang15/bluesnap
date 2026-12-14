@@ -5,6 +5,7 @@ mod controls;
 mod effects;
 mod engine;
 mod media;
+mod preferences;
 mod preview;
 mod review;
 mod save;
@@ -15,6 +16,7 @@ mod widgets;
 pub use bluesnap_platform::recording::Target;
 use global_hotkey::hotkey::HotKey;
 use gpui::{App, WindowHandle};
+use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 pub use controls::{is_pause_shortcut, pause, stop};
@@ -37,28 +39,32 @@ pub fn busy(cx: &App) -> bool {
     cx.global::<AppState>().recorder.controls.is_some()
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Cursor {
     Off,
     Normal,
     Large,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Click {
     Off,
     Ring,
     Filled,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum CameraShape {
     Off,
     Circle,
     Square,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Position {
     TopLeft,
     TopRight,
@@ -112,7 +118,8 @@ impl AudioSource {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 struct Options {
     countdown: u32,
     audio: [bool; 2],
@@ -130,6 +137,7 @@ struct Options {
     camera: CameraShape,
     camera_position: Position,
     camera_percent: u32,
+    #[serde(skip)]
     scale: f32,
     top: bool,
     hide_desktop: bool,
@@ -190,12 +198,6 @@ impl Options {
         }
         (cx.saturating_sub(width + gap), y)
     }
-
-    /// Remember presentation choices for this app session.
-    /// A new recording needs a fresh opt-in for these four inputs.
-    fn for_next_recording(self) -> Self {
-        Self { audio: [false; 2], shortcuts: false, camera: CameraShape::Off, ..self }
-    }
 }
 
 fn timestamp(seconds: u64) -> String {
@@ -225,27 +227,5 @@ mod tests {
             let off = Options { camera: CameraShape::Off, ..options };
             assert_eq!(off.shortcut_origin(w, h, 242, 64), corner.origin(w, h, 242, 64));
         }
-    }
-
-    #[test]
-    fn new_recordings_reuse_styling_but_reset_sensitive_inputs() {
-        let first = Options {
-            camera: CameraShape::Circle,
-            camera_position: Position::TopLeft,
-            key_position: Position::TopRight,
-            audio: [true; 2],
-            shortcuts: true,
-            light_keys: true,
-            key_size: 34.,
-            countdown: 0,
-            click: Click::Ring,
-            camera_percent: 36,
-            ..Options::default()
-        };
-        let next = first.for_next_recording();
-        assert!(next.audio == [false; 2] && !next.shortcuts && next.camera == CameraShape::Off);
-        assert!(next.light_keys && next.click == Click::Ring);
-        assert!(next.camera_position == Position::TopLeft && next.key_position == Position::TopRight);
-        assert_eq!((next.key_size, next.countdown, next.camera_percent), (34., 0, 36));
     }
 }
