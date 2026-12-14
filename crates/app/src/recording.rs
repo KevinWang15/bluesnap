@@ -64,7 +64,6 @@ enum CameraShape {
     Off,
     Circle,
     Square,
-    Full,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -190,6 +189,8 @@ mod tests {
     fn new_recordings_reuse_styling_but_reset_sensitive_inputs() {
         let first = Options {
             camera: CameraShape::Circle,
+            camera_position: Position::TopLeft,
+            key_position: Position::TopRight,
             audio: [true; 2],
             shortcuts: true,
             light_keys: true,
@@ -202,6 +203,7 @@ mod tests {
         let next = first.for_next_recording();
         assert!(next.audio == [false; 2] && !next.shortcuts && next.camera == CameraShape::Off);
         assert!(next.light_keys && next.click == Click::Ring);
+        assert!(next.camera_position == Position::TopLeft && next.key_position == Position::TopRight);
         assert_eq!((next.key_size, next.countdown, next.camera_percent), (34., 0, 36));
     }
 }

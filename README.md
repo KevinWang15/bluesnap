@@ -64,14 +64,19 @@ permissions as needed.
   beside the switch to change the corner, size or style. Viewers see
   combinations such as Ctrl+C or Cmd+C and navigation keys. Ordinary typing
   stays hidden. You can turn labels on or off during a recording.
-- **Camera** adds a circle or square in a corner. **Full** fills the frame
-  with the camera feed and hides shortcut labels.
+- **Camera** adds a circle or square overlay from your default camera.
+  Choose a corner under **Position** and pick a size. The screen stays
+  visible, and you can show shortcut labels at the same time.
 - **Pointer** lets you hide or enlarge the cursor, smooth its movement,
   highlight clicks or zoom in when you click.
 
 Mic, computer audio, camera and shortcut labels start off for every new
 recording. BlueSnap remembers your countdown and presentation choices,
 including label style and pointer effects, until you quit.
+
+To silence notifications before recording, choose **Edit Settings…** from
+the BlueSnap tray menu. Under **Recording**, click **Open system settings…**
+and turn on **Do Not Disturb** in Windows Notifications or macOS Focus.
 
 ### Preview, trim and save
 

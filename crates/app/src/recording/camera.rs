@@ -73,19 +73,17 @@ struct Frame {
 pub struct Camera {
     _process: Process,
     latest: Arc<(Mutex<Frame>, Condvar)>,
-    width: u32,
-    height: u32,
+    edge: u32,
 }
 
 impl Camera {
     pub fn open(options: Options, (w, h): (u32, u32)) -> Result<Self> {
-        let full = options.camera == CameraShape::Full;
         let edge = (w.min(h) * options.camera_percent / 100).max(2);
-        let (width, height) = if full { (w, h) } else { (edge, edge) };
+        let frame_bytes = edge as usize * edge as usize * 4;
         let mut cmd = ffmpeg()?;
         // A rounded chroma-subsampled crop would desynchronize read_exact on odd dimensions.
         let filter =
-            format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}:exact=1,hflip");
+            format!("scale={edge}:{edge}:force_original_aspect_ratio=increase,crop={edge}:{edge}:exact=1,hflip");
         cmd.args(["-threads:v", "2"]).args(device()?).args([
             "-an",
             "-vf",
@@ -103,7 +101,7 @@ impl Camera {
         let latest = Arc::new((Mutex::new(Frame::default()), Condvar::new()));
         let writer = latest.clone();
         std::thread::spawn(move || {
-            let mut bytes = vec![0; (width * height * 4) as usize];
+            let mut bytes = vec![0; frame_bytes];
             let (lock, ready) = &*writer;
             while pipe.read_exact(&mut bytes).is_ok() {
                 let mut frame = lock.lock().unwrap();
@@ -111,7 +109,7 @@ impl Camera {
                 frame.last = Some(Instant::now());
                 ready.notify_one();
                 drop(frame);
-                bytes.resize((width * height * 4) as usize, 0);
+                bytes.resize(frame_bytes, 0);
             }
             lock.lock().unwrap().closed = true;
             ready.notify_one();
@@ -128,7 +126,7 @@ impl Camera {
         }
         ensure!(frame.last.is_some(), "Timed out waiting for the camera. Check camera permissions.");
         drop(frame);
-        Ok(Self { _process: process, latest, width, height })
+        Ok(Self { _process: process, latest, edge })
     }
 
     pub fn draw(&self, image: &mut Image, options: Options) -> Result<()> {
@@ -137,19 +135,19 @@ impl Camera {
             !frame.closed && frame.last.is_some_and(|t| t.elapsed() < Duration::from_secs(3)),
             "Camera disconnected"
         );
-        let (w, h) = (self.width, self.height);
-        let (x, y) = options.camera_position.origin(image.width, image.height, w, h);
-        for row in 0..h {
+        let edge = self.edge;
+        let (x, y) = options.camera_position.origin(image.width, image.height, edge, edge);
+        for row in 0..edge {
             let inset = if options.camera == CameraShape::Circle {
-                let radius = w as f32 * 0.5;
+                let radius = edge as f32 * 0.5;
                 let dy = row as f32 + 0.5 - radius;
                 (radius - (radius * radius - dy * dy).sqrt()).round() as u32
             } else {
                 0
             };
             let dst = (((y + row) * image.width + x + inset) * 4) as usize;
-            let src = ((row * w + inset) * 4) as usize;
-            let len = ((w - 2 * inset) * 4) as usize;
+            let src = ((row * edge + inset) * 4) as usize;
+            let len = ((edge - 2 * inset) * 4) as usize;
             image.bgrx[dst..dst + len].copy_from_slice(&frame.pixels[src..src + len]);
         }
         Ok(())

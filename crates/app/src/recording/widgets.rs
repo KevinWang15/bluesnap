@@ -38,6 +38,28 @@ pub(super) fn row(title: &'static str) -> Div {
         .child(div().whitespace_nowrap().text_color(rgb(0x3b4657)).child(title))
 }
 
+pub(super) fn segments() -> Div {
+    div().flex().items_center().justify_end().p(px(2.)).rounded(px(8.)).bg(rgb(SOFT))
+}
+
+pub(super) fn segment(title: &'static str, i: usize, selected: bool) -> Stateful<Div> {
+    div()
+        .id((title, i))
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(26.))
+        .min_w(px(36.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .when(selected, |b| b.bg(white()).text_color(rgb(LINK)).shadow_sm())
+        .when(!selected, |b| b.text_color(rgb(0x465469)).hover(|s| s.bg(rgb(0xe1e8f2))))
+}
+
 pub(super) fn choices<V: 'static, T: Copy + PartialEq + 'static>(
     title: &'static str,
     value: T,
@@ -45,31 +67,15 @@ pub(super) fn choices<V: 'static, T: Copy + PartialEq + 'static>(
     cx: &Context<V>,
     select: impl Fn(&mut V, T, &mut Window, &mut Context<V>) + Copy + 'static,
 ) -> Div {
-    let mut buttons = div().flex().items_center().justify_end().p(px(2.)).rounded(px(8.)).bg(rgb(SOFT));
+    let mut buttons = segments();
     for (i, &(v, caption)) in items.iter().enumerate() {
-        buttons = buttons.child(
-            div()
-                .id((title, i))
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(26.))
-                .min_w(px(36.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .when(value == v, |b| b.bg(white()).text_color(rgb(LINK)).shadow_sm())
-                .when(value != v, |b| b.text_color(rgb(0x465469)).hover(|s| s.bg(rgb(0xe1e8f2))))
-                .child(caption)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if v != value {
-                        select(view, v, window, cx);
-                    }
-                })),
-        );
+        buttons = buttons.child(segment(title, i, value == v).child(caption).on_click(cx.listener(
+            move |view, _, window, cx| {
+                if v != value {
+                    select(view, v, window, cx);
+                }
+            },
+        )));
     }
     row(title).child(buttons)
 }

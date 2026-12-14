@@ -11,8 +11,12 @@ use crate::theme::{BLUE, DANGER, INK, LINE, LINK, MUTED, SELECTED, SOFT};
 use crate::{AppState, canvas_view::CanvasView, toolbar};
 
 const TOGGLE: &[(bool, &str)] = &[(false, "Off"), (true, "On")];
-const POSITIONS: &[(Position, &str)] =
-    &[(Position::TopLeft, "↖"), (Position::TopRight, "↗"), (Position::BottomLeft, "↙"), (Position::BottomRight, "↘")];
+const POSITIONS: &[(Position, &str, &str)] = &[
+    (Position::TopLeft, "Top left", "icons/position-top-left.svg"),
+    (Position::TopRight, "Top right", "icons/position-top-right.svg"),
+    (Position::BottomLeft, "Bottom left", "icons/position-bottom-left.svg"),
+    (Position::BottomRight, "Bottom right", "icons/position-bottom-right.svg"),
+];
 const GAP: f32 = 10.;
 const BUTTON: f32 = 34.;
 const SPACING: f32 = 4.;
@@ -104,36 +108,23 @@ impl Setup {
                 .child(choice(
                     "Camera",
                     o.camera,
-                    &[
-                        (CameraShape::Off, "Off"),
-                        (CameraShape::Circle, "Circle"),
-                        (CameraShape::Square, "Square"),
-                        (CameraShape::Full, "Full"),
-                    ],
+                    &[(CameraShape::Off, "Off"), (CameraShape::Circle, "Circle"), (CameraShape::Square, "Square")],
                     |o, v| o.camera = v,
                     cx,
                 ))
-                .when(matches!(o.camera, CameraShape::Circle | CameraShape::Square), |d| {
-                    d.child(choice("Position", o.camera_position, POSITIONS, |o, v| o.camera_position = v, cx)).child(
-                        choice(
-                            "Size",
-                            o.camera_percent,
-                            &[(16, "Small"), (24, "Medium"), (36, "Large")],
-                            |o, v| o.camera_percent = v,
-                            cx,
-                        ),
-                    )
+                .when(o.camera != CameraShape::Off, |d| {
+                    d.child(position_picker(o.camera_position, |o, v| o.camera_position = v, cx)).child(choice(
+                        "Size",
+                        o.camera_percent,
+                        &[(16, "Small"), (24, "Medium"), (36, "Large")],
+                        |o, v| o.camera_percent = v,
+                        cx,
+                    ))
                 })
-                .child(note(if o.camera == CameraShape::Full {
-                    "The camera will fill the entire frame."
-                } else {
-                    "Use the default camera for a picture-in-picture overlay."
-                })),
+                .child(note("Use your default camera to add a corner overlay.")),
             Panel::Keys => group()
-                .when(o.camera != CameraShape::Full, |d| {
-                    d.child(choice("Show shortcuts", o.shortcuts, TOGGLE, |o, v| o.shortcuts = v, cx))
-                })
-                .child(choice("Position", o.key_position, POSITIONS, |o, v| o.key_position = v, cx))
+                .child(choice("Show shortcuts", o.shortcuts, TOGGLE, |o, v| o.shortcuts = v, cx))
+                .child(position_picker(o.key_position, |o, v| o.key_position = v, cx))
                 .child(choice("Style", o.light_keys, &[(false, "Dark"), (true, "Light")], |o, v| o.light_keys = v, cx))
                 .child(choice(
                     "Text size",
@@ -142,11 +133,7 @@ impl Setup {
                     |o, v| o.key_size = v,
                     cx,
                 ))
-                .child(note(if o.camera == CameraShape::Full {
-                    "Shortcuts are unavailable in camera-only recordings."
-                } else {
-                    "Shortcuts appear in the video across apps. Ordinary typing stays hidden."
-                })),
+                .child(note("Shortcuts appear in the video across apps. Ordinary typing stays hidden.")),
             Panel::Pointer => group()
                 .child(choice(
                     "Pointer",
@@ -192,23 +179,6 @@ impl Setup {
                 .child(choice("Toolbar position", o.top, &[(true, "Above"), (false, "Below")], |o, v| o.top = v, cx))
                 .when(!window_source, |d| {
                     d.child(choice("Hide desktop", o.hide_desktop, TOGGLE, |o, v| o.hide_desktop = v, cx))
-                })
-                .when(!cfg!(target_os = "linux"), |d| {
-                    d.child(
-                        row("Notifications").child(
-                            button("Open notification settings", false)
-                                .px(px(6.))
-                                .text_color(rgb(BLUE))
-                                .child("Do Not Disturb…")
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.open_url(if cfg!(windows) {
-                                        "ms-settings:notifications"
-                                    } else {
-                                        "x-apple.systempreferences:com.apple.Focus-Settings.extension"
-                                    })
-                                })),
-                        ),
-                    )
                 }),
         }
     }
@@ -232,8 +202,7 @@ impl Setup {
         let is_window = editor.picked_window().is_some();
         let o = self.options;
         let (sw, sh) = (f32::from(window.viewport_size().width), f32::from(window.viewport_size().height));
-        let camera_only = o.camera == CameraShape::Full;
-        let shortcuts = o.shortcuts && !camera_only;
+        let shortcuts = o.shortcuts;
         let Rect { x, y, w: width, h: bar_height } = Self::toolbar_bounds(rect, window);
         let narrow = bar_height > SINGLE_ROW;
         let menu = |kind, label, icon, enabled, cx: &Context<CanvasView>| {
@@ -324,23 +293,15 @@ impl Setup {
             .flex_none()
             .rounded(px(7.))
             .bg(rgb(if shortcuts { SELECTED } else { SOFT }))
-            .when(camera_only, |d| d.opacity(0.5))
             .child(
                 button(
-                    if camera_only {
-                        "Shortcuts are unavailable for camera-only recording"
-                    } else if shortcuts {
-                        "Hide keyboard shortcuts"
-                    } else {
-                        "Show keyboard shortcuts in the recording"
-                    },
+                    if shortcuts { "Hide keyboard shortcuts" } else { "Show keyboard shortcuts in the recording" },
                     false,
                 )
                 .w(px(KEYS - ARROW - 1.))
                 .gap(px(8.))
                 .font_weight(FontWeight::MEDIUM)
                 .when(shortcuts, |b| b.text_color(rgb(LINK)))
-                .when(camera_only, |b| b.cursor_default())
                 .child(
                     div()
                         .flex()
@@ -359,9 +320,7 @@ impl Setup {
                     MouseButton::Left,
                     cx.listener(|v, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(rec) = &mut v.recording
-                            && rec.options.camera != CameraShape::Full
-                        {
+                        if let Some(rec) = &mut v.recording {
                             rec.dismiss();
                             rec.options.shortcuts = !rec.options.shortcuts;
                         }
@@ -426,7 +385,7 @@ impl Setup {
             }
         }
         result = result.child(bar);
-        let warning = editor.has_shapes() && o.camera != CameraShape::Full;
+        let warning = editor.has_shapes();
         if self.panel.is_some() || warning {
             let panel_w = 352_f32.min(sw - 16.);
             let inputs = input_width(sw);
@@ -571,6 +530,26 @@ fn note(label: &'static str) -> Div {
     div().text_size(px(12.)).text_color(rgb(MUTED)).child(label)
 }
 
+fn position_picker(value: Position, change: fn(&mut Options, Position), cx: &Context<CanvasView>) -> Div {
+    let mut buttons = widgets::segments();
+    for (i, &(position, label, path)) in POSITIONS.iter().enumerate() {
+        let selected = position == value;
+        buttons = buttons.child(
+            widgets::segment("position", i, selected)
+                .w(px(42.))
+                .tooltip(toolbar::tooltip(label))
+                .child(glyph(path, 22., if selected { LINK } else { MUTED }))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if let Some(setup) = &mut view.recording {
+                        change(&mut setup.options, position);
+                        cx.notify();
+                    }
+                })),
+        );
+    }
+    row("Position").child(buttons)
+}
+
 fn choice<T: Copy + PartialEq + 'static>(
     title: &'static str,
     value: T,
@@ -589,6 +568,18 @@ fn choice<T: Copy + PartialEq + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_picker_covers_all_four_corners_in_reading_order() {
+        use gpui::AssetSource;
+
+        let corners = [(10, 10), (620, 10), (10, 270), (620, 270)];
+        assert_eq!(POSITIONS.len(), corners.len());
+        for (&(position, label, path), expected) in POSITIONS.iter().zip(corners) {
+            assert_eq!(position.origin(700, 350, 70, 70), expected, "{label}");
+            assert!(crate::assets::Assets.load(path).unwrap().is_some(), "{path}");
+        }
+    }
 
     #[test]
     fn narrow_toolbar_keeps_both_action_buttons_in_view() {

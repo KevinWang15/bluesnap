@@ -24,6 +24,15 @@ use crate::{AppState, config::Config, text_field::truncate_chars};
 
 actions!(settings, [Save, Close]);
 
+// Open these from the tray settings, where the system window won't be
+// hidden behind a frozen capture.
+#[cfg(windows)]
+const NOTIFICATION_SETTINGS: Option<&str> = Some("ms-settings:notifications");
+#[cfg(target_os = "macos")]
+const NOTIFICATION_SETTINGS: Option<&str> = Some("x-apple.systempreferences:com.apple.Focus-Settings.extension");
+#[cfg(not(any(windows, target_os = "macos")))]
+const NOTIFICATION_SETTINGS: Option<&str> = None;
+
 pub fn bind_keys(cx: &mut App) {
     let c = Some("BlueSnapSettings");
     cx.bind_keys([
@@ -98,6 +107,7 @@ pub fn open(page: Page, above_overlay: bool, cx: &mut App) {
         return;
     }
     let height = match page {
+        Page::General if NOTIFICATION_SETTINGS.is_some() => 650.,
         Page::General => 530.,
         Page::Ai => 720.,
     };
@@ -500,8 +510,8 @@ impl Render for Settings {
             .spacing(px(16.));
         let body = match &self.draft {
             Draft::General { recorder, editor_recorder, folder } => {
-                let shortcut = setting_row("Global shortcut")
-                    .description("Click to record. Changes apply immediately. Esc cancels recording.")
+                let shortcut = setting_row("Capture screen")
+                    .description("Click to change the shortcut. Changes apply immediately. Press Esc to cancel.")
                     .control(shortcut_recorder(recorder).w(px(230.)));
                 let editor_shortcut = setting_row("New editor window")
                     .description(if cfg!(target_os = "macos") {
@@ -524,8 +534,22 @@ impl Render for Settings {
                             .child(div().flex_1().min_w_0().child(path_input(folder)))
                             .child(browse),
                     );
-                body.child(section("Capture").child(card().child(shortcut)))
-                    .child(section("Editor").child(card().child(editor_shortcut)))
+                let shortcuts = card()
+                    .child(shortcut)
+                    .child(div().mx(px(18.)).h(px(1.)).bg(theme.border))
+                    .child(editor_shortcut);
+                body.child(section("Keyboard shortcuts").child(shortcuts))
+                    .when_some(NOTIFICATION_SETTINGS, |body, url| {
+                        let notifications = setting_row("Do Not Disturb")
+                            .description("Silence notifications before you start recording.")
+                            .control(
+                                button("notification-settings")
+                                    .outline()
+                                    .label("Open system settings…")
+                                    .on_click(move |_, _, cx| cx.open_url(url)),
+                            );
+                        body.child(section("Recording").child(card().child(notifications)))
+                    })
                     .child(section("Saving").child(card().p(px(16.)).child(directory)))
             }
             Draft::Ai(services) => body

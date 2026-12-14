@@ -26,6 +26,7 @@ icons![
     // Recording controls and saved clip preview.
     "mic", "mic-off", "audio", "audio-off", "webcam", "webcam-off", "keyboard", "adjust", "clicks",
     "down", "back", "play", "pause", "stop", "restart", "folder", "copy",
+    "position-top-left", "position-top-right", "position-bottom-left", "position-bottom-right",
     // Toasts.
     "app", "spinner", "warning", "info",
 ];

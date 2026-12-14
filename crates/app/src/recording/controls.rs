@@ -11,7 +11,7 @@ use gpui::prelude::*;
 use gpui::{App, Context, FontWeight, Window, WindowHandle, div, px, rgb, svg, white};
 
 use super::engine::{self, Command, Status};
-use super::{AudioSource, CameraShape, Options, Target, preview, timestamp};
+use super::{AudioSource, Options, Target, preview, timestamp};
 use crate::AppState;
 use crate::scrolling::{Dim, helper_window_options, logical_bounds};
 use crate::theme::{self, BLUE, DANGER, INK, LINE, LINK, SELECTED, SOFT};
@@ -31,7 +31,7 @@ pub(super) struct Controls {
     confirm: Option<Command>,
     audio: [bool; 2],
     muted: [bool; 2],
-    shortcuts: Option<bool>,
+    shortcuts: bool,
     finishing: bool,
 }
 
@@ -54,13 +54,12 @@ pub fn stop(cx: &mut App) -> bool {
 const SHORTCUT_BUTTON: f32 = 134.;
 const SOUND_BUTTON: f32 = 52.;
 
-fn bar_rect(target: &Target, top: bool, show_shortcuts: bool, sources: usize) -> PixelRect {
+fn bar_rect(target: &Target, top: bool, sources: usize) -> PixelRect {
     let scale = target.display.scale_factor;
     let (sw, sh) = target.screen;
     let r = target.rect;
-    let extra = if show_shortcuts { SHORTCUT_BUTTON + 3. } else { 0. };
     let sound = if sources == 0 { 0. } else { sources as f32 * (SOUND_BUTTON + 3.) - 14. };
-    let width = (((222. + extra + sound) * scale).round() as i32).min(sw);
+    let width = (((222. + SHORTCUT_BUTTON + 3. + sound) * scale).round() as i32).min(sw);
     let height = (44. * scale).round() as i32;
     let gap = (12. * scale).round() as i32;
     let above = r.y - gap - height;
@@ -85,8 +84,7 @@ pub(super) fn start(target: Target, mut options: Options, cx: &mut App) -> Resul
         .into_iter()
         .find(|d| u64::from(d.id()) == target.display.id)
         .context("The selected display disconnected")?;
-    let shortcuts = (options.camera != CameraShape::Full).then_some(options.shortcuts);
-    let rect = bar_rect(&target, options.top, shortcuts.is_some(), options.audio.iter().filter(|&&on| on).count());
+    let rect = bar_rect(&target, options.top, options.audio.iter().filter(|&&on| on).count());
     let screen = PixelRect { x: 0, y: 0, width: target.screen.0, height: target.screen.1 };
     let helper = |r, transparent| {
         helper_window_options(logical_bounds(display.bounds().origin, r, options.scale), display.id(), transparent)
@@ -134,7 +132,7 @@ pub(super) fn start(target: Target, mut options: Options, cx: &mut App) -> Resul
                 confirm: None,
                 audio: options.audio,
                 muted: [false; 2],
-                shortcuts,
+                shortcuts: options.shortcuts,
                 finishing: false,
             }
         })
@@ -380,7 +378,7 @@ impl Render for Controls {
                 let color = if muted || levels[index] <= i { 0xb7c4d5 } else { BLUE };
                 meter = meter.child(div().rounded_full().w(px(2.)).h(px(5. + i as f32 * 3.)).bg(rgb(color)));
             }
-            let compact = width < 385. && self.shortcuts.is_some();
+            let compact = width < 385.;
             bar = bar.child(
                 button(source.mute_action(muted))
                     .w(px(if compact { 32. } else { SOUND_BUTTON }))
@@ -400,39 +398,33 @@ impl Render for Controls {
                     })),
             );
         }
-        if let Some(enabled) = self.shortcuts {
-            let compact = width < 376. && self.audio != [false; 2];
-            let label = if enabled {
-                shortcut.map(|key| key.replace(" + ", "+")).unwrap_or_else(|| "Shortcuts on".to_owned())
-            } else {
-                "Shortcuts off".to_owned()
-            };
-            bar = bar.child(
-                button(if enabled { "Hide shortcuts in video" } else { "Show shortcuts in video" })
-                    .w(px(if compact { 48. } else { SHORTCUT_BUTTON }))
-                    .gap(px(6.))
-                    .bg(rgb(if enabled { SELECTED } else { SOFT }))
-                    .text_color(rgb(if enabled { LINK } else { INK }))
-                    .text_size(px(12.))
-                    .whitespace_nowrap()
-                    .when(compact || label.len() <= 14, |d| {
-                        d.child(
-                            svg().path("icons/keyboard.svg").flex_none().size(px(18.)).text_color(rgb(if enabled {
-                                LINK
-                            } else {
-                                INK
-                            })),
-                        )
-                    })
-                    .when(!compact, |d| d.child(div().truncate().child(label)))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if s.commands.send(Command::Shortcuts(!enabled)).is_ok() {
-                            s.shortcuts = Some(!enabled);
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
+        let enabled = self.shortcuts;
+        let color = rgb(if enabled { LINK } else { INK });
+        let compact = width < 376. && self.audio != [false; 2];
+        let label = if enabled {
+            shortcut.map(|key| key.replace(" + ", "+")).unwrap_or_else(|| "Shortcuts on".to_owned())
+        } else {
+            "Shortcuts off".to_owned()
+        };
+        bar = bar.child(
+            button(if enabled { "Hide shortcuts in video" } else { "Show shortcuts in video" })
+                .w(px(if compact { 48. } else { SHORTCUT_BUTTON }))
+                .gap(px(6.))
+                .bg(rgb(if enabled { SELECTED } else { SOFT }))
+                .text_color(color)
+                .text_size(px(12.))
+                .whitespace_nowrap()
+                .when(compact || label.len() <= 14, |d| {
+                    d.child(svg().path("icons/keyboard.svg").flex_none().size(px(18.)).text_color(color))
+                })
+                .when(!compact, |d| d.child(div().truncate().child(label)))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if s.commands.send(Command::Shortcuts(!enabled)).is_ok() {
+                        s.shortcuts = !enabled;
+                        cx.notify();
+                    }
+                })),
+        );
         bar.child(icon("Restart", "icons/restart.svg", INK).on_click(cx.listener(|s, _, _, cx| {
             s.confirm = Some(Command::Restart);
             cx.notify();
@@ -462,19 +454,18 @@ mod tests {
             rect,
             window: None,
         };
-        let bar = bar_rect(&target, false, true, 0);
+        let bar = bar_rect(&target, false, 0);
         assert_eq!(bar.width, 718);
-        assert_eq!(bar_rect(&target, false, true, 1).width, 800);
-        assert_eq!(bar_rect(&target, false, true, 2).width, 910);
-        assert_eq!(bar_rect(&target, false, false, 0).width, 444);
+        assert_eq!(bar_rect(&target, false, 1).width, 800);
+        assert_eq!(bar_rect(&target, false, 2).width, 910);
         assert!(bar.y + bar.height <= 1440);
         assert_eq!(target.rect, rect);
         target.rect = PixelRect { x: 2200, y: 500, width: 200, height: 200 };
-        let below = bar_rect(&target, false, true, 0);
+        let below = bar_rect(&target, false, 0);
         assert!(below.y > 700 && below.x + below.width <= 2560);
-        let above = bar_rect(&target, true, true, 0);
+        let above = bar_rect(&target, true, 0);
         assert!(above.y + above.height < 500);
         target.rect.y = 1230;
-        assert!(bar_rect(&target, false, true, 0).y < 1230);
+        assert!(bar_rect(&target, false, 0).y < 1230);
     }
 }

@@ -205,7 +205,6 @@ fn record_take(
     let mut encoder = media::encoder(CAPTURE_FPS, size, &source)?;
     let mut clock = Clock::default();
     let mut effects = Effects::default();
-    options.shortcuts &= options.camera != CameraShape::Full;
     let mut shortcut = None;
     let mut written: u64 = 0;
     let mut warning = None;
@@ -267,7 +266,7 @@ fn record_take(
                 continue;
             }
             Ok(Command::Shortcuts(enabled)) => {
-                options.shortcuts = enabled && options.camera != CameraShape::Full;
+                options.shortcuts = enabled;
                 shortcut = None;
                 effects.clear_shortcut();
                 continue;
@@ -293,27 +292,17 @@ fn record_take(
             Err(RecvTimeoutError::Timeout) => {}
         }
         let capture = (|| -> Result<_> {
-            let mut frame = if options.camera == CameraShape::Full {
-                // A camera-only take must never read desktop pixels or keys.
-                bluesnap_platform::Image {
-                    width: size.0,
-                    height: size.1,
-                    bgrx: vec![0; size.0 as usize * size.1 as usize * 4],
-                }
+            let (mut frame, rect) = if let Some(window) = target.window {
+                platform.record_window(&target.display, window)?
             } else {
-                let (mut frame, rect) = if let Some(window) = target.window {
-                    platform.record_window(&target.display, window)?
-                } else {
-                    (platform.capture_region(&target.display, target.rect)?, target.rect)
-                };
-                ensure!(
-                    (frame.width, frame.height) == size && frame.bgrx.len() == size.0 as usize * size.1 as usize * 4,
-                    "The recorded area changed size"
-                );
-                let input = platform.recording_input(&target.display);
-                effects.draw(&mut frame, rect, input, *options, elapsed.as_secs_f64());
-                frame
+                (platform.capture_region(&target.display, target.rect)?, target.rect)
             };
+            ensure!(
+                (frame.width, frame.height) == size && frame.bgrx.len() == size.0 as usize * size.1 as usize * 4,
+                "The recorded area changed size"
+            );
+            let input = platform.recording_input(&target.display);
+            effects.draw(&mut frame, rect, input, *options, elapsed.as_secs_f64());
             if let Some(ref camera) = camera {
                 camera.draw(&mut frame, *options)?;
             }
