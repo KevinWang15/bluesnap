@@ -58,12 +58,40 @@ pub fn place_loupe(cursor: Point, size: (f32, f32), screen: Rect, gap: f32) -> P
     Point::new(x.min(screen.right() - w).max(screen.x), y.min(screen.bottom() - h).max(screen.y))
 }
 
-/// Top-left corner for the "W × H" label: above the selection, or inside it at the top.
-pub fn place_size_label(sel: Rect, screen: Rect, size: (f32, f32), gap: f32) -> Point {
-    let x = sel.x.min(screen.right() - size.0).max(screen.x);
-    let above = sel.y - gap - size.1;
-    let y = if above >= screen.y { above } else { sel.y + gap };
-    Point::new(x, y)
+/// Align the size label above the selection, or inset it equally from both
+/// edges when the screen edge or the toolbar gets in the way.
+pub fn place_size_label(sel: Rect, screen: Rect, size: (f32, f32), panels: Option<PanelLayout>, gap: f32) -> Point {
+    let (w, h) = size;
+    let left = screen.x + gap;
+    let top = screen.y + gap;
+    let right = screen.right() - gap - w;
+    let bottom = screen.bottom() - gap - h;
+    let x = sel.x.clamp(left, right.max(left));
+    let y = sel.y.clamp(top, bottom.max(top));
+    let bars = panels.map(|p| p.style_bar.map_or(p.toolbar, |style| p.toolbar.union(&style)));
+    let fits = |p: &Point| {
+        p.x >= left
+            && p.x <= right
+            && p.y >= top
+            && p.y <= bottom
+            && bars.is_none_or(|bar| bar.intersect(&Rect::new(p.x, p.y, w, h)).is_none())
+    };
+
+    // A narrow or shallow strip needs the label outside the resize handles.
+    let room_inside = sel.w >= w + 2.0 * gap && sel.h >= h + 2.0 * gap;
+    [
+        Some(Point::new(x, sel.y - gap - h)),
+        room_inside.then(|| Point::new(sel.x.max(screen.x) + gap, sel.y.max(screen.y) + gap)),
+        Some(Point::new(sel.right() + gap, y)),
+        Some(Point::new(sel.x - gap - w, y)),
+        Some(Point::new(x, sel.bottom() + gap)),
+        bars.map(|bar| Point::new(x, bar.bottom() + gap)),
+        bars.map(|bar| Point::new(x, bar.y - gap - h)),
+    ]
+    .into_iter()
+    .flatten()
+    .find(fits)
+    .unwrap_or(Point::new(x, y))
 }
 
 /// Top-left corner for an in-capture toast of `size` centered over `sel`.
@@ -148,6 +176,48 @@ mod tests {
     use super::*;
 
     const SCREEN: Rect = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 };
+
+    #[test]
+    fn size_label_has_equal_insets_near_the_top_and_in_full_screen() {
+        let screen = Rect::new(0.0, 0.0, 2560.0, 1440.0);
+        for sel in [screen, Rect::new(7.0, 11.0, 1201.0, 1363.0), Rect::new(444.0, 12.0, 768.0, 360.0)] {
+            let pos = place_size_label(sel, screen, (81.0, 23.0), None, 8.0);
+            assert_eq!(pos, Point::new(sel.x + 8.0, sel.y + 8.0));
+        }
+    }
+
+    #[test]
+    fn size_label_uses_measured_height_and_respects_editor_insets() {
+        let screen = Rect::new(200.0, 60.0, 800.0, 740.0);
+        let sel = Rect::new(280.0, 99.0, 350.0, 220.0);
+        // There is just enough room for the shorter badge and two gaps.
+        assert_eq!(place_size_label(sel, screen, (74.0, 23.0), None, 8.0), Point::new(280.0, 68.0));
+        assert_eq!(place_size_label(sel, screen, (74.0, 24.0), None, 8.0), Point::new(288.0, 107.0));
+    }
+
+    #[test]
+    fn size_label_sits_beside_thin_selections_and_flips_at_the_right_edge() {
+        let at = |sel| place_size_label(sel, SCREEN, (61.0, 23.0), None, 8.0);
+        assert_eq!(at(Rect::new(100.0, 12.0, 48.0, 270.0)), Point::new(156.0, 12.0));
+        assert_eq!(at(Rect::new(950.0, 7.0, 46.0, 224.0)), Point::new(881.0, 8.0));
+        assert_eq!(at(Rect::new(120.0, 8.0, 618.0, 20.0)), Point::new(746.0, 8.0));
+    }
+
+    #[test]
+    fn size_label_stays_clear_of_the_toolbar_when_it_flips_above() {
+        let sel = Rect::new(450.0, 580.0, 400.0, 210.0);
+        let panels = place_panels(sel, SCREEN, (640.0, 42.0), None, 36.0, 8.0);
+        let pos = place_size_label(sel, SCREEN, (67.0, 23.0), Some(panels), 8.0);
+        assert_eq!(pos, Point::new(458.0, 588.0));
+    }
+
+    #[test]
+    fn size_label_clears_both_bars_for_a_tiny_selection() {
+        let sel = Rect::new(340.0, 11.0, 9.0, 10.0);
+        let panels = place_panels(sel, SCREEN, (640.0, 42.0), Some((500.0, 36.0)), 36.0, 8.0);
+        let pos = place_size_label(sel, SCREEN, (47.0, 23.0), Some(panels), 8.0);
+        assert_eq!(pos.y, panels.style_bar.unwrap().bottom() + 8.0);
+    }
 
     #[test]
     fn loupe_flips_to_whichever_sides_have_room() {

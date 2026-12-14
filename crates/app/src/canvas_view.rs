@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use bluesnap_core::layout::{place_panels, place_size_label, place_toast};
+use bluesnap_core::layout::{PanelLayout, place_panels, place_size_label, place_toast};
 use bluesnap_core::reading_order::join_lines;
 use bluesnap_core::render::to_rgba_straight;
 use bluesnap_core::shape::Shape;
@@ -65,6 +65,33 @@ enum OverlayLayer {
 
 fn overlay(layer: OverlayLayer, element: impl IntoElement) -> Deferred {
     deferred(element).with_priority(layer as usize)
+}
+
+/// Measure the same card we paint so its digits, font and padding all count
+/// when choosing between an outside label and an inset one.
+fn size_badge(label: String, selection: PxRect, screen: PxRect, panels: Option<PanelLayout>) -> impl IntoElement {
+    let mut badge = theme::card()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(5.0))
+        .text_color(rgb(theme::LINK))
+        .text_size(px(12.0))
+        .whitespace_nowrap()
+        .child(label)
+        .into_any_element();
+    canvas(
+        move |_, window, cx| {
+            let space = size(gpui::AvailableSpace::MaxContent, gpui::AvailableSpace::MaxContent);
+            let measured = badge.layout_as_root(space, window, cx);
+            let dims = (f32::from(measured.width), f32::from(measured.height));
+            let at = place_size_label(selection, screen, dims, panels, PANEL_GAP);
+            badge.prepaint_at(point(px(at.x), px(at.y)), window, cx);
+            badge
+        },
+        |_, mut badge, window, cx| badge.paint(window, cx),
+    )
+    .absolute()
+    .size_full()
 }
 
 /// Vertical origin for a dropdown menu attached to a bar at `bar_y` (`bar_h` tall).
@@ -1057,9 +1084,10 @@ impl CanvasView {
 
     fn report_layout(&self, window: &Window) {
         let mut items = Vec::new();
-        let (toolbar_at, style_at) = self.panel_positions(window);
+        let PanelLayout { toolbar: toolbar_at, style_bar: style_at } = self.panel_layout(window);
         let visible = self.editor.toolbar_visible();
-        if visible && let Some(bar) = self.recording_bar(window) {
+        if visible && self.recording.is_some() {
+            let bar = toolbar_at;
             items.push(("recording-bar".into(), (bar.x, bar.y, bar.w, bar.h)));
         } else if visible {
             let slots = toolbar::toolbar_slots(self.toolbar_groups(), 0.0);
@@ -1235,7 +1263,7 @@ impl CanvasView {
         &mut self,
         current: bluesnap_core::TextStyle,
         color: bluesnap_core::Color,
-        bar: Point<f32>,
+        bar: PxRect,
         prefer_above: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1262,19 +1290,18 @@ impl CanvasView {
         toolbar::text_style_menu(&previews, current, color.is_light(), x, y, cx)
     }
 
-    fn text_menu_origin(&self, bar: Point<f32>, prefer_above: bool, window: &Window) -> (f32, f32, f32) {
+    fn text_menu_origin(&self, bar: PxRect, prefer_above: bool, window: &Window) -> (f32, f32, f32) {
         let (w, h) = toolbar::text_style_menu_size(bluesnap_core::TextStyle::ALL.len());
         let (button_x, _) = toolbar::text_style_button(bar.x);
-        let bar_h = toolbar::style_bar_size(bluesnap_core::Tool::Text).1;
         let win = window.viewport_size();
         let win_h = f32::from(win.height);
         let x = button_x.min(f32::from(win.width) - w - 8.0).max(8.0);
-        let y = menu_y(bar.y, bar_h, h, win_h, prefer_above);
+        let y = menu_y(bar.y, bar.h, h, win_h, prefer_above);
         (x, y, w)
     }
 
     pub fn press_slider(&mut self, tool: bluesnap_core::Tool, x: Pixels, window: &Window) {
-        let Some(bar) = self.panel_positions(window).1 else { return };
+        let Some(bar) = self.panel_layout(window).style_bar else { return };
         self.editor.begin_continuous_edit();
         self.slider = Some((tool, bar.x));
         self.drag_slider(x);
@@ -1895,35 +1922,36 @@ impl CanvasView {
         }
     }
 
-    fn panel_positions(&self, window: &Window) -> (Point<f32>, Option<Point<f32>>) {
+    fn panel_layout(&self, window: &Window) -> PanelLayout {
+        if let Some(toolbar) = self.recording_bar(window) {
+            return PanelLayout { toolbar, style_bar: None };
+        }
         let style = self.style_panel_size();
         let groups = self.toolbar_groups();
         if self.is_capture() {
             let sel = self.editor.selection().unwrap_or_default();
             let screen = self.viewport.to_window_rect(self.editor.screen());
-            let layout = place_panels(
+            place_panels(
                 self.viewport.to_window_rect(sel),
                 screen,
                 toolbar::panel_size(groups, 0.0),
                 style,
                 toolbar::tallest_style_bar(),
                 PANEL_GAP,
-            );
-            let at = |r: PxRect| Point { x: r.x, y: r.y };
-            (at(layout.toolbar), layout.style_bar.map(at))
+            )
         } else {
             let (tw, th) = toolbar::panel_size(groups, 0.0);
             let width = f32::from(window.viewport_size().width);
-            let toolbar = Point { x: DOC_INSET, y: DOC_INSET };
+            let toolbar = PxRect::new(DOC_INSET, DOC_INSET, tw, th);
             let style = style.map(|(sw, sh)| {
                 let beside = DOC_INSET + tw + PANEL_GAP;
                 if beside + sw + DOC_INSET <= width {
-                    Point { x: beside, y: DOC_INSET + (th - sh) / 2.0 }
+                    PxRect::new(beside, DOC_INSET + (th - sh) / 2.0, sw, sh)
                 } else {
-                    Point { x: DOC_INSET, y: DOC_INSET + th + PANEL_GAP }
+                    PxRect::new(DOC_INSET, DOC_INSET + th + PANEL_GAP, sw, sh)
                 }
             });
-            (toolbar, style)
+            PanelLayout { toolbar, style_bar: style }
         }
     }
 
@@ -2089,6 +2117,7 @@ impl Render for CanvasView {
                 ),
             ));
         }
+        let panels = self.editor.toolbar_visible().then(|| self.panel_layout(window));
         // Size badge: shown on Capture selection, or while resizing the Editor canvas.
         let show_size_badge = self.is_capture() || self.editor.is_resizing_canvas();
         if show_size_badge
@@ -2103,20 +2132,8 @@ impl Render for CanvasView {
                 (f32::from(win_size.width) - sb).max(40.0),
                 (f32::from(win_size.height) - self.top_bar).max(40.0),
             );
-            let at = place_size_label(self.viewport.to_window_rect(active), bounds_rect, (96.0, 20.0), 8.0);
-            root = root.child(overlay(
-                OverlayLayer::SizeBadge,
-                theme::card()
-                    .absolute()
-                    .left(px(at.x))
-                    .top(px(at.y))
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(5.0))
-                    .text_color(rgb(theme::LINK))
-                    .text_size(px(12.0))
-                    .child(label),
-            ));
+            let badge = size_badge(label, self.viewport.to_window_rect(active), bounds_rect, panels);
+            root = root.child(overlay(OverlayLayer::SizeBadge, badge));
         }
 
         if let Some((cursor, pixel)) = self.loupe_target(window)
@@ -2137,10 +2154,9 @@ impl Render for CanvasView {
                 root = root.child(overlay(OverlayLayer::Toolbar,
                     setup.render(rect, &self.editor, back, window, cx)));
             }
-        } else if self.editor.toolbar_visible() {
+        } else if let Some(PanelLayout { toolbar: toolbar_at, style_bar: style_at }) = panels {
             let groups = self.toolbar_groups();
             let toolbar_mode = self.toolbar_mode();
-            let (toolbar_at, style_at) = self.panel_positions(window);
             let auto = self.auto_state();
             let layer_ops = self.layer_ops();
             root = root.child(overlay(
@@ -2220,26 +2236,16 @@ impl Render for CanvasView {
             let (center_x, top) = match (&self.surface, self.editor.selection()) {
                 (Surface::Capture { .. }, Some(sel)) => {
                     let sel_win = self.viewport.to_window_rect(sel).intersect(&screen).unwrap_or(screen);
-                    let mut panels = Vec::with_capacity(2);
-                    if self.editor.toolbar_visible() && let Some(bar) = self.recording_bar(window) {
-                        panels.push(bar);
-                    } else if self.editor.toolbar_visible() {
-                        let (tb_at, sb_at) = self.panel_positions(window);
-                        let (tw, th) = toolbar::panel_size(self.toolbar_groups(), 0.0);
-                        panels.push(PxRect::new(tb_at.x, tb_at.y, tw, th));
-                        if let (Some(at), Some((sw, sh))) = (sb_at, self.style_panel_size()) {
-                            panels.push(PxRect::new(at.x, at.y, sw, sh));
-                        }
+                    let mut occupied = Vec::with_capacity(2);
+                    if let Some(layout) = panels {
+                        occupied.push(layout.toolbar);
+                        occupied.extend(layout.style_bar);
                     }
-                    let placed = place_toast(sel_win, screen, toast_size, &panels, 12.0, PANEL_GAP, 8.0);
+                    let placed = place_toast(sel_win, screen, toast_size, &occupied, 12.0, PANEL_GAP, 8.0);
                     (sel_win.center().x, placed.y)
                 }
                 _ => {
-                    let (_, style_at) = self.panel_positions(window);
-                    let style_bottom = match (style_at, self.style_panel_size()) {
-                        (Some(at), Some((_, sh))) => at.y + sh,
-                        _ => 0.0,
-                    };
+                    let style_bottom = panels.and_then(|p| p.style_bar).map_or(0.0, |bar| bar.bottom());
                     let preferred = self.top_bar.max(style_bottom) + 8.0;
                     let sb = self.sidebar_inset();
                     (sb + (win_w - sb) / 2.0, preferred.clamp(8.0, (win_h - toast_size.1 - 8.0).max(8.0)))
