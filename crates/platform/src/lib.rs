@@ -278,8 +278,29 @@ pub trait Platform {
         recording::Input::default()
     }
 
-    /// Called only for the opt-in shortcut overlay during live screen capture.
-    fn recording_shortcut(&self) -> Option<String> {
+    /// Session-scoped shortcut monitor for live screen capture.
+    fn recording_shortcuts(&self) -> Box<dyn recording::ShortcutMonitor> {
+        Box::new(recording::NoShortcuts)
+    }
+
+    /// Whether global shortcut capture currently has OS permission (macOS Input Monitoring).
+    fn shortcut_permission_granted(&self) -> bool {
+        true
+    }
+
+    /// Requests OS permission for global shortcut capture if needed.
+    /// Returns whether permission is already granted.
+    fn request_shortcut_permission(&self) -> bool {
+        true
+    }
+
+    /// Deep-link URL to the OS Input Monitoring settings pane, if applicable.
+    fn shortcut_permission_settings_url(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Optional GPU-accelerated zoom resampler for `(width, height)` BGRX frames.
+    fn recording_zoom_renderer(&self, _width: u32, _height: u32) -> Option<Box<dyn recording::ZoomRenderer>> {
         None
     }
 

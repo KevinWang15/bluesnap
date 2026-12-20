@@ -344,18 +344,20 @@ impl Platform for Native {
         crate::recording::Input { pointer, pressed: down(VK_LBUTTON) || down(VK_RBUTTON) }
     }
 
-    fn recording_shortcut(&self) -> Option<String> {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-        let down = |vk| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 };
-        crate::recording::shortcut(
-            &[(down(VK_CONTROL), "Ctrl"), (down(VK_MENU), "Alt"),
-              (down(VK_LWIN) || down(VK_RWIN), "Win"), (down(VK_SHIFT), "Shift")],
-            &std::array::from_fn(|i| VK_A + i as u16),
-            &std::array::from_fn(|i| VK_0 + i as u16),
-            &[(VK_RETURN, "Enter"), (VK_TAB, "Tab"), (VK_ESCAPE, "Esc"), (VK_LEFT, "Left"),
-              (VK_RIGHT, "Right"), (VK_UP, "Up"), (VK_DOWN, "Down"), (VK_BACK, "Backspace")],
-            down,
-        )
+    fn recording_shortcuts(&self) -> Box<dyn crate::recording::ShortcutMonitor> {
+        Box::new(crate::recording::PollingShortcuts::new(|| {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+            let down = |vk| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 };
+            crate::recording::shortcut(
+                &[(down(VK_CONTROL), "Ctrl"), (down(VK_MENU), "Alt"),
+                  (down(VK_LWIN) || down(VK_RWIN), "Win"), (down(VK_SHIFT), "Shift")],
+                &std::array::from_fn(|i| VK_A + i as u16),
+                &std::array::from_fn(|i| VK_0 + i as u16),
+                &[(VK_RETURN, "Enter"), (VK_TAB, "Tab"), (VK_ESCAPE, "Esc"), (VK_LEFT, "Left"),
+                  (VK_RIGHT, "Right"), (VK_UP, "Up"), (VK_DOWN, "Down"), (VK_BACK, "Backspace")],
+                down,
+            )
+        }))
     }
 
     fn recording_audio(&self, system: bool) -> anyhow::Result<Box<dyn crate::recording::Audio>> {

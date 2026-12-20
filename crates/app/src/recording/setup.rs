@@ -1,6 +1,7 @@
 //! Recording mode is part of the capture canvas. Only the little settings
 //! panels are transient, so resizing and switching back keep the same region.
 use bluesnap_core::{Editor, Rect};
+use bluesnap_platform::Platform;
 use gpui::prelude::*;
 use gpui::{ClipboardItem, Context, Div, FontWeight, MouseButton, Stateful, Window, div, px, rgb, rgba, white};
 use gpui::{ObjectFit, RenderImage, StyledImage, Task};
@@ -8,7 +9,7 @@ use std::{sync::Arc, time::Duration};
 
 use super::camera::Session;
 use super::widgets::{self, icon as glyph, row};
-use super::{AudioSource, CameraShape, Click, Cursor, Options, Position, Target, controls, media};
+use super::{AudioSource, CameraShape, Click, Cursor, Options, Position, Target, Zoom, controls, media};
 use crate::output::Finish;
 use crate::theme::{BLUE, DANGER, INK, LINE, LINK, MUTED, SELECTED, SOFT};
 use crate::{AppState, canvas_view::CanvasView, toolbar};
@@ -185,18 +186,65 @@ impl Setup {
                     ))
                 })
                 .child(self.camera_note(cx)),
-            Panel::Keys => group()
-                .child(choice("Show shortcuts", o.shortcuts, TOGGLE, |o, v| o.shortcuts = v, cx))
-                .child(position_picker(o.key_position, |o, v| o.key_position = v, cx))
-                .child(choice("Style", o.light_keys, &[(false, "Dark"), (true, "Light")], |o, v| o.light_keys = v, cx))
-                .child(choice(
-                    "Text size",
-                    o.key_size,
-                    &[(18., "Small"), (24., "Medium"), (34., "Large")],
-                    |o, v| o.key_size = v,
-                    cx,
-                ))
-                .child(note("Shows shortcuts only. Normal typing stays hidden.")),
+            Panel::Keys => {
+                let platform = bluesnap_platform::native();
+                let missing_permission = o.shortcuts && !platform.shortcut_permission_granted();
+                group()
+                    .child(choice(
+                        "Show shortcuts",
+                        o.shortcuts,
+                        TOGGLE,
+                        |o, v| {
+                            o.shortcuts = v;
+                            if v {
+                                bluesnap_platform::native().request_shortcut_permission();
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(position_picker(o.key_position, |o, v| o.key_position = v, cx))
+                    .child(choice(
+                        "Style",
+                        o.light_keys,
+                        &[(false, "Dark"), (true, "Light")],
+                        |o, v| o.light_keys = v,
+                        cx,
+                    ))
+                    .child(choice(
+                        "Text size",
+                        o.key_size,
+                        &[(18., "Small"), (24., "Medium"), (34., "Large")],
+                        |o, v| o.key_size = v,
+                        cx,
+                    ))
+                    .child(note("Shows shortcuts only. Normal typing stays hidden."))
+                    .when(missing_permission, |d| {
+                        let url = platform.shortcut_permission_settings_url();
+                        d.child(
+                            group()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(DANGER))
+                                        .child("Allow BlueSnap in Input Monitoring to show keyboard shortcuts."),
+                                )
+                                .when_some(url, |d, url| {
+                                    d.child(
+                                        div()
+                                            .id("open-input-monitoring")
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(LINK))
+                                            .child("Open Input Monitoring settings…")
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.finish(Finish::Cancel, window, cx);
+                                                cx.open_url(url);
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
+            }
             Panel::Pointer => group()
                 .when(above, |d| d.flex_col_reverse())
                 .child(choice(
@@ -209,7 +257,13 @@ impl Setup {
                 .when(o.cursor != Cursor::Off, |d| {
                     d.child(choice("Smooth motion", o.smooth, TOGGLE, |o, v| o.smooth = v, cx))
                 })
-                .child(choice("Zoom on click", o.zoom, TOGGLE, |o, v| o.zoom = v, cx))
+                .child(choice(
+                    "Zoom on click",
+                    o.zoom,
+                    &[(Zoom::Off, "Off"), (Zoom::Medium, "1.5×"), (Zoom::Close, "2×")],
+                    |o, v| o.zoom = v,
+                    cx,
+                ))
                 .child(choice(
                     "Clicks",
                     o.click,
@@ -387,7 +441,7 @@ impl Setup {
                     Panel::Pointer,
                     "Pointer and clicks",
                     "icons/clicks.svg",
-                    o.cursor != Cursor::Normal || o.smooth || o.zoom || o.click != Click::Off,
+                    o.cursor != Cursor::Normal || o.smooth || o.zoom != Zoom::Off || o.click != Click::Off,
                     cx,
                 ))
             })
@@ -426,8 +480,16 @@ impl Setup {
                     cx.listener(|v, _, _, cx| {
                         cx.stop_propagation();
                         if let Some(rec) = &mut v.recording {
-                            rec.dismiss();
-                            cx.global_mut::<AppState>().recorder.change(|o| o.shortcuts = !o.shortcuts);
+                            let mut turned_on = false;
+                            cx.global_mut::<AppState>().recorder.change(|o| {
+                                o.shortcuts = !o.shortcuts;
+                                turned_on = o.shortcuts;
+                            });
+                            if turned_on && !bluesnap_platform::native().request_shortcut_permission() {
+                                rec.panel = Some(Panel::Keys);
+                            } else {
+                                rec.dismiss();
+                            }
                         }
                         cx.notify();
                     }),
@@ -691,7 +753,7 @@ fn panel_position(
     // effects never moves the menu to the opposite side of its button.
     let height = match kind {
         Some(Panel::Camera) => 162.,
-        Some(Panel::Keys) => 198.,
+        Some(Panel::Keys) => 246.,
         Some(Panel::Pointer) => 286.,
         Some(Panel::Settings) => 166.,
         _ => 200.,

@@ -12,6 +12,7 @@ mod save;
 mod scratch;
 mod setup;
 mod widgets;
+mod zoom;
 
 pub use bluesnap_platform::recording::Target;
 use global_hotkey::hotkey::HotKey;
@@ -45,6 +46,24 @@ enum Cursor {
     Off,
     Normal,
     Large,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Zoom {
+    Off,
+    Medium,
+    Close,
+}
+
+impl Zoom {
+    fn factor(self) -> f32 {
+        match self {
+            Self::Off => 1.0,
+            Self::Medium => 1.5,
+            Self::Close => 2.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -125,7 +144,7 @@ struct Options {
     audio: [bool; 2],
     cursor: Cursor,
     smooth: bool,
-    zoom: bool,
+    zoom: Zoom,
     click: Click,
     click_color: u32,
     click_size: f32,
@@ -150,7 +169,7 @@ impl Default for Options {
             audio: [false; 2],
             cursor: Cursor::Normal,
             smooth: false,
-            zoom: false,
+            zoom: Zoom::Off,
             click: Click::Off,
             click_color: 0x2683ff,
             click_size: 24.,

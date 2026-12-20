@@ -52,8 +52,9 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           xcrun clang -fobjc-arc -Wall -Wextra crates/platform/tests/macos_recording.m \
-            -framework Foundation -framework AVFoundation -framework CoreMedia \
-            -framework CoreVideo -framework CoreGraphics -framework Accelerate \
+            -framework Foundation -framework AVFoundation -framework Carbon \
+            -framework CoreMedia -framework CoreVideo -framework CoreGraphics \
+            -framework Accelerate -framework Metal \
             -o "$RUNNER_TEMP/recording-tests"
           "$RUNNER_TEMP/recording-tests"
 

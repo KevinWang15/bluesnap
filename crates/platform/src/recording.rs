@@ -140,8 +140,68 @@ pub trait Audio {
     fn drain(&mut self, samples: &mut Vec<i16>) -> anyhow::Result<()>;
 }
 
+/// Continuous stream of shortcuts pressed during a recording take.
+/// Implementations must discard ordinary typing without retaining it.
+pub trait ShortcutMonitor: Send {
+    /// Appends any shortcuts detected since the previous check into `out`.
+    /// Must always return in bounded time even if a key is held down.
+    fn drain(&mut self, out: &mut Vec<String>);
+}
+
+/// Inert monitor used when shortcut capture is unavailable or unpermitted.
+pub(crate) struct NoShortcuts;
+
+impl ShortcutMonitor for NoShortcuts {
+    fn drain(&mut self, _out: &mut Vec<String>) {}
+}
+
+/// Polling monitor for platforms without a session keyboard event tap.
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) struct PollingShortcuts {
+    poll: Box<dyn FnMut() -> Option<String> + Send>,
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl PollingShortcuts {
+    pub(crate) fn new(poll: impl FnMut() -> Option<String> + Send + 'static) -> Self {
+        Self { poll: Box::new(poll) }
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl ShortcutMonitor for PollingShortcuts {
+    fn drain(&mut self, out: &mut Vec<String>) {
+        if let Some(label) = (self.poll)() {
+            out.push(label);
+        }
+    }
+}
+
+/// Source-pixel viewport used by the zoom compositor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ZoomViewport {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Optional GPU-accelerated bicubic + velocity motion-blur resampler for BGRX frames.
+pub trait ZoomRenderer: Send {
+    fn render(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        size: (u32, u32),
+        curr: ZoomViewport,
+        prev: ZoomViewport,
+        shutter: f32,
+    ) -> bool;
+}
+
 // Only check letter and number keys while a shortcut modifier is held. Neither the
 // screenshot overlay nor the recorder needs a global text/keyboard hook.
+#[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn shortcut(
     modifiers: &[(bool, &str)],
     letters: &[u16; 26],
@@ -196,5 +256,18 @@ mod tests {
         assert_eq!(label(true, false, 67).as_deref(), Some("Ctrl + C"));
         assert_eq!(label(true, true, 52).as_deref(), Some("Ctrl + Shift + 4"));
         assert_eq!(label(false, false, 13).as_deref(), Some("Enter"));
+    }
+
+    #[test]
+    fn polling_shortcut_monitor_drains_once_even_when_key_stays_held() {
+        use super::{PollingShortcuts, ShortcutMonitor};
+        let mut calls = 0usize;
+        let mut monitor = PollingShortcuts::new(move || {
+            calls += 1;
+            Some(format!("Delete #{calls}"))
+        });
+        let mut batch = Vec::new();
+        monitor.drain(&mut batch);
+        assert_eq!(batch, vec!["Delete #1"]);
     }
 }

@@ -243,6 +243,53 @@ pub fn encoder(fps: u32, size: (u32, u32), path: &Path) -> Result<Process> {
     Process::spawn(cmd.arg(path).stdin(Stdio::piped()).stdout(Stdio::null()))
 }
 
+/// Streams raw BGRX frames from an encoded MP4 one frame at a time so
+/// post-processing stays O(1) in memory regardless of recording length.
+pub struct Decoder {
+    process: Process,
+    stdout: std::process::ChildStdout,
+}
+
+impl Decoder {
+    pub fn open(path: &Path, size: (u32, u32)) -> Result<Self> {
+        let mut cmd = ffmpeg()?;
+        cmd.args(["-threads:v", "2", "-i"]).arg(path);
+        // Convert out of 4:2:0 before stripping single-pixel encoder padding so
+        // odd dimensions are never rounded down to the chroma grid.
+        if encoded_size(size) != size {
+            cmd.args(["-vf", &format!("format=bgr0,crop={}:{}:0:0:exact=1", size.0, size.1)]);
+        }
+        cmd.args(["-an", "-pix_fmt", "bgr0", "-threads:v", "1", "-f", "rawvideo", "pipe:1"]);
+        let mut process = Process::spawn(cmd.stdin(Stdio::null()).stdout(Stdio::piped()))?;
+        let stdout = process.child.stdout.take().unwrap();
+        Ok(Self { process, stdout })
+    }
+
+    /// Reads the next full BGRX frame into `buf`. Returns `Ok(false)` at clean EOF.
+    pub fn read_frame(&mut self, buf: &mut [u8]) -> Result<bool> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.stdout.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    if filled == 0 {
+                        return Ok(false);
+                    }
+                    bail!("Truncated video frame while decoding ({filled}/{} bytes)", buf.len());
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).context("Could not read decoded video frame"),
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn finish(self) -> Result<()> {
+        drop(self.stdout);
+        self.process.finish()
+    }
+}
+
 pub fn retime(source: &Path, ratio: f64, path: &Path) -> Result<()> {
     let mut cmd = ffmpeg()?;
     cmd.args(["-itsscale", &ratio.to_string(), "-i"]).arg(source).args(["-c:v", "copy", "-movflags", "+faststart"]);

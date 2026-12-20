@@ -11,7 +11,8 @@ use anyhow::{Context as _, Result};
 
 const PREFIX: &str = ".bluesnap-recording-";
 const ID_LENGTH: usize = 20;
-const TRACKS: &[&str] = &["video.mp4", "timed.mp4", "screen.mp4", "microphone.pcm", "system.pcm"];
+const TRACKS: &[&str] =
+    &["raw.mp4", "camera.mp4", "video.mp4", "timed.mp4", "screen.mp4", "microphone.pcm", "system.pcm"];
 const CLIP: &str = "clip.mp4";
 const EXPORT: &str = "export.tmp";
 

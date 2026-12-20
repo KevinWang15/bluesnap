@@ -86,7 +86,7 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recording::{CameraShape, Click, Cursor, Position};
+    use crate::recording::{CameraShape, Click, Cursor, Position, Zoom};
 
     #[test]
     fn all_toolbar_choices_survive_restart_but_display_scale_does_not() -> Result<()> {
@@ -98,7 +98,7 @@ mod tests {
             audio: [true, true],
             cursor: Cursor::Large,
             smooth: true,
-            zoom: true,
+            zoom: Zoom::Close,
             click: Click::Filled,
             click_color: 0xff405c,
             click_size: 36.,

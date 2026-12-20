@@ -113,11 +113,11 @@ impl Platform for Native {
         }
     }
 
-    fn recording_shortcut(&self) -> Option<String> {
+    fn recording_shortcuts(&self) -> Box<dyn recording::ShortcutMonitor> {
         if wayland() || demo_mode() {
-            return None;
+            return Box::new(recording::NoShortcuts);
         }
-        x11::shortcut()
+        Box::new(recording::PollingShortcuts::new(x11::shortcut))
     }
 
     fn place_floating_window(

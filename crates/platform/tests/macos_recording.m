@@ -1,7 +1,9 @@
 // Exercise the private delegates with synthetic buffers. No devices or
 // Screen Recording permission are needed on the macOS CI runner.
 #import "../src/recording_audio.m"
+#import "../src/recording_shortcuts.m"
 #import "../src/recording_video.m"
+#import "../src/recording_zoom.m"
 #include <assert.h>
 
 static void audioStartup(void) {
@@ -89,9 +91,91 @@ static void videoFrames(void) API_AVAILABLE(macos(12.3)) {
     CVPixelBufferRelease(pixel);
 }
 
+static void shortcutsFormatting(void) {
+    // Plain typing and bare modifiers must never be emitted.
+    assert(bluesnap_format_shortcut_event(0, kVK_ANSI_X, NULL, 0, NULL, 0) == nil);
+    assert(bluesnap_format_shortcut_event(kCGEventFlagMaskShift, kVK_ANSI_X, NULL, 0, NULL, 0) == nil);
+    assert(bluesnap_format_shortcut_event(0, kVK_Space, NULL, 0, NULL, 0) == nil);
+    assert(bluesnap_format_shortcut_event(kCGEventFlagMaskCommand, kVK_Command, NULL, 0, NULL, 0) == nil);
+    assert(bluesnap_format_shortcut_event(kCGEventFlagMaskControl, kVK_Control, NULL, 0, NULL, 0) == nil);
+
+    // Core shortcuts that failed under modifier keycode polling.
+    assert([bluesnap_format_shortcut_event(kCGEventFlagMaskCommand, kVK_ANSI_X, NULL, 0, NULL, 0)
+            isEqualToString:@"Cmd + X"]);
+    assert([bluesnap_format_shortcut_event(kCGEventFlagMaskControl, kVK_ANSI_X, NULL, 0, NULL, 0)
+            isEqualToString:@"Ctrl + X"]);
+    assert([bluesnap_format_shortcut_event(kCGEventFlagMaskCommand | kCGEventFlagMaskShift, kVK_ANSI_4, NULL, 0, NULL, 0)
+            isEqualToString:@"Cmd + Shift + 4"]);
+    assert([bluesnap_format_shortcut_event(kCGEventFlagMaskAlternate, kVK_ANSI_C, NULL, 0, NULL, 0)
+            isEqualToString:@"Opt + C"]);
+    assert([bluesnap_format_shortcut_event(kCGEventFlagMaskCommand, kVK_Space, NULL, 0, NULL, 0)
+            isEqualToString:@"Cmd + Space"]);
+    assert([bluesnap_format_shortcut_event(kCGEventFlagMaskCommand, kVK_ANSI_Comma, NULL, 0, NULL, 0)
+            isEqualToString:@"Cmd + ,"]);
+
+    // Navigation and function keys work with or without modifiers.
+    assert([bluesnap_format_shortcut_event(0, kVK_Delete, NULL, 0, NULL, 0) isEqualToString:@"Delete"]);
+    assert([bluesnap_format_shortcut_event(kCGEventFlagMaskCommand, kVK_Delete, NULL, 0, NULL, 0)
+            isEqualToString:@"Cmd + Delete"]);
+    assert([bluesnap_format_shortcut_event(0, kVK_ForwardDelete, NULL, 0, NULL, 0) isEqualToString:@"Fwd Del"]);
+    assert([bluesnap_format_shortcut_event(0, kVK_F5, NULL, 0, NULL, 0) isEqualToString:@"F5"]);
+
+    // Custom layout table overrides ANSI fallback (e.g. AZERTY mapping keycode 0 -> 'q').
+    uint16_t layout[128] = {0};
+    layout[kVK_ANSI_A] = 'q';
+    UniChar ctrlChar = 0x11;
+    assert([bluesnap_format_shortcut_event(kCGEventFlagMaskControl, kVK_ANSI_A, layout, 128, &ctrlChar, 1)
+            isEqualToString:@"Ctrl + Q"]);
+}
+
+static void metalZoom(void) {
+    const uint32_t w = 32, h = 24;
+    void *zoom = bluesnap_zoom_open(w, h);
+    if (!zoom) return; // Headless CI without a Metal device falls back to CPU.
+
+    uint8_t src[32 * 24 * 4];
+    uint8_t dst[32 * 24 * 4];
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t i = (size_t)(y * w + x) * 4;
+            src[i + 0] = (uint8_t)(x * 7);
+            src[i + 1] = (uint8_t)(y * 10);
+            src[i + 2] = (uint8_t)(x < w / 2 ? 20 : 240);
+            src[i + 3] = 255;
+        }
+    }
+
+    // Identity viewport must reproduce pixels bit-for-bit with Catmull-Rom.
+    assert(bluesnap_zoom_render(zoom, src, dst, w, h, 0, 0, w, h, 0, 0, w, h, 0.0f));
+    for (size_t i = 0; i < sizeof(src); ++i) {
+        assert(abs((int)dst[i] - (int)src[i]) <= 1);
+    }
+
+    // 2x zoom into the right half [16..32, 6..18]: every pixel must see red=240.
+    assert(bluesnap_zoom_render(zoom, src, dst, w, h, 16, 6, 16, 12, 16, 6, 16, 12, 0.0f));
+    for (uint32_t y = 2; y < h - 2; ++y) {
+        for (uint32_t x = 2; x < w - 2; ++x) {
+            size_t i = (size_t)(y * w + x) * 4;
+            assert(dst[i + 2] >= 230);
+        }
+    }
+
+    // Velocity motion blur across the vertical step edge at x=16 must soften the boundary.
+    assert(bluesnap_zoom_render(zoom, src, dst, w, h, 4, 0, 24, 18, 0, 0, 24, 18, 0.75f));
+    int midValues = 0;
+    for (uint32_t x = 0; x < w; ++x) {
+        uint8_t r = dst[(size_t)(12 * w + x) * 4 + 2];
+        if (r > 50 && r < 210) midValues++;
+    }
+    assert(midValues >= 2);
+    bluesnap_zoom_close(zoom);
+}
+
 int main(void) {
     @autoreleasepool {
         audioStartup();
+        shortcutsFormatting();
+        metalZoom();
         if (@available(macOS 12.3, *)) videoFrames();
     }
     return 0;

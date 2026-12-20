@@ -232,24 +232,37 @@ impl Camera {
         }
     }
 
+    pub fn edge(&self) -> u32 {
+        self.edge
+    }
+
+    pub fn read_frame(&mut self, dst: &mut Vec<u8>) -> Result<()> {
+        self.with_pixels(|pixels| {
+            dst.clear();
+            dst.extend_from_slice(pixels);
+        })
+    }
+
     pub fn draw(&mut self, image: &mut Image, options: Options) -> Result<()> {
         let edge = self.edge;
-        self.with_pixels(|pixels| {
-            let (x, y) = options.camera_position.origin(image.width, image.height, edge, edge);
-            for row in 0..edge {
-                let inset = if options.camera == CameraShape::Circle {
-                    let radius = edge as f32 * 0.5;
-                    let dy = row as f32 + 0.5 - radius;
-                    (radius - (radius * radius - dy * dy).sqrt()).round() as u32
-                } else {
-                    0
-                };
-                let dst = (((y + row) * image.width + x + inset) * 4) as usize;
-                let src = ((row * edge + inset) * 4) as usize;
-                let len = ((edge - 2 * inset) * 4) as usize;
-                image.bgrx[dst..dst + len].copy_from_slice(&pixels[src..src + len]);
-            }
-        })
+        self.with_pixels(|pixels| draw_overlay(image, pixels, edge, options))
+    }
+}
+
+pub fn draw_overlay(image: &mut Image, pixels: &[u8], edge: u32, options: Options) {
+    let (x, y) = options.camera_position.origin(image.width, image.height, edge, edge);
+    for row in 0..edge {
+        let inset = if options.camera == CameraShape::Circle {
+            let radius = edge as f32 * 0.5;
+            let dy = row as f32 + 0.5 - radius;
+            (radius - (radius * radius - dy * dy).sqrt()).round() as u32
+        } else {
+            0
+        };
+        let dst = (((y + row) * image.width + x + inset) * 4) as usize;
+        let src = ((row * edge + inset) * 4) as usize;
+        let len = ((edge - 2 * inset) * 4) as usize;
+        image.bgrx[dst..dst + len].copy_from_slice(&pixels[src..src + len]);
     }
 }
 

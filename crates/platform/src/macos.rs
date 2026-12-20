@@ -289,17 +289,29 @@ impl Platform for Native {
         crate::recording::Input { pointer, pressed }
     }
 
-    fn recording_shortcut(&self) -> Option<String> {
-        let down = |code| unsafe { CGEventSourceKeyState(0, code) };
-        crate::recording::shortcut(
-            &[(down(55) || down(54), "Cmd"), (down(59) || down(62), "Ctrl"),
-              (down(58) || down(61), "Opt"), (down(56) || down(60), "Shift")],
-            &[0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6],
-            &[29, 18, 19, 20, 21, 23, 22, 26, 28, 25],
-            &[(36, "Return"), (48, "Tab"), (53, "Esc"), (123, "Left"), (124, "Right"),
-              (126, "Up"), (125, "Down"), (51, "Delete")],
-            down,
-        )
+    fn recording_shortcuts(&self) -> Box<dyn crate::recording::ShortcutMonitor> {
+        if let Some(handle) = NonNull::new(unsafe { bluesnap_shortcuts_open() }) {
+            return Box::new(MacShortcuts { handle });
+        }
+        log::info!("macOS Input Monitoring unavailable; keyboard shortcut overlay disabled");
+        Box::new(crate::recording::NoShortcuts)
+    }
+
+    fn shortcut_permission_granted(&self) -> bool {
+        unsafe { bluesnap_shortcuts_preflight() }
+    }
+
+    fn request_shortcut_permission(&self) -> bool {
+        unsafe { bluesnap_shortcuts_request() }
+    }
+
+    fn shortcut_permission_settings_url(&self) -> Option<&'static str> {
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+    }
+
+    fn recording_zoom_renderer(&self, width: u32, height: u32) -> Option<Box<dyn crate::recording::ZoomRenderer>> {
+        let handle = NonNull::new(unsafe { bluesnap_zoom_open(width, height) })?;
+        Some(Box::new(MacZoomRenderer { handle, width, height }))
     }
 
     fn recording_audio(&self, system: bool) -> anyhow::Result<Box<dyn crate::recording::Audio>> {
@@ -927,6 +939,111 @@ unsafe extern "C" {
     fn bluesnap_audio_open(system: bool, rate: *mut u32) -> *mut c_void;
     fn bluesnap_audio_read(handle: *mut c_void, dst: *mut i16, capacity: usize) -> i32;
     fn bluesnap_audio_close(handle: *mut c_void);
+
+    fn bluesnap_shortcuts_preflight() -> bool;
+    fn bluesnap_shortcuts_request() -> bool;
+    fn bluesnap_shortcuts_open() -> *mut c_void;
+    fn bluesnap_shortcuts_poll(handle: *mut c_void, dst: *mut u8, capacity: usize) -> i32;
+    fn bluesnap_shortcuts_close(handle: *mut c_void);
+
+    fn bluesnap_zoom_open(width: u32, height: u32) -> *mut c_void;
+    fn bluesnap_zoom_render(
+        handle: *mut c_void,
+        src: *const u8,
+        dst: *mut u8,
+        width: u32,
+        height: u32,
+        curr_left: f32,
+        curr_top: f32,
+        curr_width: f32,
+        curr_height: f32,
+        prev_left: f32,
+        prev_top: f32,
+        prev_width: f32,
+        prev_height: f32,
+        shutter: f32,
+    ) -> bool;
+    fn bluesnap_zoom_close(handle: *mut c_void);
+}
+
+struct MacShortcuts {
+    handle: NonNull<c_void>,
+}
+
+// SAFETY: `BlueSnapShortcuts` protects its FIFO queue with `@synchronized` and
+// stops/joins its run-loop thread before deallocation on drop.
+unsafe impl Send for MacShortcuts {}
+
+impl crate::recording::ShortcutMonitor for MacShortcuts {
+    fn drain(&mut self, out: &mut Vec<String>) {
+        let mut buf = [0u8; 64];
+        for _ in 0..16 {
+            let n = unsafe { bluesnap_shortcuts_poll(self.handle.as_ptr(), buf.as_mut_ptr(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            if let Ok(label) = std::str::from_utf8(&buf[..n as usize]) {
+                out.push(label.to_owned());
+            }
+        }
+    }
+}
+
+impl Drop for MacShortcuts {
+    fn drop(&mut self) {
+        unsafe { bluesnap_shortcuts_close(self.handle.as_ptr()) };
+    }
+}
+
+struct MacZoomRenderer {
+    handle: NonNull<c_void>,
+    width: u32,
+    height: u32,
+}
+
+// SAFETY: `MacZoomRenderer` is owned exclusively by a single post-processing
+// worker thread and synchronizes every command buffer with `waitUntilCompleted`.
+unsafe impl Send for MacZoomRenderer {}
+
+impl crate::recording::ZoomRenderer for MacZoomRenderer {
+    fn render(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        (width, height): (u32, u32),
+        curr: crate::recording::ZoomViewport,
+        prev: crate::recording::ZoomViewport,
+        shutter: f32,
+    ) -> bool {
+        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if width != self.width || height != self.height || src.len() != expected || dst.len() != expected {
+            return false;
+        }
+        unsafe {
+            bluesnap_zoom_render(
+                self.handle.as_ptr(),
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                width,
+                height,
+                curr.left,
+                curr.top,
+                curr.width,
+                curr.height,
+                prev.left,
+                prev.top,
+                prev.width,
+                prev.height,
+                shutter,
+            )
+        }
+    }
+}
+
+impl Drop for MacZoomRenderer {
+    fn drop(&mut self) {
+        unsafe { bluesnap_zoom_close(self.handle.as_ptr()) };
+    }
 }
 
 struct MacAudio {

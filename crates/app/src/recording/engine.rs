@@ -10,14 +10,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use bluesnap_core::Fonts;
-use bluesnap_platform::{Platform, recording::Audio};
+use bluesnap_platform::{
+    Platform,
+    recording::{Audio, ShortcutMonitor},
+};
 
 use super::camera::{Camera, Session};
-use super::effects::Effects;
+use super::effects::{self, Effects, relative_pointer};
 use super::media::{self, Track};
 use super::save::Clip;
 use super::scratch::Scratch;
-use super::{AudioSource, CAPTURE_FPS, CameraShape, Options, Target};
+use super::zoom::{self, FrameSample, PostRender};
+use super::{AudioSource, CAPTURE_FPS, CameraShape, Options, Target, Zoom};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Command {
@@ -36,6 +40,7 @@ pub enum Status {
     Starting,
     Live { seconds: u64, levels: [u8; 2], shortcut: Option<String> },
     Paused(u64),
+    Rendering,
     Saving,
 }
 
@@ -185,6 +190,56 @@ enum Take {
     Finished(Clip),
 }
 
+struct CameraTrack {
+    path: PathBuf,
+    edge: u32,
+    encoder: media::Process,
+    scratch: Vec<u8>,
+}
+
+/// Separate raw + camera tracks and frame telemetry collected when click-zoom
+/// is enabled so overlays and camera are composited cleanly after zooming.
+struct PostCapture {
+    raw_video: PathBuf,
+    camera: Option<CameraTrack>,
+    samples: Vec<FrameSample>,
+    live_shortcut: Option<(f64, String)>,
+}
+
+impl PostCapture {
+    fn open(dir: &Path, camera_edge: Option<u32>) -> Result<Self> {
+        let camera = match camera_edge {
+            Some(edge) => {
+                let path = dir.join("camera.mp4");
+                let encoder = media::encoder(CAPTURE_FPS, (edge, edge), &path)?;
+                Some(CameraTrack { path, edge, encoder, scratch: Vec::new() })
+            }
+            None => None,
+        };
+        Ok(Self { raw_video: dir.join("raw.mp4"), camera, samples: Vec::new(), live_shortcut: None })
+    }
+
+    fn finish_and_render(self, output: &Path, size: (u32, u32), options: Options, fonts: &Fonts) -> Result<()> {
+        let camera_video = match self.camera {
+            Some(track) => {
+                track.encoder.finish()?;
+                Some((track.path, track.edge))
+            }
+            None => None,
+        };
+        zoom::render_post(PostRender {
+            raw_video: &self.raw_video,
+            camera_video: camera_video.as_ref().map(|(p, edge)| (p.as_path(), *edge)),
+            output,
+            size,
+            fps: CAPTURE_FPS,
+            samples: &self.samples,
+            options,
+            fonts,
+        })
+    }
+}
+
 fn record_take(
     target: &Target,
     options: &mut Options,
@@ -230,9 +285,14 @@ fn record_take(
         }
     }
     let mut screen = target.open(CAPTURE_FPS)?;
-    let mut encoder = media::encoder(CAPTURE_FPS, size, &source)?;
+    let mut post =
+        (options.zoom != Zoom::Off).then(|| PostCapture::open(dir, camera.as_ref().map(Camera::edge))).transpose()?;
+    let mut encoder = media::encoder(CAPTURE_FPS, size, post.as_ref().map_or(&source, |p| &p.raw_video))?;
     let mut clock = Clock::default();
     let mut effects = Effects::default();
+    let mut shortcut_monitor: Option<Box<dyn ShortcutMonitor>> =
+        options.shortcuts.then(|| platform.recording_shortcuts());
+    let mut shortcut_batch: Vec<String> = Vec::new();
     let mut shortcut = None;
     let mut written: u64 = 0;
     let mut captured: u64 = 0;
@@ -258,24 +318,35 @@ fn record_take(
                 Err(e) => return Err(e),
             }
         }
-        if now >= next_status {
-            status(if running {
-                Status::Live {
-                    seconds: elapsed.as_secs(),
-                    levels,
-                    // Only report a label actually rendered on the video frame.
-                    shortcut: effects.shown_shortcut().map(str::to_owned),
+        // Drain newly pressed shortcuts from the event-driven monitor (or platform poll).
+        if running && options.shortcuts && let Some(monitor) = &mut shortcut_monitor {
+            shortcut_batch.clear();
+            monitor.drain(&mut shortcut_batch);
+            if let Some(next) = shortcut_batch.pop() {
+                if let Some(post) = &mut post {
+                    post.live_shortcut = Some((elapsed.as_secs_f64(), next.clone()));
                 }
+                shortcut = Some(next);
+            }
+        }
+        if let Some(post) = &mut post
+            && let Some((at, _)) = &post.live_shortcut
+            && elapsed.as_secs_f64() - at >= effects::SHORTCUT_DURATION
+        {
+            post.live_shortcut = None;
+        }
+        if now >= next_status {
+            let shown = match &post {
+                Some(post) => post.live_shortcut.as_ref().map(|(_, s)| s.clone()),
+                None => effects.shown_shortcut().map(str::to_owned),
+            };
+            status(if running {
+                Status::Live { seconds: elapsed.as_secs(), levels, shortcut: shown }
             } else {
                 Status::Paused(elapsed.as_secs())
             });
             next_status = now + Duration::from_millis(120);
             levels = [0; 2];
-        }
-        // While waiting for the next video frame, retain one short-lived
-        // shortcut for that frame. No extra thread or input history.
-        if running && options.shortcuts && shortcut.is_none() {
-            shortcut = platform.recording_shortcut();
         }
         let deadline = Duration::from_secs_f64(written as f64 / CAPTURE_FPS as f64);
         let wait = if running { deadline.saturating_sub(elapsed) } else { Duration::from_millis(25) };
@@ -297,7 +368,11 @@ fn record_take(
             Ok(Command::Shortcuts(enabled)) => {
                 options.shortcuts = enabled;
                 shortcut = None;
+                if let Some(post) = &mut post {
+                    post.live_shortcut = None;
+                }
                 effects.clear_shortcut();
+                shortcut_monitor = enabled.then(|| platform.recording_shortcuts());
                 continue;
             }
             Ok(Command::Cancel) | Err(RecvTimeoutError::Disconnected) => return Ok(Take::Cancelled),
@@ -305,6 +380,10 @@ fn record_take(
                 clock.pause(Instant::now());
                 effects = Effects::default();
                 shortcut = None;
+                if let Some(post) = &mut post {
+                    post.live_shortcut = None;
+                }
+                shortcut_monitor = None;
                 continue;
             }
             Ok(Command::Resume) => {
@@ -315,23 +394,35 @@ fn record_take(
                         break 'capture;
                     }
                 }
+                if options.shortcuts {
+                    shortcut_monitor = Some(platform.recording_shortcuts());
+                }
                 clock.resume(Instant::now());
                 continue;
             }
             Err(RecvTimeoutError::Timeout) if !running || !wait.is_zero() => continue,
             Err(RecvTimeoutError::Timeout) => {}
         }
+        let frame_time = elapsed.as_secs_f64();
+        let mut captured_input: Option<(Option<(f32, f32)>, bool)> = None;
         let capture = screen.frame().and_then(|(frame, rect)| {
             ensure!(
                 (frame.width, frame.height) == size && frame.bgrx.len() == size.0 as usize * size.1 as usize * 4,
                 "The recorded area changed size"
             );
             let input = platform.recording_input(&target.display);
-            effects.draw(frame, rect, input, *options, elapsed.as_secs_f64());
-            if let Some(camera) = &mut camera {
-                camera.draw(frame, *options)?;
+            if let Some(post) = &mut post {
+                captured_input = Some((relative_pointer(input.pointer, rect), input.pressed));
+                if let (Some(camera), Some(track)) = (&mut camera, &mut post.camera) {
+                    camera.read_frame(&mut track.scratch)?;
+                }
+            } else {
+                effects.draw(frame, rect, input, *options, frame_time);
+                if let Some(camera) = &mut camera {
+                    camera.draw(frame, *options)?;
+                }
+                effects.shortcut(frame, shortcut.take(), *options, frame_time, fonts);
             }
-            effects.shortcut(frame, shortcut.take(), *options, elapsed.as_secs_f64(), fonts);
             Ok(frame)
         });
         let frame = match capture {
@@ -352,18 +443,33 @@ fn record_take(
             count @ 2..=4 => count,
             _ => 1,
         };
-        for _ in 0..copies {
+        let mut frame_shortcut = if post.is_some() { shortcut.take() } else { None };
+        for copy in 0..copies {
             encoder.write(&frame.bgrx)?;
+            if let Some(post) = &mut post {
+                if let Some(track) = &mut post.camera {
+                    track.encoder.write(&track.scratch)?;
+                }
+                if let Some((pointer, pressed)) = captured_input {
+                    post.samples.push(FrameSample {
+                        time: frame_time + copy as f64 / CAPTURE_FPS as f64,
+                        pointer,
+                        pressed,
+                        shortcut: frame_shortcut.take(),
+                        shortcuts_enabled: options.shortcuts,
+                    });
+                }
+            }
             written += 1;
         }
     }
     let elapsed = clock.elapsed(Instant::now());
+    drop(shortcut_monitor);
     drop(screen);
     drop(camera);
     if written == 0 {
         return Ok(Take::Cancelled);
     }
-    status(Status::Saving);
     log::debug!("Collected {captured} frames in {elapsed:.2?} of active recording, repeated {}", written - captured);
     let encoded = written as f64 / CAPTURE_FPS as f64;
     // If a sustained overload prevented the encoder from catching up, scale
@@ -372,6 +478,11 @@ fn record_take(
     let duration = if duration - encoded > 0.1 { duration } else { encoded };
     let tracks = audio.into_iter().map(|a| a.finish(duration)).collect::<Result<Vec<_>>>()?;
     encoder.finish()?;
+    if let Some(post) = post {
+        status(Status::Rendering);
+        post.finish_and_render(&source, size, *options, fonts)?;
+    }
+    status(Status::Saving);
     let mut has_audio = !tracks.is_empty();
     let finalize = || -> Result<PathBuf> {
         let video = if duration > encoded {

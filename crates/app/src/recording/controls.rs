@@ -270,7 +270,7 @@ pub(super) fn start(
 
 impl Controls {
     fn update_status(&mut self, status: Status, cx: &mut Context<Self>) {
-        if self.status == status || self.finishing {
+        if self.status == status || (self.finishing && !matches!(status, Status::Rendering | Status::Saving)) {
             return;
         }
         let same_second = matches!((&self.status, &status),
@@ -293,6 +293,7 @@ impl Controls {
             Status::Starting => "Starting…".into(),
             Status::Live { seconds, .. } => timestamp(seconds),
             Status::Paused(s) => format!("Paused  {}", timestamp(s)),
+            Status::Rendering => "Rendering zoom…".into(),
             Status::Saving => "Finishing…".into(),
         }
     }
@@ -312,7 +313,7 @@ impl Controls {
     }
 
     fn finish(&mut self, cancel: bool, cx: &mut Context<Self>) {
-        if self.finishing || self.status == Status::Saving {
+        if self.finishing || matches!(self.status, Status::Rendering | Status::Saving) {
             return;
         }
         self.finishing = true;
@@ -349,8 +350,8 @@ impl Render for Controls {
             .rounded(px(12.))
             .text_size(px(13.))
             .font_weight(FontWeight::MEDIUM);
-        if self.status == Status::Saving {
-            return bar.child("Finishing…");
+        if matches!(self.status, Status::Rendering | Status::Saving) {
+            return bar.child(self.label());
         }
         if let Some(action) = self.confirm {
             let restart = action == Command::Restart;
@@ -468,8 +469,12 @@ impl Render for Controls {
                     })
                     .when(!compact, |d| d.child(div().truncate().child(label)))
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        if s.commands.send(Command::Shortcuts(!enabled)).is_ok() {
-                            s.shortcuts = !enabled;
+                        let next = !enabled;
+                        if next {
+                            bluesnap_platform::native().request_shortcut_permission();
+                        }
+                        if s.commands.send(Command::Shortcuts(next)).is_ok() {
+                            s.shortcuts = next;
                             cx.global_mut::<AppState>().recorder.change(|o| o.shortcuts = s.shortcuts);
                             cx.notify();
                         }
