@@ -21,8 +21,10 @@ icons![
     "brush", "area", "blur", "gray", "auto",
     // The arrow style bar ("arrow" is the straight one).
     "arrow-elbow", "arrow-curved",
-    // Editor layer ordering, cut & delete.
+    // Editor layer ordering, align/distribute, cut & delete.
     "bring-forward", "send-backward", "cut", "trash",
+    "align-left", "align-center-h", "align-right", "align-top", "align-center-v", "align-bottom",
+    "distribute-h", "distribute-v",
     // Recording controls and saved clip preview.
     "mic", "mic-off", "audio", "audio-off", "webcam", "webcam-off", "keyboard", "adjust", "clicks",
     "down", "back", "play", "pause", "stop", "restart", "folder", "copy",

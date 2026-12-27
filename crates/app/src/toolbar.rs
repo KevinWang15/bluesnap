@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use bluesnap_core::{
-    ArrowStyle, BACKGROUND_PALETTE, Color, CounterFormat, LayerOrder, PALETTE, RedactArea, RedactEffect, Redaction,
-    SizeLevel, THEME_BLUE, TextStyle, Tool, spotlight_opacity_to_slider,
+    Align, ArrowStyle, BACKGROUND_PALETTE, Color, CounterFormat, Distribute, LayerOrder, MultiStyle, PALETTE,
+    RedactArea, RedactEffect, Redaction, SizeLevel, THEME_BLUE, TextStyle, Tool, spotlight_opacity_to_slider,
 };
 use gpui::components::{Input, InputState};
 use gpui::{
@@ -447,21 +447,156 @@ pub fn image_bar_size() -> (f32, f32) {
     row_size(&image_bar_slots(), STYLE_BUTTON)
 }
 
-const SELECTION_COUNT_W: f32 = 76.0;
+const SELECTION_COUNT_W: f32 = 28.0;
+const ALIGN_MENU_W: f32 = 38.0;
+const SELECTION_ROW_GAP: f32 = 4.0;
+const ALIGN_MENU_CARD_W: f32 = 204.0;
+const ALIGN_MENU_ROW_H: f32 = 28.0;
+const ALIGN_MENU_DIVIDER: f32 = 9.0;
 
-/// Slots & size of the floating action bar shown when two or more elements are
-/// selected in the Composition Editor (`N selected | Cut, Delete`).
-pub fn selection_bar_slots() -> Vec<Slot> {
+fn selection_action_slots() -> Vec<Slot> {
     vec![
         Slot::Item("selection:count".into(), SELECTION_COUNT_W),
-        Slot::Sep,
+        Slot::Item("align-menu".into(), ALIGN_MENU_W),
+    ]
+}
+
+pub fn align_menu_size() -> (f32, f32) {
+    (ALIGN_MENU_CARD_W, 2.0 * (BORDER + PAD) + 8.0 * ALIGN_MENU_ROW_H + ALIGN_MENU_DIVIDER)
+}
+
+pub fn align_menu_items(origin: (f32, f32)) -> Vec<(String, (f32, f32, f32, f32))> {
+    let x = origin.0 + BORDER + PAD;
+    let w = ALIGN_MENU_CARD_W - 2.0 * (BORDER + PAD);
+    let mut y = origin.1 + BORDER + PAD;
+    let mut out = Vec::with_capacity(8);
+    for name in ["Left", "CenterH", "Right", "Top", "CenterV", "Bottom"] {
+        out.push((format!("align-menu:{name}"), (x, y, w, ALIGN_MENU_ROW_H)));
+        y += ALIGN_MENU_ROW_H;
+    }
+    y += ALIGN_MENU_DIVIDER;
+    for name in ["DistributeH", "DistributeV"] {
+        out.push((format!("align-menu:{name}"), (x, y, w, ALIGN_MENU_ROW_H)));
+        y += ALIGN_MENU_ROW_H;
+    }
+    out
+}
+
+fn selection_tail_slots() -> Vec<Slot> {
+    vec![
         Slot::Item("selection:cut".into(), STYLE_BUTTON),
         Slot::Item("selection:delete".into(), STYLE_BUTTON),
     ]
 }
 
-pub fn selection_bar_size() -> (f32, f32) {
-    row_size(&selection_bar_slots(), STYLE_BUTTON)
+/// Slots for the common style attributes shared by every multi-selected element.
+pub fn selection_style_slots(style: MultiStyle) -> Vec<Slot> {
+    let item = |name: String, w| Slot::Item(name, w);
+    let sizes = || SizeLevel::ALL.map(|l| item(format!("size:{l:?}"), STYLE_BUTTON));
+    let mut slots = Vec::new();
+    if style.redact.is_some() {
+        slots.extend(RedactEffect::ALL.map(|e| item(format!("effect:{e:?}"), STYLE_BUTTON)));
+        slots.extend([Slot::Sep, item("slider".into(), SLIDER)]);
+        if style.size.is_some() {
+            slots.push(Slot::Sep);
+            slots.extend(sizes());
+        }
+    } else if style.spotlight_opacity.is_some() {
+        slots.extend([
+            item("spotlight-label".into(), 30.0),
+            item("slider".into(), SLIDER),
+            item("spotlight-pct".into(), 34.0),
+        ]);
+    } else {
+        if style.size.is_some() {
+            slots.extend(sizes());
+        }
+        if style.color.is_some() {
+            if !slots.is_empty() {
+                slots.push(Slot::Sep);
+            }
+            slots.extend((0..PALETTE.len()).map(|i| item(format!("color:{i}"), STYLE_BUTTON)));
+        }
+        if style.counter_format.is_some() {
+            if !slots.is_empty() {
+                slots.push(Slot::Sep);
+            }
+            slots.extend(CounterFormat::ALL.map(|f| item(format!("numbering:{f:?}"), STYLE_BUTTON)));
+        }
+        if style.text_style.is_some() {
+            if !slots.is_empty() {
+                slots.push(Slot::Sep);
+            }
+            slots.push(item("text-style".into(), TEXT_STYLE));
+        }
+        if style.arrow_style.is_some() {
+            if !slots.is_empty() {
+                slots.push(Slot::Sep);
+            }
+            slots.extend(ArrowStyle::ALL.map(|s| item(format!("arrow-style:{s:?}"), STYLE_BUTTON)));
+        }
+    }
+    slots
+}
+
+/// Rows of the multi-selection bar shown when 2+ elements are selected in the
+/// Composition Editor: stays on a single row whenever it fits within `max_width`,
+/// otherwise splits common style controls onto a second row cleanly.
+pub fn selection_bar_rows(style: MultiStyle, max_width: f32) -> Vec<Vec<Slot>> {
+    let actions = selection_action_slots();
+    let common = selection_style_slots(style);
+    let tail = selection_tail_slots();
+    let mut single = actions.clone();
+    if !common.is_empty() {
+        single.push(Slot::Sep);
+        single.extend(common.iter().cloned());
+    }
+    single.push(Slot::Sep);
+    single.extend(tail.iter().cloned());
+    if common.is_empty() || row_size(&single, STYLE_BUTTON).0 <= max_width {
+        vec![single]
+    } else {
+        let mut row1 = actions;
+        row1.push(Slot::Sep);
+        row1.extend(tail);
+        vec![row1, common]
+    }
+}
+
+pub fn selection_bar_size(style: MultiStyle, max_width: f32) -> (f32, f32) {
+    let rows = selection_bar_rows(style, max_width);
+    if rows.len() == 1 {
+        row_size(&rows[0], STYLE_BUTTON)
+    } else {
+        let w = rows.iter().map(|r| row_size(r, STYLE_BUTTON).0).fold(0.0, f32::max);
+        let h = 2.0 * (BORDER + PAD)
+            + rows.len() as f32 * STYLE_BUTTON
+            + (rows.len() - 1) as f32 * SELECTION_ROW_GAP;
+        (w, h)
+    }
+}
+
+pub fn selection_bar_items(style: MultiStyle, rect: bluesnap_core::Rect) -> Vec<(String, (f32, f32, f32, f32))> {
+    let rows = selection_bar_rows(style, rect.w);
+    let mut out = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let y = rect.y + i as f32 * (STYLE_BUTTON + SELECTION_ROW_GAP);
+        out.extend(row_items(row, STYLE_BUTTON, (rect.x, y)));
+    }
+    out
+}
+
+pub fn selection_slider_ends(style: MultiStyle, rect: bluesnap_core::Rect) -> Option<(f32, f32)> {
+    let (_, (x, _, w, _)) = selection_bar_items(style, rect).into_iter().find(|(n, _)| n == "slider")?;
+    Some((x + SLIDER_INSET, x + w - SLIDER_INSET))
+}
+
+pub fn selection_align_button(style: MultiStyle, rect: bluesnap_core::Rect) -> Option<(f32, f32, f32, f32)> {
+    selection_bar_items(style, rect).into_iter().find(|(n, _)| n == "align-menu").map(|(_, r)| r)
+}
+
+pub fn selection_text_style_button(style: MultiStyle, rect: bluesnap_core::Rect) -> Option<(f32, f32, f32, f32)> {
+    selection_bar_items(style, rect).into_iter().find(|(n, _)| n == "text-style").map(|(_, r)| r)
 }
 
 fn style_item(tool: Tool, name: &str, origin: (f32, f32)) -> (f32, f32, f32, f32) {
@@ -477,14 +612,19 @@ pub fn text_style_button(bar_x: f32) -> (f32, f32) {
     (x, w)
 }
 
-fn slider_ends_for(tool: Tool, bar_x: f32) -> (f32, f32) {
+pub fn slider_ends_for(tool: Tool, bar_x: f32) -> (f32, f32) {
     let (x, _, w, _) = style_item(tool, "slider", (bar_x, 0.0));
     (x + SLIDER_INSET, x + w - SLIDER_INSET)
 }
 
+pub fn slider_value_in_range(lo: f32, hi: f32, x: f32) -> f32 {
+    ((x - lo) / (hi - lo)).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
 pub fn slider_value_for(tool: Tool, bar_x: f32, x: f32) -> f32 {
     let (lo, hi) = slider_ends_for(tool, bar_x);
-    ((x - lo) / (hi - lo)).clamp(0.0, 1.0)
+    slider_value_in_range(lo, hi, x)
 }
 
 pub fn hsla(c: Color) -> Hsla {
@@ -812,45 +952,250 @@ pub fn image_bar((can_back, can_fwd): (bool, bool), x: f32, y: f32, cx: &mut Con
     append_layer_ops(bar, (can_back, can_fwd), false, cx).into_any_element()
 }
 
-/// Action bar shown when two or more elements are selected in the Composition Editor.
-pub fn selection_bar(count: usize, x: f32, y: f32, cx: &mut Context<CanvasView>) -> AnyElement {
-    floating_panel(selection_bar_size(), x, y)
-        .child(
-            div()
-                .w(px(SELECTION_COUNT_W))
-                .h(px(STYLE_BUTTON))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme::INK))
-                .child(format!("{count} selected")),
-        )
-        .child(separator())
-        .child(
-            icon_op_button("selection:cut", cut_tooltip(true), "icons/cut.svg", true, false).on_mouse_down(
-                MouseButton::Left,
-                on_press(cx, |this, window, cx| {
-                    this.cut_selection(window, cx);
-                }),
-            ),
-        )
-        .child(
-            icon_op_button("selection:delete", "Delete selected (Del)", "icons/trash.svg", true, true).on_mouse_down(
-                MouseButton::Left,
-                on_press(cx, |this, _, _| {
-                    this.editor_mut().delete_selected();
-                }),
-            ),
-        )
-        .into_any_element()
+fn append_selection_actions(row: Div, count: usize, align_menu_open: bool, cx: &mut Context<CanvasView>) -> Div {
+    let align_color: Hsla = if align_menu_open { hsla(THEME_BLUE) } else { rgb(theme::INK).into() };
+    row.child(
+        div()
+            .id("selection:count")
+            .tooltip(tooltip("Selected items"))
+            .w(px(SELECTION_COUNT_W))
+            .h(px(STYLE_BUTTON))
+            .rounded(px(5.))
+            .bg(rgb(theme::SELECTED))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .whitespace_nowrap()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::LINK))
+            .child(format!("{count}")),
+    )
+    .child(
+        div()
+            .id("align-menu")
+            .when(!align_menu_open, |d| d.tooltip(tooltip("Align and distribute")))
+            .flex_none()
+            .w(px(ALIGN_MENU_W))
+            .h(px(STYLE_BUTTON))
+            .px(px(5.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .rounded(px(4.))
+            .text_color(align_color)
+            .cursor_pointer()
+            .when(align_menu_open, |d| d.bg(rgba(0x1677_FF1F)))
+            .when(!align_menu_open, |d| d.hover(|s| s.bg(rgba(0x0000_000F))))
+            .child(svg().path("icons/align-left.svg").size(px(15.)).text_color(align_color))
+            .child(div().text_size(px(8.5)).child(if align_menu_open { "▲" } else { "▼" }))
+            .on_mouse_down(MouseButton::Left, on_press(cx, |this, _, _| this.toggle_align_menu())),
+    )
 }
 
-fn size_dots(mut bar: Div, size: SizeLevel, enabled: bool, cx: &mut Context<CanvasView>) -> Div {
+/// Dropdown popover listing all 6 Align actions and 2 Distribute actions.
+pub fn align_menu(count: usize, x: f32, y: f32, cx: &mut Context<CanvasView>) -> AnyElement {
+    let (w, h) = align_menu_size();
+    let can_distribute = count >= 3;
+    let mut menu = theme::card()
+        .id("align-distribute-menu")
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(w))
+        .h(px(h))
+        .p(px(PAD))
+        .flex()
+        .flex_col()
+        .rounded(px(8.))
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+    let align_rows = [
+        (Align::Left, "Align left", "icons/align-left.svg"),
+        (Align::CenterH, "Align horizontal center", "icons/align-center-h.svg"),
+        (Align::Right, "Align right", "icons/align-right.svg"),
+        (Align::Top, "Align top", "icons/align-top.svg"),
+        (Align::CenterV, "Align vertical center", "icons/align-center-v.svg"),
+        (Align::Bottom, "Align bottom", "icons/align-bottom.svg"),
+    ];
+    for (align, label, icon) in align_rows {
+        menu = menu.child(
+            div()
+                .id(label)
+                .h(px(ALIGN_MENU_ROW_H))
+                .flex_none()
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .text_color(rgb(theme::INK))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(theme::SOFT)))
+                .child(svg().path(icon).size(px(15.)).text_color(rgb(theme::INK)))
+                .child(label)
+                .on_mouse_down(MouseButton::Left, on_press(cx, move |this, _, _| this.apply_align(align))),
+        );
+    }
+
+    menu = menu.child(div().w_full().h(px(1.0)).my(px(4.0)).bg(rgba(0x0000_0014)));
+
+    let dist_rows = [
+        (Distribute::Horizontal, "Distribute horizontally", "icons/distribute-h.svg"),
+        (Distribute::Vertical, "Distribute vertically", "icons/distribute-v.svg"),
+    ];
+    for (axis, label, icon) in dist_rows {
+        let color: Hsla = if can_distribute { rgb(theme::INK).into() } else { rgb(0xB8B8B8).into() };
+        menu = menu.child(
+            div()
+                .id(label)
+                .h(px(ALIGN_MENU_ROW_H))
+                .flex_none()
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .text_color(color)
+                .when(can_distribute, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(rgb(theme::SOFT)))
+                        .on_mouse_down(MouseButton::Left, on_press(cx, move |this, _, _| this.apply_distribute(axis)))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(svg().path(icon).size(px(15.)).text_color(color))
+                        .child(label),
+                )
+                .when(!can_distribute, |d| d.child(div().text_size(px(10.5)).text_color(rgb(0xB8B8B8)).child("3+"))),
+        );
+    }
+    menu.into_any_element()
+}
+
+fn append_selection_tail(row: Div, cx: &mut Context<CanvasView>) -> Div {
+    row.child(
+        icon_op_button("selection:cut", cut_tooltip(true), "icons/cut.svg", true, false).on_mouse_down(
+            MouseButton::Left,
+            on_press(cx, |this, window, cx| {
+                this.cut_selection(window, cx);
+            }),
+        ),
+    )
+    .child(
+        icon_op_button("selection:delete", "Delete selected (Del)", "icons/trash.svg", true, true).on_mouse_down(
+            MouseButton::Left,
+            on_press(cx, |this, _, _| {
+                this.editor_mut().delete_selected();
+            }),
+        ),
+    )
+}
+
+fn append_multi_style(mut row: Div, style: MultiStyle, text_menu_open: bool, cx: &mut Context<CanvasView>) -> Div {
+    if let Some((effect, strength, strength_enabled)) = style.redact {
+        row = append_redact_effects(row, effect, cx);
+        let label = match effect {
+            Some(RedactEffect::Mosaic) => "Mosaic block size",
+            Some(RedactEffect::Blur) => "Blur strength",
+            Some(RedactEffect::Gray) => "Gray covers fully",
+            None => "Redaction strength",
+        };
+        row = row.child(separator()).child(slider_track(Tool::Redact, label, strength, strength_enabled, cx));
+        if let Some(size) = style.size {
+            row = size_dots(row.child(separator()), size, true, cx);
+        }
+    } else if let Some(opacity) = style.spotlight_opacity {
+        row = append_spotlight_controls(row, opacity, cx);
+    } else {
+        let mut has_prev = false;
+        if let Some(size) = style.size {
+            row = size_dots(row, size, true, cx);
+            has_prev = true;
+        }
+        if let Some(color) = style.color {
+            if has_prev {
+                row = row.child(separator());
+            }
+            row = append_color_swatches(row, color, cx);
+            has_prev = true;
+        }
+        if let Some(format) = style.counter_format {
+            if has_prev {
+                row = row.child(separator());
+            }
+            row = append_counter_formats(row, Some(format), cx);
+            has_prev = true;
+        }
+        if let Some(text_style) = style.text_style {
+            if has_prev {
+                row = row.child(separator());
+            }
+            row = append_text_style_picker(row, text_style, text_menu_open, cx);
+            has_prev = true;
+        }
+        if let Some(arrow_style) = style.arrow_style {
+            if has_prev {
+                row = row.child(separator());
+            }
+            row = append_arrow_styles(row, arrow_style, cx);
+        }
+    }
+    row
+}
+
+/// Action bar shown when two or more elements are selected in the Composition Editor:
+/// count badge, Align & Distribute dropdown, any style attributes common to all
+/// selected elements, and cut/delete.
+pub fn selection_bar(
+    count: usize,
+    style: MultiStyle,
+    align_menu_open: bool,
+    text_menu_open: bool,
+    rect: bluesnap_core::Rect,
+    cx: &mut Context<CanvasView>,
+) -> AnyElement {
+    let rows = selection_bar_rows(style, rect.w);
+    let mut panel = floating_panel((rect.w, rect.h), rect.x, rect.y);
+    if rows.len() == 1 {
+        panel = append_selection_actions(panel, count, align_menu_open, cx);
+        if style.has_any() {
+            panel = append_multi_style(panel.child(separator()), style, text_menu_open, cx);
+        }
+        panel = append_selection_tail(panel.child(separator()), cx);
+    } else {
+        let row1 = append_selection_tail(
+            append_selection_actions(
+                div().flex().flex_row().items_center().gap(px(GAP)).flex_none(),
+                count,
+                align_menu_open,
+                cx,
+            )
+            .child(separator()),
+            cx,
+        );
+        let row2 = append_multi_style(
+            div().flex().flex_row().items_center().gap(px(GAP)).flex_none(),
+            style,
+            text_menu_open,
+            cx,
+        );
+        panel = panel.flex_col().items_start().gap(px(SELECTION_ROW_GAP)).child(row1).child(row2);
+    }
+    panel.into_any_element()
+}
+
+fn size_dots(mut bar: Div, size: Option<SizeLevel>, enabled: bool, cx: &mut Context<CanvasView>) -> Div {
     for (level, dot) in SizeLevel::ALL.into_iter().zip([4.0, 8.0, 12.0]) {
-        let active = enabled && level == size;
+        let active = enabled && size == Some(level);
         let color: Hsla = match (active, enabled) {
             (true, _) => hsla(THEME_BLUE),
             (_, false) => rgb(0xC8C8C8).into(),
@@ -867,6 +1212,145 @@ fn size_dots(mut bar: Div, size: SizeLevel, enabled: bool, cx: &mut Context<Canv
         });
     }
     bar
+}
+
+fn append_color_swatches(mut bar: Div, active_color: Option<Color>, cx: &mut Context<CanvasView>) -> Div {
+    for c in PALETTE {
+        let active = active_color == Some(c);
+        bar = bar.child(
+            style_button(false)
+                .cursor_pointer()
+                .when(active, |d| d.border_2().border_color(hsla(THEME_BLUE)))
+                .child(div().size(px(16.0)).rounded(px(3.0)).bg(hsla(c)).border_1().border_color(rgba(0x0000_0033)))
+                .on_mouse_down(MouseButton::Left, on_press(cx, move |this, _, _| this.editor_mut().set_color(c))),
+        );
+    }
+    bar
+}
+
+fn append_text_style_picker(
+    bar: Div,
+    current: Option<TextStyle>,
+    open: bool,
+    cx: &mut Context<CanvasView>,
+) -> Div {
+    bar.child(
+        div()
+            .id("text-style")
+            .when(!open, |d| d.tooltip(tooltip("Text style")))
+            .flex_none()
+            .w(px(TEXT_STYLE))
+            .h(px(STYLE_BUTTON))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .rounded(px(4.))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(if current.is_some() { theme::INK } else { theme::MUTED }))
+            .cursor_pointer()
+            .when(open, |d| d.bg(rgba(0x1677_FF1F)).text_color(hsla(THEME_BLUE)))
+            .when(!open, |d| d.hover(|s| s.bg(rgba(0x0000_000F))))
+            .child(current.map_or("Mixed", TextStyle::label))
+            .child(div().text_size(px(9.)).child(if open { "▲" } else { "▼" }))
+            .on_mouse_down(MouseButton::Left, on_press(cx, |this, _, _| this.toggle_text_styles())),
+    )
+}
+
+fn append_arrow_styles(mut bar: Div, current: Option<ArrowStyle>, cx: &mut Context<CanvasView>) -> Div {
+    for style in ArrowStyle::ALL {
+        let (label, icon) = match style {
+            ArrowStyle::Straight => ("Straight arrow", "icons/arrow.svg"),
+            ArrowStyle::Elbow => ("Elbow arrow: right-angle turns", "icons/arrow-elbow.svg"),
+            ArrowStyle::Curved => ("Curved arrow", "icons/arrow-curved.svg"),
+        };
+        bar = bar.child(
+            segment(label, icon, current == Some(style))
+                .on_mouse_down(MouseButton::Left, on_press(cx, move |this, _, _| this.editor_mut().set_arrow_style(style))),
+        );
+    }
+    bar
+}
+
+fn append_counter_formats(mut bar: Div, current: Option<CounterFormat>, cx: &mut Context<CanvasView>) -> Div {
+    for format in CounterFormat::ALL {
+        let (glyph, label) = match format {
+            CounterFormat::Decimal => ("1", "Numbers: 1, 2, 3 …"),
+            CounterFormat::UpperAlpha => ("A", "Letters: A, B, C …"),
+            CounterFormat::Roman => ("I", "Roman numerals: I, II, III …"),
+            CounterFormat::LowerAlpha => ("a", "Lowercase letters: a, b, c …"),
+        };
+        let active = current == Some(format);
+        bar = bar.child(
+            style_button(active)
+                .id(label)
+                .tooltip(tooltip(label))
+                .cursor_pointer()
+                .when(!active, |d| d.hover(|s| s.bg(rgba(0x0000_000F))))
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if active { hsla(THEME_BLUE) } else { rgb(theme::INK).into() })
+                .child(glyph)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    on_press(cx, move |this, _, _| this.editor_mut().set_counter_format(format)),
+                ),
+        );
+    }
+    bar
+}
+
+fn append_redact_effects(mut bar: Div, current: Option<RedactEffect>, cx: &mut Context<CanvasView>) -> Div {
+    for effect in RedactEffect::ALL {
+        let (label, icon) = match effect {
+            RedactEffect::Mosaic => ("Mosaic", "icons/mosaic.svg"),
+            RedactEffect::Blur => ("Blur", "icons/blur.svg"),
+            RedactEffect::Gray => ("Gray block", "icons/gray.svg"),
+        };
+        bar = bar.child(
+            segment(label, icon, current == Some(effect)).on_mouse_down(
+                MouseButton::Left,
+                on_press(cx, move |this, _, _| this.editor_mut().set_redaction(|r| r.effect = effect)),
+            ),
+        );
+    }
+    bar
+}
+
+fn append_spotlight_controls(bar: Div, opacity: f32, cx: &mut Context<CanvasView>) -> Div {
+    bar.child(
+        div()
+            .flex_none()
+            .w(px(30.0))
+            .h(px(STYLE_BUTTON))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::INK))
+            .child("Dim"),
+    )
+    .child(slider_track(
+        Tool::Spotlight,
+        "Dim darkness",
+        spotlight_opacity_to_slider(opacity),
+        true,
+        cx,
+    ))
+    .child(
+        div()
+            .flex_none()
+            .w(px(34.0))
+            .h(px(STYLE_BUTTON))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.0))
+            .text_color(rgb(theme::MUTED))
+            .child(format!("{}%", (opacity * 100.0).round() as u32)),
+    )
 }
 
 /// What a style bar shows beyond sizes and colors.
@@ -889,84 +1373,15 @@ pub fn style_bar(
 ) -> AnyElement {
     let (size, color) = (style.size, style.color);
     let base = make_draggable(floating_panel(style_bar_size_ex(tool, layer_ops.is_some()), x, y), draggable, cx);
-    let mut bar = size_dots(base, size, true, cx);
+    let mut bar = size_dots(base, Some(size), true, cx);
     if tool.uses_color() {
-        bar = bar.child(separator());
-        for c in PALETTE {
-            let active = c == color;
-            bar = bar.child(
-                style_button(false)
-                    .cursor_pointer()
-                    .when(active, |d| d.border_2().border_color(hsla(THEME_BLUE)))
-                    .child(div().size(px(16.0)).rounded(px(3.0)).bg(hsla(c)).border_1().border_color(rgba(0x0000_0033)))
-                    .on_mouse_down(MouseButton::Left, on_press(cx, move |this, _, _| this.editor_mut().set_color(c))),
-            );
-        }
+        bar = append_color_swatches(bar.child(separator()), Some(color), cx);
     }
-    if let Extra::TextStyle(style, open) = extra {
-        bar = bar.child(separator()).child(
-            div()
-                .id("text-style")
-                .tooltip(tooltip("Text style"))
-                .flex_none()
-                .w(px(TEXT_STYLE))
-                .h(px(STYLE_BUTTON))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .rounded(px(4.))
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::INK))
-                .cursor_pointer()
-                .when(open, |d| d.bg(rgba(0x1677_FF1F)).text_color(hsla(THEME_BLUE)))
-                .when(!open, |d| d.hover(|s| s.bg(rgba(0x0000_000F))))
-                .child(style.label())
-                .child(div().text_size(px(9.)).child(if open { "▲" } else { "▼" }))
-                .on_mouse_down(MouseButton::Left, on_press(cx, |this, _, _| this.toggle_text_styles())),
-        );
-    }
-    if let Extra::ArrowStyle(current) = extra {
-        bar = bar.child(separator());
-        for style in ArrowStyle::ALL {
-            let (label, icon) = match style {
-                ArrowStyle::Straight => ("Straight arrow", "icons/arrow.svg"),
-                ArrowStyle::Elbow => ("Elbow arrow: right-angle turns", "icons/arrow-elbow.svg"),
-                ArrowStyle::Curved => ("Curved arrow", "icons/arrow-curved.svg"),
-            };
-            bar = bar.child(
-                segment(label, icon, style == current)
-                    .on_mouse_down(MouseButton::Left, on_press(cx, move |this, _, _| this.editor_mut().set_arrow_style(style))),
-            );
-        }
-    }
-    if let Extra::Numbering(current) = extra {
-        bar = bar.child(separator());
-        for format in CounterFormat::ALL {
-            let (glyph, label) = match format {
-                CounterFormat::Decimal => ("1", "Numbers: 1, 2, 3 …"),
-                CounterFormat::UpperAlpha => ("A", "Letters: A, B, C …"),
-                CounterFormat::Roman => ("I", "Roman numerals: I, II, III …"),
-                CounterFormat::LowerAlpha => ("a", "Lowercase letters: a, b, c …"),
-            };
-            let active = format == current;
-            bar = bar.child(
-                style_button(active)
-                    .id(label)
-                    .tooltip(tooltip(label))
-                    .cursor_pointer()
-                    .when(!active, |d| d.hover(|s| s.bg(rgba(0x0000_000F))))
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if active { hsla(THEME_BLUE) } else { rgb(theme::INK).into() })
-                    .child(glyph)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        on_press(cx, move |this, _, _| this.editor_mut().set_counter_format(format)),
-                    ),
-            );
-        }
+    match extra {
+        Extra::None => {}
+        Extra::TextStyle(style, open) => bar = append_text_style_picker(bar.child(separator()), Some(style), open, cx),
+        Extra::ArrowStyle(current) => bar = append_arrow_styles(bar.child(separator()), Some(current), cx),
+        Extra::Numbering(current) => bar = append_counter_formats(bar.child(separator()), Some(current), cx),
     }
     if let Some(ops) = layer_ops {
         bar = append_layer_ops(bar, ops, true, cx);
@@ -988,7 +1403,7 @@ pub fn text_style_menu_size(count: usize) -> (f32, f32) {
 
 pub fn text_style_menu(
     previews: &[TextPreview],
-    current: TextStyle,
+    current: Option<TextStyle>,
     light_sample: bool,
     x: f32,
     y: f32,
@@ -1007,7 +1422,7 @@ pub fn text_style_menu(
         .rounded(px(8.))
         .occlude();
     for (style, image, (iw, ih)) in previews.iter().cloned() {
-        let active = style == current;
+        let active = current == Some(style);
         menu = menu.child(
             div()
                 .id(style.label())
@@ -1281,22 +1696,9 @@ pub fn redact_bar(
                 .on_mouse_down(MouseButton::Left, on_press(cx, move |this, _, _| this.editor_mut().set_redaction(|r| r.area = area))),
         );
     }
-    bar = bar.child(separator());
-    for effect in RedactEffect::ALL {
-        let (label, icon) = match effect {
-            RedactEffect::Mosaic => ("Mosaic", "icons/mosaic.svg"),
-            RedactEffect::Blur => ("Blur", "icons/blur.svg"),
-            RedactEffect::Gray => ("Gray block", "icons/gray.svg"),
-        };
-        bar = bar.child(
-            segment(label, icon, redaction.effect == effect).on_mouse_down(
-                MouseButton::Left,
-                on_press(cx, move |this, _, _| this.editor_mut().set_redaction(|r| r.effect = effect)),
-            ),
-        );
-    }
+    bar = append_redact_effects(bar.child(separator()), Some(redaction.effect), cx);
     bar = bar.child(separator()).child(slider(redaction, cx)).child(separator());
-    bar = size_dots(bar, size, redaction.area == RedactArea::Brush, cx);
+    bar = size_dots(bar, Some(size), redaction.area == RedactArea::Brush, cx);
     {
         let running = auto == Auto::Running;
         let color: Hsla = if running { rgb(0x999999).into() } else { hsla(THEME_BLUE) };
@@ -1348,39 +1750,7 @@ pub fn spotlight_bar(
         draggable,
         cx,
     );
-    bar = bar
-        .child(
-            div()
-                .flex_none()
-                .w(px(30.0))
-                .h(px(STYLE_BUTTON))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::INK))
-                .child("Dim"),
-        )
-        .child(slider_track(
-            Tool::Spotlight,
-            "Dim darkness",
-            spotlight_opacity_to_slider(opacity),
-            true,
-            cx,
-        ))
-        .child(
-            div()
-                .flex_none()
-                .w(px(34.0))
-                .h(px(STYLE_BUTTON))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.0))
-                .text_color(rgb(theme::MUTED))
-                .child(format!("{}%", (opacity * 100.0).round() as u32)),
-        );
+    bar = append_spotlight_controls(bar, opacity, cx);
     if let Some(ops) = layer_ops {
         bar = append_layer_ops(bar, ops, true, cx);
     }
@@ -1505,7 +1875,30 @@ mod tests {
             check(style_slots_ex(tool, true), STYLE_BUTTON);
         }
         check(image_bar_slots(), STYLE_BUTTON);
-        check(selection_bar_slots(), STYLE_BUTTON);
+        for ms in [
+            MultiStyle::empty(),
+            MultiStyle { size: Some(None), color: Some(None), ..MultiStyle::empty() },
+            MultiStyle { size: Some(None), color: Some(None), text_style: Some(None), ..MultiStyle::empty() },
+            MultiStyle { size: Some(None), color: Some(None), arrow_style: Some(None), ..MultiStyle::empty() },
+            MultiStyle {
+                size: Some(None),
+                color: Some(None),
+                counter_format: Some(CounterFormat::Decimal),
+                ..MultiStyle::empty()
+            },
+            MultiStyle { size: Some(None), redact: Some((None, 0.5, true)), ..MultiStyle::empty() },
+            MultiStyle { spotlight_opacity: Some(0.65), ..MultiStyle::empty() },
+        ] {
+            for max_w in [716.0, 1200.0] {
+                let (w, h) = selection_bar_size(ms, max_w);
+                assert!(w <= max_w, "{ms:?} exceeded {max_w}: {w}");
+                let items = selection_bar_items(ms, bluesnap_core::Rect::new(10.0, 20.0, w, h));
+                for (_, (x, y, iw, ih)) in &items {
+                    assert!(*x >= 10.0 + PAD && *y >= 20.0 + PAD);
+                    assert!(x + iw <= 10.0 + w - PAD + 0.01 && y + ih <= 20.0 + h - PAD + 0.01);
+                }
+            }
+        }
         check(toolbar_slots(CAPTURE_TOOLBAR, 0.0), BUTTON);
         check(toolbar_slots(EDITOR_TOOLBAR, 0.0), BUTTON);
         check(toolbar_slots(SCROLLING_BAR, 200.0), BUTTON);

@@ -192,12 +192,13 @@ pub struct CanvasView {
     auto: Option<Task<()>>,
     loupe: crate::loupe::Loupe,
     text_menu: bool,
+    align_menu: bool,
     bg_menu: Option<Point<f32>>,
     bg_hex_input: Entity<InputState>,
     _bg_hex_sub: Subscription,
     refocus_canvas: bool,
     text_previews: Option<(bluesnap_core::Color, f32, Vec<toolbar::TextPreview>)>,
-    slider: Option<(bluesnap_core::Tool, f32)>,
+    slider: Option<(bluesnap_core::Tool, f32, f32)>,
     bg_slider: Option<(BgSlider, f32)>,
     /// User-dragged floating toolbar position (top-left, logical window px) in Capture mode.
     toolbar_pos: Option<bluesnap_core::Point>,
@@ -311,6 +312,7 @@ impl CanvasView {
             auto: None,
             loupe: Default::default(),
             text_menu: false,
+            align_menu: false,
             bg_menu: None,
             bg_hex_input,
             _bg_hex_sub,
@@ -388,6 +390,7 @@ impl CanvasView {
         self.editor.replace_composition(comp);
         self.bg_menu = None;
         self.text_menu = false;
+        self.align_menu = false;
         if let Surface::Editor { images, backdrop, pan, zoom_override, .. } = &mut self.surface {
             images.clear(window);
             backdrop.drop_image(window);
@@ -432,11 +435,12 @@ impl CanvasView {
     fn editor_top_bar(&self, width: f32) -> f32 {
         let (tw, th) = toolbar::panel_size(toolbar::EDITOR_TOOLBAR, 0.0);
         let single = DOC_INSET + th + DOC_INSET / 2.0;
-        let Some((sw, sh)) = self.style_panel_size() else {
+        let max_w = (width - 2.0 * DOC_INSET).max(200.0);
+        let Some((sw, sh)) = self.style_panel_size(max_w) else {
             return single;
         };
         let beside = DOC_INSET + tw + PANEL_GAP;
-        if beside + sw + DOC_INSET <= width {
+        if beside + sw + DOC_INSET <= width && sh <= th {
             single
         } else {
             DOC_INSET + th + PANEL_GAP + sh + 2.0
@@ -695,6 +699,7 @@ impl CanvasView {
         }
         self.bg_menu = None;
         self.text_menu = false;
+        self.align_menu = false;
         match action {
             Action::AddImage => {
                 if let Some(target) = window.window_handle().downcast::<CanvasView>() {
@@ -896,6 +901,7 @@ impl CanvasView {
         self.editor.activate_pointer();
         self.editor.clear_tool_or_selection();
         self.text_menu = false;
+        self.align_menu = false;
         self.reset_toolbar_position();
         self.recording.get_or_insert_with(crate::recording::Setup::new).dismiss();
         self.editor.select_full_screen();
@@ -1227,15 +1233,28 @@ impl CanvasView {
                 items.extend(style.into_iter().map(|(name, r)| (format!("style:{name}"), r)));
                 if self.text_menu {
                     let prefer_above = self.is_capture() && at.y < toolbar_at.y;
-                    let (x, y, w) = self.text_menu_origin(at, prefer_above, window);
+                    let (button_x, _) = toolbar::text_style_button(at.x);
+                    let (x, y, w) = self.text_menu_origin(button_x, at.y, at.h, prefer_above, window);
                     for (i, style) in bluesnap_core::TextStyle::ALL.into_iter().enumerate() {
                         let row = toolbar::text_style_menu_row(i);
                         items.push((format!("menu:{style:?}"), (x + row.0, y + row.1, w - 2.0 * row.0, row.3)));
                     }
                 }
-            } else if !self.is_capture() && self.editor.selection_count() >= 2 {
-                let bar = toolbar::row_items(&toolbar::selection_bar_slots(), 24.0, (at.x, at.y));
+            } else if !self.is_capture() && let Some(ms) = self.editor.multi_style() {
+                let bar = toolbar::selection_bar_items(ms, at);
                 items.extend(bar.into_iter().map(|(name, r)| (format!("style:{name}"), r)));
+                items.push(("selection-bar".into(), (at.x, at.y, at.w, at.h)));
+                if self.align_menu && let Some((bx, by, _, bh)) = toolbar::selection_align_button(ms, at) {
+                    let origin = self.align_menu_origin(bx, by, bh + toolbar::PAD + 1.0, window);
+                    items.extend(toolbar::align_menu_items(origin));
+                }
+                if self.text_menu && let Some((bx, by, _, bh)) = toolbar::selection_text_style_button(ms, at) {
+                    let (x, y, w) = self.text_menu_origin(bx, by, bh + toolbar::PAD + 1.0, false, window);
+                    for (i, style) in bluesnap_core::TextStyle::ALL.into_iter().enumerate() {
+                        let row = toolbar::text_style_menu_row(i);
+                        items.push((format!("menu:{style:?}"), (x + row.0, y + row.1, w - 2.0 * row.0, row.3)));
+                    }
+                }
             } else if self.editor.selected_is_image() {
                 let bar = toolbar::row_items(&toolbar::image_bar_slots(), 24.0, (at.x, at.y));
                 items.extend(bar.into_iter().map(|(name, r)| (format!("style:{name}"), r)));
@@ -1271,17 +1290,62 @@ impl CanvasView {
         if let Some(sb) = self.sidebar_bounds(window) {
             items.push(("bg-sidebar".into(), sb));
         }
+        for (i, g) in self.editor.snap_guides().iter().enumerate() {
+            let (p0, p1) = match g.axis {
+                bluesnap_core::GuideAxis::Vertical => (
+                    self.viewport.point_to_window(bluesnap_core::Point::new(g.position, g.span_start)),
+                    self.viewport.point_to_window(bluesnap_core::Point::new(g.position, g.span_end)),
+                ),
+                bluesnap_core::GuideAxis::Horizontal => (
+                    self.viewport.point_to_window(bluesnap_core::Point::new(g.span_start, g.position)),
+                    self.viewport.point_to_window(bluesnap_core::Point::new(g.span_end, g.position)),
+                ),
+            };
+            items.push((
+                format!("snap-guide:{i}"),
+                (
+                    f32::from(p0.x),
+                    f32::from(p0.y),
+                    (f32::from(p1.x) - f32::from(p0.x)).max(1.0),
+                    (f32::from(p1.y) - f32::from(p0.y)).max(1.0),
+                ),
+            ));
+        }
         let name = if self.is_capture() { "capture" } else { "editor" };
         crate::demo::report(name, window.scale_factor(), items);
     }
 
     pub fn toggle_text_styles(&mut self) {
+        self.align_menu = false;
         self.text_menu = !self.text_menu;
     }
 
     pub fn choose_text_style(&mut self, style: bluesnap_core::TextStyle) {
         self.editor.set_text_style(style);
         self.text_menu = false;
+    }
+
+    pub fn toggle_align_menu(&mut self) {
+        self.text_menu = false;
+        self.align_menu = !self.align_menu;
+    }
+
+    pub fn apply_align(&mut self, align: bluesnap_core::Align) {
+        self.editor.align_selected(align);
+        self.align_menu = false;
+    }
+
+    pub fn apply_distribute(&mut self, axis: bluesnap_core::Distribute) {
+        self.editor.distribute_selected(axis);
+        self.align_menu = false;
+    }
+
+    fn align_menu_origin(&self, button_x: f32, anchor_y: f32, anchor_h: f32, window: &Window) -> (f32, f32) {
+        let (w, h) = toolbar::align_menu_size();
+        let win = window.viewport_size();
+        let x = button_x.min(f32::from(win.width) - w - 8.0).max(8.0);
+        let y = menu_y(anchor_y, anchor_h, h, f32::from(win.height), false);
+        (x, y)
     }
 
     fn open_bg_menu(&mut self, anchor: Point<f32>, cx: &mut Context<Self>) {
@@ -1388,9 +1452,11 @@ impl CanvasView {
 
     fn text_menu(
         &mut self,
-        current: bluesnap_core::TextStyle,
+        current: Option<bluesnap_core::TextStyle>,
         color: bluesnap_core::Color,
-        bar: PxRect,
+        button_x: f32,
+        anchor_y: f32,
+        anchor_h: f32,
         prefer_above: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1413,30 +1479,37 @@ impl CanvasView {
             }
         }
         let previews = self.text_previews.as_ref().expect("just made").2.clone();
-        let (x, y, _) = self.text_menu_origin(bar, prefer_above, window);
+        let (x, y, _) = self.text_menu_origin(button_x, anchor_y, anchor_h, prefer_above, window);
         toolbar::text_style_menu(&previews, current, color.is_light(), x, y, cx)
     }
 
-    fn text_menu_origin(&self, bar: PxRect, prefer_above: bool, window: &Window) -> (f32, f32, f32) {
+    fn text_menu_origin(&self, button_x: f32, anchor_y: f32, anchor_h: f32, prefer_above: bool, window: &Window) -> (f32, f32, f32) {
         let (w, h) = toolbar::text_style_menu_size(bluesnap_core::TextStyle::ALL.len());
-        let (button_x, _) = toolbar::text_style_button(bar.x);
         let win = window.viewport_size();
         let win_h = f32::from(win.height);
         let x = button_x.min(f32::from(win.width) - w - 8.0).max(8.0);
-        let y = menu_y(bar.y, bar.h, h, win_h, prefer_above);
+        let y = menu_y(anchor_y, anchor_h, h, win_h, prefer_above);
         (x, y, w)
     }
 
     pub fn press_slider(&mut self, tool: bluesnap_core::Tool, x: Pixels, window: &Window) {
         let Some(bar) = self.panel_layout(window).style_bar else { return };
+        let (lo, hi) = if !self.is_capture()
+            && let Some(ms) = self.editor.multi_style()
+        {
+            let Some(ends) = toolbar::selection_slider_ends(ms, bar) else { return };
+            ends
+        } else {
+            toolbar::slider_ends_for(tool, bar.x)
+        };
         self.editor.begin_continuous_edit();
-        self.slider = Some((tool, bar.x));
+        self.slider = Some((tool, lo, hi));
         self.drag_slider(x);
     }
 
     fn drag_slider(&mut self, x: Pixels) {
-        if let Some((tool, bar_x)) = self.slider {
-            let t = toolbar::slider_value_for(tool, bar_x, f32::from(x));
+        if let Some((tool, lo, hi)) = self.slider {
+            let t = toolbar::slider_value_in_range(lo, hi, f32::from(x));
             match tool {
                 bluesnap_core::Tool::Redact => self.editor.set_redaction(|r| r.strength = t),
                 bluesnap_core::Tool::Spotlight => {
@@ -1632,7 +1705,7 @@ impl CanvasView {
         if self.recording.as_mut().is_some_and(crate::recording::Setup::dismiss) {
             return cx.notify();
         }
-        if std::mem::take(&mut self.text_menu) {
+        if std::mem::take(&mut self.text_menu) || std::mem::take(&mut self.align_menu) {
             return cx.notify();
         }
         if ev.button == MouseButton::Left && self.bg_menu.is_some() {
@@ -1697,7 +1770,7 @@ impl CanvasView {
             return cx.notify();
         }
         let before = (self.editor.revision(), self.editor.cursor(), self.editor.brush_ring(), self.canvas_hovered);
-        self.editor.pointer_move(self.viewport.to_image(ev.position), ev.modifiers.shift);
+        self.editor.pointer_move_with(self.viewport.to_image(ev.position), ev.modifiers.shift, ev.modifiers.alt);
         self.canvas_hovered = canvas_hovered;
         if (self.editor.revision(), self.editor.cursor(), self.editor.brush_ring(), self.canvas_hovered) != before {
             cx.notify();
@@ -1725,7 +1798,9 @@ impl CanvasView {
     }
 
     fn scroll_wheel(&mut self, ev: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
-        let closed_menu = self.bg_menu.take().is_some() || std::mem::take(&mut self.text_menu);
+        let closed_menu = self.bg_menu.take().is_some()
+            || std::mem::take(&mut self.text_menu)
+            || std::mem::take(&mut self.align_menu);
         let delta = ev.delta.pixel_delta(window.line_height());
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
         let cmd = ev.modifiers.secondary(cx);
@@ -1888,7 +1963,10 @@ impl CanvasView {
         let key = ks.key.to_ascii_lowercase();
         match key.as_str() {
             "r" if !editing && !cmd && !alt && self.is_capture() => return self.show_recorder(cx),
-            "escape" if self.text_menu => self.text_menu = false,
+            "escape" if self.text_menu || self.align_menu => {
+                self.text_menu = false;
+                self.align_menu = false;
+            }
             "escape" if self.bg_menu.is_some() => self.bg_menu = None,
             "i" if !editing && self.loupe_target(window).is_some() => self.copy_color(window, cx),
             "escape" if editing => self.editor.finish_text(),
@@ -1934,6 +2012,27 @@ impl CanvasView {
                 (false, true) => TextKey::SelectDown,
                 (false, false) => TextKey::Down,
             }),
+            dir @ ("left" | "right" | "up" | "down")
+                if !editing && !cmd && !alt && !self.is_capture() && self.editor.selection_count() >= 1 =>
+            {
+                let step = if shift { 10.0 } else { 1.0 } * self.editor.scale();
+                let delta = match dir {
+                    "left" => bluesnap_core::Point::new(-step, 0.0),
+                    "right" => bluesnap_core::Point::new(step, 0.0),
+                    "up" => bluesnap_core::Point::new(0.0, -step),
+                    _ => bluesnap_core::Point::new(0.0, step),
+                };
+                if self.editor.nudge_selected(delta) {
+                    let shift = self.editor.take_canvas_origin_shift();
+                    if shift != bluesnap_core::Point::default()
+                        && let Surface::Editor { pan, .. } = &mut self.surface
+                    {
+                        let zoom = self.viewport.zoom;
+                        pan.x -= shift.x * zoom;
+                        pan.y -= shift.y * zoom;
+                    }
+                }
+            }
             "home" if editing => self.editor.text_key(match (doc_mod, shift) {
                 (true, true) => TextKey::SelectDocStart,
                 (true, false) => TextKey::DocStart,
@@ -2042,12 +2141,14 @@ impl CanvasView {
         }
     }
 
-    fn style_panel_size(&self) -> Option<(f32, f32)> {
+    fn style_panel_size(&self, max_width: f32) -> Option<(f32, f32)> {
         let layer_ops = self.layer_ops();
         if let Some((tool, _)) = self.editor.current_style() {
             Some(toolbar::style_bar_size_ex(tool, layer_ops.is_some()))
-        } else if !self.is_capture() && self.editor.selection_count() >= 2 {
-            Some(toolbar::selection_bar_size())
+        } else if !self.is_capture()
+            && let Some(ms) = self.editor.multi_style()
+        {
+            Some(toolbar::selection_bar_size(ms, max_width))
         } else if !self.is_capture() && self.editor.selected_is_image() && layer_ops.is_some() {
             Some(toolbar::image_bar_size())
         } else {
@@ -2059,7 +2160,8 @@ impl CanvasView {
         if let Some(toolbar) = self.recording_bar(window) {
             return PanelLayout { toolbar, style_bar: None };
         }
-        let style = self.style_panel_size();
+        let width = f32::from(window.viewport_size().width);
+        let style = self.style_panel_size((width - 2.0 * DOC_INSET).max(200.0));
         let groups = self.toolbar_groups();
         if self.is_capture() {
             let sel = self.editor.selection().unwrap_or_default();
@@ -2095,11 +2197,10 @@ impl CanvasView {
             panels
         } else {
             let (tw, th) = toolbar::panel_size(groups, 0.0);
-            let width = f32::from(window.viewport_size().width);
             let toolbar = PxRect::new(DOC_INSET, DOC_INSET, tw, th);
             let style = style.map(|(sw, sh)| {
                 let beside = DOC_INSET + tw + PANEL_GAP;
-                if beside + sw + DOC_INSET <= width {
+                if beside + sw + DOC_INSET <= width && sh <= th {
                     PxRect::new(beside, DOC_INSET + (th - sh) / 2.0, sw, sh)
                 } else {
                     PxRect::new(DOC_INSET, DOC_INSET + th + PANEL_GAP, sw, sh)
@@ -2183,6 +2284,36 @@ impl CanvasView {
                 .selected_frame()
                 .map(|(r, hs)| (v.to_window(r), hs.into_iter().map(|p| v.point_to_window(p)).collect())),
             multi_frames: e.multi_selection_frames().into_iter().map(|r| v.to_window(r)).collect(),
+            snap_guides: e
+                .snap_guides()
+                .iter()
+                .map(|g| {
+                    let (dark, light, end_caps): (Hsla, Hsla, bool) = match g.kind {
+                        bluesnap_core::GuideKind::CanvasCenter | bluesnap_core::GuideKind::CanvasMargin => {
+                            (rgba(0x1677_FFE0).into(), rgba(0xFFFF_FFE6).into(), false)
+                        }
+                        bluesnap_core::GuideKind::SiblingGap => {
+                            (rgba(0x1E29_3BE0).into(), rgba(0xFFFF_FFE6).into(), true)
+                        }
+                        bluesnap_core::GuideKind::SiblingEdge | bluesnap_core::GuideKind::SiblingCenter => {
+                            (rgba(0x1E29_3BE0).into(), rgba(0xFFFF_FFE6).into(), false)
+                        }
+                    };
+                    let (pos, start, end) = match g.axis {
+                        bluesnap_core::GuideAxis::Vertical => {
+                            let p0 = v.point_to_window(bluesnap_core::Point::new(g.position, g.span_start));
+                            let p1 = v.point_to_window(bluesnap_core::Point::new(g.position, g.span_end));
+                            (f32::from(p0.x).round(), f32::from(p0.y), f32::from(p1.y))
+                        }
+                        bluesnap_core::GuideAxis::Horizontal => {
+                            let p0 = v.point_to_window(bluesnap_core::Point::new(g.span_start, g.position));
+                            let p1 = v.point_to_window(bluesnap_core::Point::new(g.span_end, g.position));
+                            (f32::from(p0.y).round(), f32::from(p0.x), f32::from(p1.x))
+                        }
+                    };
+                    PaintedGuide { axis: g.axis, pos, start, end, dark, light, end_caps }
+                })
+                .collect(),
             marquee: e.marquee().map(|r| v.to_window(r)),
             text_frame: e
                 .text_frame()
@@ -2235,7 +2366,7 @@ impl Render for CanvasView {
             .on_key_down(cx.listener(Self::key_down))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
                 let before = this.editor.revision();
-                this.editor.constrain_changed(ev.modifiers.shift);
+                this.editor.modifiers_changed(ev.modifiers.shift, ev.modifiers.alt);
                 if this.editor.revision() != before {
                     cx.notify();
                 }
@@ -2300,6 +2431,41 @@ impl Render for CanvasView {
             root = root.child(overlay(OverlayLayer::Loupe, loupe));
         }
 
+        if !self.is_capture() {
+            let win_size = window.viewport_size();
+            let (win_w, win_h) = (f32::from(win_size.width), f32::from(win_size.height));
+            for g in self.editor.snap_guides() {
+                let Some(label) = g.label.clone() else { continue };
+                let mid = match g.axis {
+                    bluesnap_core::GuideAxis::Vertical => self.viewport.point_to_window(
+                        bluesnap_core::Point::new(g.position, (g.span_start + g.span_end) * 0.5),
+                    ),
+                    bluesnap_core::GuideAxis::Horizontal => self.viewport.point_to_window(
+                        bluesnap_core::Point::new((g.span_start + g.span_end) * 0.5, g.position),
+                    ),
+                };
+                let bx = (f32::from(mid.x) - 14.0).clamp(4.0, (win_w - 36.0).max(4.0));
+                let by = (f32::from(mid.y) - 8.0).clamp(self.top_bar + 4.0, (win_h - 20.0).max(4.0));
+                root = root.child(overlay(
+                    OverlayLayer::SizeBadge,
+                    div()
+                        .absolute()
+                        .left(px(bx))
+                        .top(px(by))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgba(0x1E29_3BE6))
+                        .border_1()
+                        .border_color(rgba(0xFFFF_FF40))
+                        .text_color(white())
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(label),
+                ));
+            }
+        }
+
         if crate::demo::enabled() {
             self.report_layout(window);
         }
@@ -2348,22 +2514,46 @@ impl Render for CanvasView {
                 ));
                 if let Some(current) = self.editor.current_text_style().filter(|_| self.text_menu) {
                     let prefer_above = self.is_capture() && at.y < toolbar_at.y;
-                    let menu = self.text_menu(current, style.color, at, prefer_above, window, cx);
+                    let (button_x, _) = toolbar::text_style_button(at.x);
+                    let menu = self.text_menu(Some(current), style.color, button_x, at.y, at.h, prefer_above, window, cx);
                     root = root.child(overlay(OverlayLayer::Menu, menu));
                 } else {
                     self.text_menu = false;
                 }
-            } else if let (false, Some(at)) = (self.is_capture(), style_at) && self.editor.selection_count() >= 2 {
-                self.text_menu = false;
+                self.align_menu = false;
+            } else if let (false, Some(at), Some(ms)) = (self.is_capture(), style_at, self.editor.multi_style()) {
                 root = root.child(overlay(
                     OverlayLayer::Toolbar,
-                    toolbar::selection_bar(self.editor.selection_count(), at.x, at.y, cx),
+                    toolbar::selection_bar(self.editor.selection_count(), ms, self.align_menu, self.text_menu, at, cx),
                 ));
+                if self.align_menu
+                    && let Some((bx, by, _, bh)) = toolbar::selection_align_button(ms, at)
+                {
+                    let (mx, my) = self.align_menu_origin(bx, by, bh + toolbar::PAD + 1.0, window);
+                    root = root.child(overlay(
+                        OverlayLayer::Menu,
+                        toolbar::align_menu(self.editor.selection_count(), mx, my, cx),
+                    ));
+                } else {
+                    self.align_menu = false;
+                }
+                if self.text_menu
+                    && let Some(current) = ms.text_style
+                    && let Some((bx, by, _, bh)) = toolbar::selection_text_style_button(ms, at)
+                {
+                    let color = self.editor.multi_text_preview_color().unwrap_or(bluesnap_core::PALETTE[0]);
+                    let menu = self.text_menu(current, color, bx, by, bh + toolbar::PAD + 1.0, false, window, cx);
+                    root = root.child(overlay(OverlayLayer::Menu, menu));
+                } else {
+                    self.text_menu = false;
+                }
             } else if let (true, Some(ops), Some(at)) = (self.editor.selected_is_image(), layer_ops, style_at) {
                 self.text_menu = false;
+                self.align_menu = false;
                 root = root.child(overlay(OverlayLayer::Toolbar, toolbar::image_bar(ops, at.x, at.y, cx)));
             } else {
                 self.text_menu = false;
+                self.align_menu = false;
             }
         }
 
@@ -2447,6 +2637,62 @@ enum SceneBand {
     Layer(Bounds<Pixels>, Arc<RenderImage>),
 }
 
+struct PaintedGuide {
+    axis: bluesnap_core::GuideAxis,
+    pos: f32,
+    start: f32,
+    end: f32,
+    dark: Hsla,
+    light: Hsla,
+    end_caps: bool,
+}
+
+/// Paints a 1px dual-tone dashed alignment guide (alternating dark and light
+/// dashes) so it reads as crisp dashed gray on light surfaces, automatically
+/// flips to crisp dashed white on dark surfaces, and never blends into solid
+/// red/colored user markups.
+fn paint_dashed_guide(g: &PaintedGuide, clip: Bounds<Pixels>, window: &mut Window) {
+    const DASH: f32 = 4.0;
+    let (min_c, max_c) = match g.axis {
+        bluesnap_core::GuideAxis::Vertical => (f32::from(clip.top()), f32::from(clip.bottom())),
+        bluesnap_core::GuideAxis::Horizontal => (f32::from(clip.left()), f32::from(clip.right())),
+    };
+    let s = g.start.min(g.end).max(min_c);
+    let e = g.start.max(g.end).min(max_c);
+    if e <= s {
+        return;
+    }
+    let mut t = s;
+    let mut idx = 0usize;
+    while t < e {
+        let len = (e - t).min(DASH);
+        let color = if idx.is_multiple_of(2) { g.dark } else { g.light };
+        let q = match g.axis {
+            bluesnap_core::GuideAxis::Vertical => Bounds::new(point(px(g.pos), px(t)), size(px(1.0), px(len))),
+            bluesnap_core::GuideAxis::Horizontal => Bounds::new(point(px(t), px(g.pos)), size(px(len), px(1.0))),
+        };
+        window.paint_quad(fill(q, color));
+        t += DASH;
+        idx += 1;
+    }
+    if g.end_caps {
+        for cap_pos in [s, (e - 1.0).max(s)] {
+            let (q_dark, q_light) = match g.axis {
+                bluesnap_core::GuideAxis::Vertical => (
+                    Bounds::new(point(px(g.pos - 2.0), px(cap_pos)), size(px(5.0), px(1.0))),
+                    Bounds::new(point(px(g.pos - 2.0), px(cap_pos + 1.0)), size(px(5.0), px(1.0))),
+                ),
+                bluesnap_core::GuideAxis::Horizontal => (
+                    Bounds::new(point(px(cap_pos), px(g.pos - 2.0)), size(px(1.0), px(5.0))),
+                    Bounds::new(point(px(cap_pos + 1.0), px(g.pos - 2.0)), size(px(1.0), px(5.0))),
+                ),
+            };
+            window.paint_quad(fill(q_light, g.light));
+            window.paint_quad(fill(q_dark, g.dark));
+        }
+    }
+}
+
 struct Scene {
     entity: Entity<CanvasView>,
     focus: FocusHandle,
@@ -2465,6 +2711,7 @@ struct Scene {
     selection_frame: Option<(Bounds<Pixels>, Vec<Point<Pixels>>)>,
     shape_frame: Option<(Bounds<Pixels>, Vec<Point<Pixels>>)>,
     multi_frames: Vec<Bounds<Pixels>>,
+    snap_guides: Vec<PaintedGuide>,
     marquee: Option<Bounds<Pixels>>,
     text_frame: Option<(Bounds<Pixels>, Vec<Point<Pixels>>)>,
     text_selection: Vec<Bounds<Pixels>>,
@@ -2601,6 +2848,9 @@ impl Scene {
         }
         if let Some(marquee) = self.marquee {
             window.paint_quad(quad(marquee, px(0.), rgba(0x1677_FF1F), px(1.5), blue, BorderStyle::Solid));
+        }
+        for guide in &self.snap_guides {
+            paint_dashed_guide(guide, bounds, window);
         }
         if let Some((frame, handles)) = &self.text_frame {
             window.paint_quad(quad(*frame, px(0.), transparent_black(), px(1.5), blue, BorderStyle::Dashed));

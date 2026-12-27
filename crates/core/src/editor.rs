@@ -13,15 +13,16 @@ use std::sync::Arc;
 use tiny_skia::Pixmap;
 
 use crate::composition::{
-    BackdropImage, BackgroundStyle, Composition, DEFAULT_BACKDROP_PADDING, DEFAULT_CARD_RADIUS, DEFAULT_CARD_SHADOW,
-    Element, ImageAsset, LayerOrder, MAX_BACKDROP_PADDING, MAX_CARD_RADIUS, PlacedImage, renumber_counters_in,
-    reorder_element,
+    Align, BackdropImage, BackgroundStyle, Composition, DEFAULT_BACKDROP_PADDING, DEFAULT_CARD_RADIUS,
+    DEFAULT_CARD_SHADOW, Distribute, Element, ImageAsset, LayerOrder, MAX_BACKDROP_PADDING, MAX_CARD_RADIUS,
+    PlacedImage, renumber_counters_in, reorder_element,
 };
 use crate::geom::{CursorKind, Handle, Point, Rect, resize_rect_with_handle};
 use crate::outline::{PickableWindow, WindowOutline};
 use crate::pixels::crop;
 use crate::render::{self, CanvasBackdrop, Document};
 use crate::shape::{EditHandle, Geometry, Metrics, RedactShape, Shape};
+use crate::snap::{SnapContext, SnapGuide, snap_move_rect, snap_resize_handle};
 use crate::style::{
     ArrowStyle, Color, CounterFormat, DEFAULT_SPOTLIGHT_OPACITY, RedactArea, RedactEffect, Redaction,
     SPOTLIGHT_OPACITY_RANGE, SizeLevel, Style, TextStyle, Tool,
@@ -30,6 +31,10 @@ use crate::text::{Fonts, TextLayout};
 
 /// Movement (in logical pixels) before a press turns into a drag.
 const DRAG_THRESHOLD: f32 = 3.0;
+/// Magnetic alignment snap pull radius in logical screen pixels (Editor mode).
+const SNAP_THRESHOLD: f32 = 6.0;
+/// Preferred uniform gap between adjacent elements in logical pixels (Editor mode).
+const SNAP_SIBLING_GAP: f32 = 8.0;
 /// Hit radius (in logical pixels) of resize handles.
 const HANDLE_HIT_RADIUS: f32 = 8.0;
 /// Pointer samples closer than this (in logical pixels) are dropped from strokes.
@@ -94,6 +99,55 @@ pub struct BrushRing {
     pub half_width: f32,
     pub half_height: f32,
     pub corner: f32,
+}
+
+/// Common style attributes shared by every element in a multi-selection.
+/// Each field is `Some` only when *all* selected elements support that
+/// attribute; the inner `Option<T>` is `Some(v)` when all share the same
+/// value, or `None` when values are mixed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MultiStyle {
+    pub size: Option<Option<SizeLevel>>,
+    pub color: Option<Option<Color>>,
+    pub text_style: Option<Option<TextStyle>>,
+    pub arrow_style: Option<Option<ArrowStyle>>,
+    pub counter_format: Option<CounterFormat>,
+    /// `(effect, strength, strength_enabled)` when every selected element is a redaction.
+    pub redact: Option<(Option<RedactEffect>, f32, bool)>,
+    pub spotlight_opacity: Option<f32>,
+}
+
+impl MultiStyle {
+    pub const fn empty() -> Self {
+        Self {
+            size: None,
+            color: None,
+            text_style: None,
+            arrow_style: None,
+            counter_format: None,
+            redact: None,
+            spotlight_opacity: None,
+        }
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.size.is_some()
+            || self.color.is_some()
+            || self.text_style.is_some()
+            || self.arrow_style.is_some()
+            || self.counter_format.is_some()
+            || self.redact.is_some()
+            || self.spotlight_opacity.is_some()
+    }
+}
+
+fn shape_uses_size(shape: &Shape) -> bool {
+    shape.tool().uses_size() && !matches!(shape.geometry, Geometry::Redact { area: RedactShape::Rect(_), .. })
+}
+
+fn uniform_value<T: Copy + PartialEq>(mut iter: impl Iterator<Item = T>) -> Option<T> {
+    let first = iter.next()?;
+    iter.all(|v| v == first).then_some(first)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,7 +346,9 @@ pub struct Editor {
     ui_scale: f32,
     pointer: Point,
     constrain: bool,
+    disable_snap: bool,
     drag: Option<Drag>,
+    snap_guides: Vec<SnapGuide>,
     elements: Vec<Element>,
     /// Snapshots taken before each undoable change (bounded by [`MAX_HISTORY`]).
     history: VecDeque<Snapshot>,
@@ -402,7 +458,9 @@ impl Editor {
             ui_scale: scale,
             pointer: Point::default(),
             constrain: false,
+            disable_snap: false,
             drag: None,
+            snap_guides: Vec::new(),
             elements,
             history: VecDeque::new(),
             redo_history: VecDeque::new(),
@@ -937,6 +995,25 @@ impl Editor {
         self.drag.is_some()
     }
 
+    /// Active magnetic alignment guides shown while moving or resizing elements in the Editor.
+    pub fn snap_guides(&self) -> &[SnapGuide] {
+        &self.snap_guides
+    }
+
+    fn snap_context(&self) -> SnapContext {
+        let padding = match &self.workspace {
+            Workspace::Canvas { background_style, .. } => background_style.padding * self.scale,
+            Workspace::Capture { .. } => 0.0,
+        };
+        SnapContext {
+            canvas: self.screen(),
+            padding,
+            threshold: SNAP_THRESHOLD * self.ui_scale,
+            sibling_gap: SNAP_SIBLING_GAP * self.scale,
+            label_scale: self.scale,
+        }
+    }
+
     /// Outer resize handle positions of the canvas in `SelectionMode::Canvas`.
     pub fn canvas_handles(&self) -> Vec<Point> {
         if self.selection_mode() != SelectionMode::Canvas {
@@ -1167,10 +1244,234 @@ impl Editor {
     }
 
     pub fn current_style(&self) -> Option<(Tool, Style)> {
+        if self.multi.len() >= 2 {
+            return None;
+        }
         if let Some(shape) = self.selected.and_then(|i| self.elements.get(i)).and_then(Element::as_shape) {
             return Some((shape.tool(), shape.style));
         }
         self.tool.map(|t| (t, self.styles[t.index()]))
+    }
+
+    /// Common style attributes shared by every element in the current
+    /// multi-selection (`selection_count() >= 2`).
+    pub fn multi_style(&self) -> Option<MultiStyle> {
+        if self.multi.len() < 2 || self.text.is_some() {
+            return None;
+        }
+        let mut shapes = Vec::with_capacity(self.multi.len());
+        for &i in &self.multi {
+            let Some(el) = self.elements.get(i) else { return None };
+            match el {
+                Element::Shape(s) => shapes.push(s),
+                Element::Image(_) => return Some(MultiStyle::empty()),
+            }
+        }
+        let size = shapes
+            .iter()
+            .all(|s| shape_uses_size(s))
+            .then(|| uniform_value(shapes.iter().map(|s| s.style.size)));
+        let color = shapes
+            .iter()
+            .all(|s| s.tool().uses_color())
+            .then(|| uniform_value(shapes.iter().map(|s| s.style.color)));
+        let text_style = shapes
+            .iter()
+            .all(|s| matches!(s.geometry, Geometry::Text { .. }))
+            .then(|| {
+                uniform_value(shapes.iter().filter_map(|s| match s.geometry {
+                    Geometry::Text { style, .. } => Some(style),
+                    _ => None,
+                }))
+            });
+        let arrow_style = shapes
+            .iter()
+            .all(|s| matches!(s.geometry, Geometry::Arrow { .. }))
+            .then(|| {
+                uniform_value(shapes.iter().filter_map(|s| match s.geometry {
+                    Geometry::Arrow { style, .. } => Some(style),
+                    _ => None,
+                }))
+            });
+        let counter_format = shapes
+            .iter()
+            .all(|s| matches!(s.geometry, Geometry::Counter { .. }))
+            .then(|| self.counter_format());
+        let redact = shapes
+            .iter()
+            .all(|s| matches!(s.geometry, Geometry::Redact { .. }))
+            .then(|| {
+                let mut effects = Vec::with_capacity(shapes.len());
+                let mut active_sum = 0.0f32;
+                let mut active_n = 0usize;
+                let mut all_sum = 0.0f32;
+                for s in &shapes {
+                    if let Geometry::Redact { effect, strength, .. } = s.geometry {
+                        effects.push(effect);
+                        all_sum += strength;
+                        if effect.has_strength() {
+                            active_sum += strength;
+                            active_n += 1;
+                        }
+                    }
+                }
+                let effect = uniform_value(effects.into_iter());
+                let enabled = active_n > 0;
+                let strength = if enabled { active_sum / active_n as f32 } else { all_sum / shapes.len() as f32 };
+                (effect, strength, enabled)
+            });
+        let spotlight_opacity = shapes
+            .iter()
+            .all(|s| matches!(s.geometry, Geometry::Spotlight { .. }))
+            .then(|| self.spotlight_opacity());
+        Some(MultiStyle { size, color, text_style, arrow_style, counter_format, redact, spotlight_opacity })
+    }
+
+    /// Representative text color for rendering the Text Style dropdown previews
+    /// when a multi-selection consists exclusively of text shapes.
+    pub fn multi_text_preview_color(&self) -> Option<Color> {
+        let ms = self.multi_style()?;
+        ms.text_style?;
+        if let Some(Some(color)) = ms.color {
+            return Some(color);
+        }
+        self.multi.first().and_then(|&i| self.elements.get(i)).and_then(Element::as_shape).map(|s| s.style.color)
+    }
+
+    /// Aligns all multi-selected elements along `align` within their combined
+    /// visual bounding box as a single undoable step.
+    pub fn align_selected(&mut self, align: Align) -> bool {
+        if self.drag.is_some() || self.text.is_some() || self.multi.len() < 2 {
+            return false;
+        }
+        let m = self.metrics();
+        let bounds: Vec<(usize, Rect)> = self
+            .multi
+            .iter()
+            .filter_map(|&i| self.elements.get(i).map(|e| (i, e.bounds(m))))
+            .collect();
+        if bounds.len() < 2 {
+            return false;
+        }
+        let union = bounds.iter().skip(1).fold(bounds[0].1, |acc, (_, r)| acc.union(r));
+        let deltas: Vec<(usize, Point)> = bounds
+            .iter()
+            .map(|&(i, b)| {
+                let d = match align {
+                    Align::Left => Point::new(union.x - b.x, 0.0),
+                    Align::CenterH => Point::new(union.center().x - b.center().x, 0.0),
+                    Align::Right => Point::new(union.right() - b.right(), 0.0),
+                    Align::Top => Point::new(0.0, union.y - b.y),
+                    Align::CenterV => Point::new(0.0, union.center().y - b.center().y),
+                    Align::Bottom => Point::new(0.0, union.bottom() - b.bottom()),
+                };
+                (i, d)
+            })
+            .collect();
+        if deltas.iter().all(|(_, d)| d.x.abs() < 1e-3 && d.y.abs() < 1e-3) {
+            return false;
+        }
+        self.begin_change();
+        for (i, d) in deltas {
+            if d.x.abs() >= 1e-3 || d.y.abs() >= 1e-3 {
+                self.elements[i] = self.elements[i].translated(d);
+            }
+        }
+        if self.selection_mode() == SelectionMode::Canvas {
+            self.apply_canvas_rect(self.auto_extended_canvas_rect_for(self.multi.iter().copied()));
+        }
+        self.invalidate_backdrop();
+        self.end_change();
+        self.touch_shapes();
+        true
+    }
+
+    /// Distributes 3+ multi-selected elements with equal gaps along `axis`
+    /// between the two outermost items, as a single undoable step.
+    pub fn distribute_selected(&mut self, axis: Distribute) -> bool {
+        if self.drag.is_some() || self.text.is_some() || self.multi.len() < 3 {
+            return false;
+        }
+        let m = self.metrics();
+        let mut items: Vec<(usize, Rect)> = self
+            .multi
+            .iter()
+            .filter_map(|&i| self.elements.get(i).map(|e| (i, e.bounds(m))))
+            .collect();
+        if items.len() < 3 {
+            return false;
+        }
+        match axis {
+            Distribute::Horizontal => items.sort_by(|(ia, a), (ib, b)| {
+                a.center().x.total_cmp(&b.center().x).then_with(|| a.x.total_cmp(&b.x)).then_with(|| ia.cmp(ib))
+            }),
+            Distribute::Vertical => items.sort_by(|(ia, a), (ib, b)| {
+                a.center().y.total_cmp(&b.center().y).then_with(|| a.y.total_cmp(&b.y)).then_with(|| ia.cmp(ib))
+            }),
+        }
+        let n = items.len();
+        let mut deltas: Vec<(usize, Point)> = Vec::with_capacity(n - 2);
+        match axis {
+            Distribute::Horizontal => {
+                let total_w: f32 = items.iter().map(|(_, b)| b.w).sum();
+                let span = items[n - 1].1.right() - items[0].1.x;
+                let gap = (span - total_w) / (n - 1) as f32;
+                let mut cursor = items[0].1.right() + gap;
+                for &(idx, b) in &items[1..n - 1] {
+                    deltas.push((idx, Point::new(cursor - b.x, 0.0)));
+                    cursor += b.w + gap;
+                }
+            }
+            Distribute::Vertical => {
+                let total_h: f32 = items.iter().map(|(_, b)| b.h).sum();
+                let span = items[n - 1].1.bottom() - items[0].1.y;
+                let gap = (span - total_h) / (n - 1) as f32;
+                let mut cursor = items[0].1.bottom() + gap;
+                for &(idx, b) in &items[1..n - 1] {
+                    deltas.push((idx, Point::new(0.0, cursor - b.y)));
+                    cursor += b.h + gap;
+                }
+            }
+        }
+        if deltas.iter().all(|(_, d)| d.x.abs() < 1e-3 && d.y.abs() < 1e-3) {
+            return false;
+        }
+        self.begin_change();
+        for (i, d) in deltas {
+            if d.x.abs() >= 1e-3 || d.y.abs() >= 1e-3 {
+                self.elements[i] = self.elements[i].translated(d);
+            }
+        }
+        if self.selection_mode() == SelectionMode::Canvas {
+            self.apply_canvas_rect(self.auto_extended_canvas_rect_for(self.multi.iter().copied()));
+        }
+        self.invalidate_backdrop();
+        self.end_change();
+        self.touch_shapes();
+        true
+    }
+
+    /// Moves all currently selected element(s) by `delta` canvas pixels as a
+    /// single undoable step (used for keyboard arrow nudging in the Editor).
+    pub fn nudge_selected(&mut self, delta: Point) -> bool {
+        if self.drag.is_some() || self.text.is_some() || (delta.x == 0.0 && delta.y == 0.0) {
+            return false;
+        }
+        let indices = self.selected_indices();
+        if indices.is_empty() {
+            return false;
+        }
+        self.begin_change();
+        for &i in &indices {
+            self.elements[i] = self.elements[i].translated(delta);
+        }
+        if self.selection_mode() == SelectionMode::Canvas {
+            self.apply_canvas_rect(self.auto_extended_canvas_rect_for(indices.iter().copied()));
+        }
+        self.invalidate_backdrop();
+        self.end_change();
+        self.touch_shapes();
+        true
     }
 
     pub fn current_redaction(&self) -> Option<Redaction> {
@@ -1198,6 +1499,73 @@ impl Editor {
             self.select_only(None);
             self.tool = Some(Tool::Redact);
             return self.touch();
+        }
+        if self.multi.len() >= 2 {
+            let targets: Vec<usize> = self
+                .multi
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    self.elements
+                        .get(i)
+                        .and_then(Element::as_shape)
+                        .is_some_and(|s| matches!(s.geometry, Geometry::Redact { .. }))
+                })
+                .collect();
+            if targets.is_empty() {
+                return self.touch();
+            }
+            let updates: Vec<(usize, RedactEffect, f32)> = targets
+                .into_iter()
+                .filter_map(|i| {
+                    let Shape { geometry: Geometry::Redact { area, effect, strength }, .. } =
+                        self.elements.get(i)?.as_shape()?
+                    else {
+                        return None;
+                    };
+                    let mut cur = Redaction {
+                        effect: *effect,
+                        area: match area {
+                            RedactShape::Brush(_) => RedactArea::Brush,
+                            RedactShape::Rect(_) => RedactArea::Rect,
+                        },
+                        strength: *strength,
+                    };
+                    f(&mut cur);
+                    (*effect != cur.effect || (*strength - cur.strength).abs() > 1e-5)
+                        .then_some((i, cur.effect, cur.strength))
+                })
+                .collect();
+            if updates.is_empty() {
+                return self.touch();
+            }
+            let record = match self.continuous {
+                Some(true) => false,
+                Some(false) => {
+                    self.continuous = Some(true);
+                    true
+                }
+                None => true,
+            };
+            if record {
+                self.begin_change();
+            }
+            let mut min_idx = usize::MAX;
+            for (idx, new_effect, new_strength) in updates {
+                if let Some(Shape { geometry: Geometry::Redact { effect, strength, .. }, .. }) =
+                    self.elements.get_mut(idx).and_then(Element::as_shape_mut)
+                {
+                    (*effect, *strength) = (new_effect, new_strength);
+                    min_idx = min_idx.min(idx);
+                }
+            }
+            if min_idx != usize::MAX {
+                self.invalidate_backdrop_from(min_idx);
+            }
+            if self.continuous.is_none() {
+                self.end_change();
+            }
+            return self.touch_shapes();
         }
         let Some(idx) = self.selected else { return self.touch() };
         let Some(Shape { geometry: Geometry::Redact { effect, strength, .. }, .. }) =
@@ -1318,6 +1686,33 @@ impl Editor {
 
     pub fn set_text_style(&mut self, new: TextStyle) {
         self.text_style = new;
+        if self.multi.len() >= 2 {
+            let targets: Vec<usize> = self
+                .multi
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    self.elements
+                        .get(i)
+                        .and_then(Element::as_shape)
+                        .is_some_and(|s| matches!(s.geometry, Geometry::Text { style, .. } if style != new))
+                })
+                .collect();
+            if targets.is_empty() {
+                return self.touch();
+            }
+            self.begin_change();
+            for &idx in &targets {
+                if let Some(Shape { geometry: Geometry::Text { style, .. }, .. }) =
+                    self.elements.get_mut(idx).and_then(Element::as_shape_mut)
+                {
+                    *style = new;
+                }
+            }
+            self.invalidate_backdrop_from(targets[0]);
+            self.end_change();
+            return self.touch_shapes();
+        }
         let Some(idx) = self.selected else { return self.touch() };
         if !self.elements.get(idx).and_then(Element::as_shape).is_some_and(|s| matches!(s.geometry, Geometry::Text { .. })) {
             return self.touch();
@@ -1350,6 +1745,33 @@ impl Editor {
 
     pub fn set_arrow_style(&mut self, new: ArrowStyle) {
         self.arrow_style = new;
+        if self.multi.len() >= 2 {
+            let targets: Vec<usize> = self
+                .multi
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    self.elements
+                        .get(i)
+                        .and_then(Element::as_shape)
+                        .is_some_and(|s| matches!(s.geometry, Geometry::Arrow { style, .. } if style != new))
+                })
+                .collect();
+            if targets.is_empty() {
+                return self.touch();
+            }
+            self.begin_change();
+            for &idx in &targets {
+                if let Some(Shape { geometry: Geometry::Arrow { style, .. }, .. }) =
+                    self.elements.get_mut(idx).and_then(Element::as_shape_mut)
+                {
+                    *style = new;
+                }
+            }
+            self.invalidate_backdrop_from(targets[0]);
+            self.end_change();
+            return self.touch_shapes();
+        }
         let Some(idx) = self.selected.filter(|&i| {
             self.elements.get(i).and_then(Element::as_shape).is_some_and(|s| matches!(s.geometry, Geometry::Arrow { .. }))
         }) else {
@@ -1508,7 +1930,9 @@ impl Editor {
         if let Some(h) = self.canvas_handle_at(p) {
             return h.cursor();
         }
-        if self.element_at(p, self.tool.is_none()).is_some() {
+        if self.element_at(p, self.tool.is_none()).is_some()
+            || (self.tool.is_none() && self.multi_shape_bounds_at(p).is_some())
+        {
             return CursorKind::Move;
         }
         let empty_text = self.text.is_some() && self.text_content().is_none_or(str::is_empty);
@@ -1519,6 +1943,22 @@ impl Editor {
             None if sel.contains(p) && self.selection_mode() == SelectionMode::Pick => CursorKind::Move,
             _ => CursorKind::Default,
         }
+    }
+
+    /// Topmost multi-selected shape whose visual bounds contain `p`, so
+    /// dragging the interior of a multi-selected hollow shape (like a Rect or
+    /// Ellipse) moves the group instead of grabbing the image underneath.
+    fn multi_shape_bounds_at(&self, p: Point) -> Option<usize> {
+        if self.multi.len() < 2 {
+            return None;
+        }
+        let m = self.metrics();
+        self.multi.iter().rev().copied().find(|&i| {
+            self.elements
+                .get(i)
+                .and_then(Element::as_shape)
+                .is_some_and(|s| s.bounds(m).contains(p))
+        })
     }
 
     fn element_at(&self, p: Point, allow_images: bool) -> Option<usize> {
@@ -1694,20 +2134,34 @@ impl Editor {
             return self.start_marquee(p, true, clicked);
         }
         if let Some(idx) = self.element_at(p, self.tool.is_none()) {
-            if self.tool.is_none() {
-                if toggle {
-                    self.toggle_selected(idx);
-                    self.touch();
-                    return;
+            if self.selection_mode() == SelectionMode::Canvas && toggle {
+                self.toggle_selected(idx);
+                if self.multi.len() >= 2 {
+                    self.tool = None;
                 }
+                self.touch();
+                return;
+            }
+            if self.tool.is_none() {
                 if self.multi.binary_search(&idx).is_ok() {
                     return self.start_group_move(p, Some(idx));
+                }
+                if matches!(self.elements.get(idx), Some(Element::Image(_)))
+                    && let Some(shape_idx) = self.multi_shape_bounds_at(p)
+                {
+                    return self.start_group_move(p, Some(shape_idx));
                 }
             }
             self.select_only(Some(idx));
             self.begin_change();
             self.drag = Some(Drag::ElementMove { idx, orig: self.elements[idx].clone(), start: p, moved: false });
             return;
+        }
+        if self.tool.is_none()
+            && !toggle
+            && let Some(shape_idx) = self.multi_shape_bounds_at(p)
+        {
+            return self.start_group_move(p, Some(shape_idx));
         }
         if self.tool.is_none() && self.selection_mode() == SelectionMode::Canvas {
             return self.start_marquee(p, false, None);
@@ -1773,10 +2227,20 @@ impl Editor {
     }
 
     pub fn pointer_move(&mut self, p: Point, constrain: bool) {
+        self.pointer_move_with(p, constrain, false);
+    }
+
+    /// Updates the pointer during hover or an active drag; `disable_snap` (`Alt`
+    /// held) temporarily disables magnetic alignment guides in the Editor.
+    pub fn pointer_move_with(&mut self, p: Point, constrain: bool, disable_snap: bool) {
         let prev = self.pointer;
         self.pointer = p;
         self.constrain = constrain;
+        self.disable_snap = disable_snap;
         if self.drag.is_none() {
+            if !self.snap_guides.is_empty() {
+                self.snap_guides.clear();
+            }
             if self.is_picking() {
                 let before = self.active_rect();
                 self.update_hover();
@@ -1791,6 +2255,7 @@ impl Editor {
         let scale = self.ui_scale;
         let content_scale = self.scale;
         let is_canvas = matches!(self.workspace, Workspace::Canvas { .. });
+        let snap_ctx = (is_canvas && !disable_snap).then(|| self.snap_context());
         let had_spotlights = self.has_spotlights();
         let mut created = None;
         let mut split_static = false;
@@ -1799,6 +2264,7 @@ impl Editor {
         let mut target_rect_changed = false;
         let mut marquee_moved = false;
         let mut group_moved = false;
+        let mut next_guides = Vec::new();
 
         let metrics = Metrics { scale: content_scale, fonts: &self.fonts };
         match self.drag.as_mut().expect("checked") {
@@ -1872,14 +2338,47 @@ impl Editor {
                 *moved |= start.distance(p) > DRAG_THRESHOLD * scale;
                 if *moved {
                     let elem_idx = *idx;
-                    let next = orig.translated(p - *start);
+                    let raw_delta = p - *start;
+                    let delta = if let Some(ref sctx) = snap_ctx {
+                        let siblings: Vec<Rect> = self
+                            .elements
+                            .iter()
+                            .enumerate()
+                            .filter(|&(j, _)| j != elem_idx)
+                            .map(|(_, el)| el.bounds(metrics))
+                            .collect();
+                        let proposed = orig.bounds(metrics).translate(raw_delta);
+                        let (adj, guides) = snap_move_rect(proposed, &siblings, sctx);
+                        next_guides = guides;
+                        raw_delta + adj
+                    } else {
+                        raw_delta
+                    };
+                    let next = orig.translated(delta);
                     split_static = !was_moved && next.as_shape().is_some_and(|s| s.tool() != Tool::Spotlight);
                     moved_element = Some((elem_idx, std::mem::replace(&mut self.elements[elem_idx], next)));
                 }
             }
             Drag::ElementHandle { idx, handle, orig, start } => {
                 let elem_idx = *idx;
-                let next = orig.with_handle_moved(*handle, p - *start, constrain, metrics);
+                let raw_delta = p - *start;
+                let delta = match (*handle, &snap_ctx) {
+                    (EditHandle::Bounds(h), Some(sctx)) if !constrain => {
+                        let siblings: Vec<Rect> = self
+                            .elements
+                            .iter()
+                            .enumerate()
+                            .filter(|&(j, _)| j != elem_idx)
+                            .map(|(_, el)| el.bounds(metrics))
+                            .collect();
+                        let (snapped_delta, guides) =
+                            snap_resize_handle(orig.bounds(metrics), h, raw_delta, &siblings, sctx);
+                        next_guides = guides;
+                        snapped_delta
+                    }
+                    _ => raw_delta,
+                };
+                let next = orig.with_handle_moved(*handle, delta, constrain, metrics);
                 moved_element = Some((elem_idx, std::mem::replace(&mut self.elements[elem_idx], next)));
             }
             Drag::TextSelect => {
@@ -1892,7 +2391,25 @@ impl Editor {
             Drag::GroupMove { origs, start, moved, .. } => {
                 *moved |= start.distance(p) > DRAG_THRESHOLD * scale;
                 if *moved {
-                    let delta = p - *start;
+                    let raw_delta = p - *start;
+                    let delta = if let Some(ref sctx) = snap_ctx && !origs.is_empty() {
+                        let group_union = origs
+                            .iter()
+                            .skip(1)
+                            .fold(origs[0].1.bounds(metrics), |acc, (_, el)| acc.union(&el.bounds(metrics)));
+                        let siblings: Vec<Rect> = self
+                            .elements
+                            .iter()
+                            .enumerate()
+                            .filter(|&(j, _)| origs.iter().all(|(i, _)| *i != j))
+                            .map(|(_, el)| el.bounds(metrics))
+                            .collect();
+                        let (adj, guides) = snap_move_rect(group_union.translate(raw_delta), &siblings, sctx);
+                        next_guides = guides;
+                        raw_delta + adj
+                    } else {
+                        raw_delta
+                    };
                     for (i, orig) in origs.iter() {
                         if let Some(el) = self.elements.get_mut(*i) {
                             *el = orig.translated(delta);
@@ -1902,6 +2419,8 @@ impl Editor {
                 }
             }
         }
+        let guides_changed = self.snap_guides != next_guides;
+        self.snap_guides = next_guides;
         if marquee_moved {
             self.update_marquee_selection();
             self.touch();
@@ -1951,24 +2470,40 @@ impl Editor {
             }
         } else if target_rect_changed && had_spotlights {
             self.touch_spotlight();
-        } else if prev != p {
+        } else if prev != p || guides_changed {
             self.touch();
         }
     }
 
     pub fn constrain_changed(&mut self, constrain: bool) {
+        self.modifiers_changed(constrain, self.disable_snap);
+    }
+
+    pub fn modifiers_changed(&mut self, constrain: bool, disable_snap: bool) {
+        let changed = self.constrain != constrain || self.disable_snap != disable_snap;
         self.constrain = constrain;
-        if matches!(
-            self.drag,
-            Some(Drag::Create { .. } | Drag::ElementHandle { .. } | Drag::CanvasResize { .. } | Drag::SelResize { .. })
-        ) {
-            self.pointer_move(self.pointer, constrain);
+        self.disable_snap = disable_snap;
+        if changed
+            && matches!(
+                self.drag,
+                Some(
+                    Drag::Create { .. }
+                        | Drag::ElementMove { .. }
+                        | Drag::GroupMove { .. }
+                        | Drag::ElementHandle { .. }
+                        | Drag::CanvasResize { .. }
+                        | Drag::SelResize { .. }
+                )
+            )
+        {
+            self.pointer_move_with(self.pointer, constrain, disable_snap);
             self.touch();
         }
     }
 
     pub fn pointer_up(&mut self, p: Point) {
         self.pointer = p;
+        self.snap_guides.clear();
         let Some(drag) = self.drag.take() else { return };
         match drag {
             Drag::Pick { start, moved } => {
@@ -2497,6 +3032,50 @@ impl Editor {
     }
 
     pub fn set_color(&mut self, color: Color) {
+        if self.multi.len() >= 2 {
+            let targets: Vec<usize> = self
+                .multi
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    self.elements
+                        .get(i)
+                        .and_then(Element::as_shape)
+                        .is_some_and(|s| s.tool().uses_color() && s.style.color != color)
+                })
+                .collect();
+            let has_non_highlighter = self.multi.iter().any(|&i| {
+                self.elements
+                    .get(i)
+                    .and_then(Element::as_shape)
+                    .is_some_and(|s| s.tool().uses_color() && s.tool() != Tool::Highlighter)
+            });
+            let has_highlighter = self.multi.iter().any(|&i| {
+                self.elements.get(i).and_then(Element::as_shape).is_some_and(|s| s.tool() == Tool::Highlighter)
+            });
+            if has_non_highlighter {
+                for t in Tool::ALL {
+                    if t.uses_color() && t != Tool::Highlighter {
+                        self.styles[t.index()].color = color;
+                    }
+                }
+            }
+            if has_highlighter {
+                self.styles[Tool::Highlighter.index()].color = color;
+            }
+            if targets.is_empty() {
+                return self.touch();
+            }
+            self.begin_change();
+            for &idx in &targets {
+                if let Some(shape) = self.elements.get_mut(idx).and_then(Element::as_shape_mut) {
+                    shape.style.color = color;
+                }
+            }
+            self.invalidate_backdrop_from(targets[0]);
+            self.end_change();
+            return self.touch_shapes();
+        }
         if let Some((tool, _)) = self.current_style()
             && tool.uses_color()
             && tool != Tool::Highlighter
@@ -2511,6 +3090,36 @@ impl Editor {
     }
 
     pub fn set_size(&mut self, size: SizeLevel) {
+        if self.multi.len() >= 2 {
+            let targets: Vec<usize> = self
+                .multi
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    self.elements
+                        .get(i)
+                        .and_then(Element::as_shape)
+                        .is_some_and(|s| shape_uses_size(s) && s.style.size != size)
+                })
+                .collect();
+            for t in Tool::ALL {
+                if t.uses_size() {
+                    self.styles[t.index()].size = size;
+                }
+            }
+            if targets.is_empty() {
+                return self.touch();
+            }
+            self.begin_change();
+            for &idx in &targets {
+                if let Some(shape) = self.elements.get_mut(idx).and_then(Element::as_shape_mut) {
+                    shape.style.size = size;
+                }
+            }
+            self.invalidate_backdrop_from(targets[0]);
+            self.end_change();
+            return self.touch_shapes();
+        }
         if let Some((tool, _)) = self.current_style()
             && tool.uses_size()
         {
@@ -2567,10 +3176,16 @@ impl Editor {
                 *backdrop.borrow_mut() = None;
             }
         }
+        let prev_multi = (self.multi.len() >= 2 && snap.elements.len() == self.elements.len())
+            .then(|| self.multi.clone());
         self.elements = snap.elements;
         self.content_revision += 1;
         self.invalidate_backdrop();
-        self.select_only(None);
+        if let Some(multi) = prev_multi {
+            self.select_many(multi);
+        } else {
+            self.select_only(None);
+        }
         self.touch_shapes();
     }
 
@@ -5127,10 +5742,12 @@ mod tests {
         e.pointer_up(Point::new(90.0, 40.0));
         assert_eq!(e.selected_indices(), vec![1, 3]);
 
-        // Dragging one selected element moves the entire selection together.
+        // Dragging one selected element moves the entire selection together (Alt disables magnetic snap).
         let r1_before = e.elements()[1].bounds(e.metrics());
         let c1_before = e.elements()[3].bounds(e.metrics());
-        drag(&mut e, (20.0, 40.0), (120.0, 90.0)); // delta = (+100, +50)
+        e.pointer_down(Point::new(20.0, 40.0));
+        e.pointer_move_with(Point::new(120.0, 90.0), false, true);
+        e.pointer_up(Point::new(120.0, 90.0)); // delta = (+100, +50)
         assert!((e.elements()[1].bounds(e.metrics()).x - (r1_before.x + 100.0)).abs() < 0.5);
         assert!((e.elements()[3].bounds(e.metrics()).y - (c1_before.y + 50.0)).abs() < 0.5);
         // Single undo reverts both moved elements; redo reapplies.
@@ -5260,5 +5877,239 @@ mod tests {
         assert_eq!(e.background_style().unwrap().padding, DEFAULT_BACKDROP_PADDING);
         assert_eq!(e.background_style().unwrap().corner_radius, DEFAULT_CARD_RADIUS);
         assert!(e.background_style().unwrap().image.is_none());
+    }
+
+    #[test]
+    fn multi_select_align_distribute_common_attributes_and_batch_edits() {
+        use crate::PALETTE;
+        let img = crate::pixels::pixmap_from_rgba(600, 400, vec![255; 600 * 400 * 4]).unwrap();
+        let mut e = Editor::from_composition(Composition::from_slice(img, 1.0, Vec::new()).unwrap(), Arc::new(Fonts::empty()));
+        // 3 rects of different sizes and positions (idxs 1, 2, 3).
+        e.toggle_tool(Tool::Rect);
+        e.set_color(PALETTE[0]); // red
+        e.set_size(SizeLevel::Small);
+        drag(&mut e, (20.0, 30.0), (60.0, 70.0)); // idx 1: 40x40, red, Small
+        drag(&mut e, (120.0, 80.0), (220.0, 140.0)); // idx 2: 100x60
+        e.set_color(PALETTE[3]); // idx 2 becomes blue, Small
+        drag(&mut e, (340.0, 200.0), (400.0, 240.0)); // idx 3: 60x40, blue
+        e.set_size(SizeLevel::Large); // idx 3 becomes blue, Large
+
+        // Shift+click directly on existing shapes while Rect tool is active enters multi-select cleanly.
+        e.pointer_down_with(Point::new(120.0, 100.0), true); // toggles idx 2 alongside currently selected idx 3
+        assert_eq!(e.selected_indices(), vec![2, 3]);
+        assert_eq!(e.tool(), None);
+        assert_eq!(e.current_style(), None);
+
+        // Add idx 1 via Shift+click (in Pointer mode).
+        e.pointer_down_with(Point::new(20.0, 50.0), true);
+        e.pointer_up(Point::new(20.0, 50.0));
+        assert_eq!(e.selected_indices(), vec![1, 2, 3]);
+
+        // Common attributes for 3 rects with mixed size & color: both present, values None (mixed).
+        let ms = e.multi_style().expect("multi_style");
+        assert_eq!(ms.size, Some(None));
+        assert_eq!(ms.color, Some(None));
+        assert_eq!(ms.text_style, None);
+        assert_eq!(ms.arrow_style, None);
+        assert_eq!(ms.counter_format, None);
+        assert_eq!(ms.redact, None);
+        assert_eq!(ms.spotlight_opacity, None);
+
+        // Batch set_color & set_size apply to ALL selected shapes in single undo steps.
+        let depth = e.undo_depth();
+        e.set_color(PALETTE[2]); // green
+        assert_eq!(e.undo_depth(), depth + 1);
+        assert_eq!(e.multi_style().unwrap().color, Some(Some(PALETTE[2])));
+        e.set_size(SizeLevel::Medium);
+        assert_eq!(e.undo_depth(), depth + 2);
+        assert_eq!(e.multi_style().unwrap().size, Some(Some(SizeLevel::Medium)));
+        assert!(e.undo()); // reverts size on all 3
+        assert_eq!(e.multi_style().unwrap().size, Some(None));
+        assert!(e.undo()); // reverts color on all 3
+        assert_eq!(e.multi_style().unwrap().color, Some(None));
+        assert!(e.redo() && e.redo());
+
+        // Distribute horizontally: equal gaps between outermost rects [1, 2, 3] while pinning 1 and 3.
+        let m = e.metrics();
+        let b1_before = e.elements()[1].bounds(m);
+        let b3_before = e.elements()[3].bounds(m);
+        assert!(e.distribute_selected(Distribute::Horizontal));
+        let m = e.metrics();
+        let (b1, b2, b3) = (e.elements()[1].bounds(m), e.elements()[2].bounds(m), e.elements()[3].bounds(m));
+        assert!((b1.x - b1_before.x).abs() < 0.01);
+        assert!((b3.right() - b3_before.right()).abs() < 0.01);
+        let gap12 = b2.x - b1.right();
+        let gap23 = b3.x - b2.right();
+        assert!((gap12 - gap23).abs() < 0.1, "unequal horizontal gaps: {gap12} vs {gap23}");
+        // Re-running distribute is a no-op (no extra undo step).
+        let d_after = e.undo_depth();
+        assert!(!e.distribute_selected(Distribute::Horizontal));
+        assert_eq!(e.undo_depth(), d_after);
+
+        // Distribute vertically: equal vertical gaps between [1, 2, 3].
+        assert!(e.distribute_selected(Distribute::Vertical));
+        let m = e.metrics();
+        let (b1, b2, b3) = (e.elements()[1].bounds(m), e.elements()[2].bounds(m), e.elements()[3].bounds(m));
+        assert!(((b2.y - b1.bottom()) - (b3.y - b2.bottom())).abs() < 0.1);
+
+        // Align top, center-v, bottom, left, center-h, right.
+        for align in [Align::Top, Align::CenterV, Align::Bottom, Align::Left, Align::CenterH, Align::Right] {
+            let _ = e.align_selected(align);
+            let m = e.metrics();
+            let bs: Vec<Rect> = [1, 2, 3].into_iter().map(|i| e.elements()[i].bounds(m)).collect();
+            match align {
+                Align::Top => assert!(bs.windows(2).all(|w| (w[0].y - w[1].y).abs() < 0.1)),
+                Align::CenterV => assert!(bs.windows(2).all(|w| (w[0].center().y - w[1].center().y).abs() < 0.1)),
+                Align::Bottom => assert!(bs.windows(2).all(|w| (w[0].bottom() - w[1].bottom()).abs() < 0.1)),
+                Align::Left => assert!(bs.windows(2).all(|w| (w[0].x - w[1].x).abs() < 0.1)),
+                Align::CenterH => assert!(bs.windows(2).all(|w| (w[0].center().x - w[1].center().x).abs() < 0.1)),
+                Align::Right => assert!(bs.windows(2).all(|w| (w[0].right() - w[1].right()).abs() < 0.1)),
+            }
+            // Idempotent second call returns false.
+            assert!(!e.align_selected(align));
+        }
+
+        // Dragging inside the hollow interior of a multi-selected rect moves the group, not the image below.
+        assert!(e.undo() && e.undo() && e.undo()); // spread rects apart again
+        let m = e.metrics();
+        let r2_center = e.elements()[2].bounds(m).center();
+        let img_before = e.elements()[0].as_image().unwrap().bounds;
+        let r1_before = e.elements()[1].bounds(m);
+        drag(&mut e, (r2_center.x, r2_center.y), (r2_center.x + 25.0, r2_center.y + 15.0));
+        assert_eq!(e.elements()[0].as_image().unwrap().bounds, img_before);
+        assert!((e.elements()[1].bounds(e.metrics()).x - (r1_before.x + 25.0)).abs() < 0.5);
+
+        // Nudge moves all selected elements in one undoable step.
+        let r1_nudge_before = e.elements()[1].bounds(e.metrics());
+        assert!(e.nudge_selected(Point::new(10.0, -5.0)));
+        assert!((e.elements()[1].bounds(e.metrics()).x - (r1_nudge_before.x + 10.0)).abs() < 0.5);
+        assert!((e.elements()[1].bounds(e.metrics()).y - (r1_nudge_before.y - 5.0)).abs() < 0.5);
+
+        // Mixed selection with an Image hides all style controls (no common attributes).
+        e.select_many(vec![0, 1]);
+        assert!(!e.multi_style().unwrap().has_any());
+        // Distribute requires 3+ items.
+        assert!(!e.distribute_selected(Distribute::Horizontal));
+
+        // Two Text items share size, color, AND text_style; batch text_style updates both in one undo step.
+        e.toggle_tool(Tool::Text);
+        e.set_text_style(TextStyle::Standard);
+        click(&mut e, 50.0, 300.0);
+        e.text_replace(None, "One", false, None);
+        e.finish_text();
+        click(&mut e, 250.0, 300.0);
+        e.text_replace(None, "Two", false, None);
+        e.finish_text();
+        e.set_text_style(TextStyle::Boxed); // applies to t2 only
+        let t1 = e.elements().len() - 2;
+        let t2 = e.elements().len() - 1;
+        e.select_many(vec![t1, t2]);
+        let tms = e.multi_style().unwrap();
+        assert!(tms.size.is_some() && tms.color.is_some());
+        assert_eq!(tms.text_style, Some(None)); // mixed Standard vs Boxed
+        e.set_text_style(TextStyle::RoundedBoxed);
+        assert_eq!(e.multi_style().unwrap().text_style, Some(Some(TextStyle::RoundedBoxed)));
+        assert!(e.undo());
+        assert_eq!(e.multi_style().unwrap().text_style, Some(None));
+
+        // Rect + Text share size and color ONLY (text_style is NOT common).
+        e.select_many(vec![1, t1]);
+        let rt = e.multi_style().unwrap();
+        assert!(rt.size.is_some() && rt.color.is_some() && rt.text_style.is_none());
+
+        // Two Arrows share size, color, and arrow_style; batch set_arrow_style updates both.
+        e.toggle_tool(Tool::Arrow);
+        e.set_arrow_style(ArrowStyle::Straight);
+        drag(&mut e, (40.0, 340.0), (140.0, 340.0));
+        drag(&mut e, (200.0, 340.0), (300.0, 340.0));
+        e.set_arrow_style(ArrowStyle::Curved); // applies to a2 only
+        let a1 = e.elements().len() - 2;
+        let a2 = e.elements().len() - 1;
+        e.select_many(vec![a1, a2]);
+        assert_eq!(e.multi_style().unwrap().arrow_style, Some(None));
+        e.set_arrow_style(ArrowStyle::Elbow);
+        assert_eq!(e.multi_style().unwrap().arrow_style, Some(Some(ArrowStyle::Elbow)));
+
+        // Two Redact(Rect) shapes share redact effect/strength (not color, not brush size);
+        // continuous slider drag updates both in one undo step while preserving individual effects.
+        e.toggle_tool(Tool::Redact);
+        e.set_redaction(|r| {
+            r.area = RedactArea::Rect;
+            r.effect = RedactEffect::Mosaic;
+            r.strength = 0.2;
+        });
+        drag(&mut e, (420.0, 20.0), (500.0, 70.0));
+        drag(&mut e, (420.0, 90.0), (500.0, 140.0));
+        e.set_redaction(|r| {
+            r.effect = RedactEffect::Blur;
+            r.strength = 0.6;
+        }); // applies to rd2 only
+        let rd1 = e.elements().len() - 2;
+        let rd2 = e.elements().len() - 1;
+        e.select_many(vec![rd1, rd2]);
+        let rms = e.multi_style().unwrap();
+        assert!(rms.size.is_none() && rms.color.is_none());
+        let (eff, strength, enabled) = rms.redact.unwrap();
+        assert_eq!(eff, None);
+        assert!((strength - 0.4).abs() < 1e-4);
+        assert!(enabled);
+        let d_before = e.undo_depth();
+        e.begin_continuous_edit();
+        e.set_redaction(|r| r.strength = 0.7);
+        e.set_redaction(|r| r.strength = 0.9);
+        e.end_continuous_edit();
+        assert_eq!(e.undo_depth(), d_before + 1);
+        // Effects stayed Mosaic & Blur respectively, while both strengths updated to 0.9.
+        assert_eq!(e.multi_style().unwrap().redact.unwrap().0, None);
+        assert!((e.multi_style().unwrap().redact.unwrap().1 - 0.9).abs() < 1e-4);
+        // Switching effect sets both to Gray and disables strength slider.
+        e.set_redaction(|r| r.effect = RedactEffect::Gray);
+        assert_eq!(e.multi_style().unwrap().redact.unwrap().0, Some(RedactEffect::Gray));
+        assert!(!e.multi_style().unwrap().redact.unwrap().2);
+    }
+
+    #[test]
+    fn editor_snaps_moves_group_moves_and_resizes_and_alt_bypasses_snap() {
+        let img = crate::pixels::pixmap_from_rgba(600, 400, vec![255; 600 * 400 * 4]).unwrap();
+        let mut e = Editor::from_composition(Composition::from_slice(img, 1.0, Vec::new()).unwrap(), Arc::new(Fonts::empty()));
+        e.toggle_tool(Tool::Rect);
+        drag(&mut e, (80.0, 60.0), (180.0, 120.0)); // idx 1
+        drag(&mut e, (260.0, 190.0), (360.0, 250.0)); // idx 2
+        e.activate_pointer();
+
+        // Move idx 2 left until its left edge is 3px from idx 1's left edge (80): snaps flush & emits guide.
+        let b1 = e.elements()[1].bounds(e.metrics());
+        let b2 = e.elements()[2].bounds(e.metrics());
+        e.pointer_down(Point::new(260.0, 220.0)); // on left border of idx 2
+        e.pointer_move(Point::new(260.0 + (b1.x - b2.x) + 3.0, 220.0), false);
+        assert!((e.elements()[2].bounds(e.metrics()).x - b1.x).abs() < 0.1);
+        assert!(!e.snap_guides().is_empty());
+
+        // Holding Alt mid-drag immediately bypasses snapping and clears guides.
+        e.modifiers_changed(false, true);
+        assert!((e.elements()[2].bounds(e.metrics()).x - (b1.x + 3.0)).abs() < 0.1);
+        assert!(e.snap_guides().is_empty());
+
+        // Releasing Alt snaps back onto the guide; pointer_up clears guides.
+        e.modifiers_changed(false, false);
+        assert!((e.elements()[2].bounds(e.metrics()).x - b1.x).abs() < 0.1);
+        assert!(!e.snap_guides().is_empty());
+        e.pointer_up(Point::new(260.0 + (b1.x - b2.x) + 3.0, 220.0));
+        assert!(e.snap_guides().is_empty());
+
+        // Resizing idx 2's right handle near idx 1's right edge snaps flush & emits guide.
+        let right_handle = e.elements()[2]
+            .handles(e.metrics())
+            .into_iter()
+            .find(|(h, _)| *h == EditHandle::Bounds(Handle::Right))
+            .unwrap()
+            .1;
+        e.pointer_down(right_handle);
+        e.pointer_move(Point::new(right_handle.x + 40.0, right_handle.y), false);
+        e.pointer_move(Point::new(right_handle.x + 3.0, right_handle.y), false);
+        assert!((e.elements()[2].bounds(e.metrics()).right() - b1.right()).abs() < 0.1);
+        assert!(!e.snap_guides().is_empty());
+        e.pointer_up(Point::new(right_handle.x + 3.0, right_handle.y));
+        assert!(e.snap_guides().is_empty());
     }
 }

@@ -219,6 +219,24 @@ pub enum LayerOrder {
     ToFront,
 }
 
+/// Alignment options for a multi-selection of elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    CenterH,
+    Right,
+    Top,
+    CenterV,
+    Bottom,
+}
+
+/// Equal-spacing distribution axes for 3+ multi-selected elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Distribute {
+    Horizontal,
+    Vertical,
+}
+
 /// Moves `elements[idx]` according to `order`; returns its new index if it moved.
 pub fn reorder_element(elements: &mut Vec<Element>, idx: usize, order: LayerOrder) -> Option<usize> {
     let len = elements.len();
