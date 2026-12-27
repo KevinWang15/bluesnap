@@ -46,7 +46,8 @@ fn input_width(viewport: f32) -> f32 {
 fn bar_size(viewport: f32) -> (f32, f32) {
     let inputs = input_width(viewport);
     let actions = if bluesnap_platform::wayland() { RECORD } else { ACTIONS };
-    let width = inputs + GROUP_GAP + actions + 2. * EDGE;
+    let grip = toolbar::GRIP + SPACING;
+    let width = grip + inputs + GROUP_GAP + actions + 2. * EDGE;
     if width + 16. <= viewport {
         (width, SINGLE_ROW)
     } else {
@@ -335,8 +336,11 @@ impl Setup {
     pub fn render(
         &mut self,
         rect: Rect,
+        toolbar: Rect,
         editor: &Editor,
         back: bool,
+        dragging_toolbar: bool,
+        moved_toolbar: bool,
         window: &mut Window,
         cx: &mut Context<CanvasView>,
     ) -> Div {
@@ -351,7 +355,6 @@ impl Setup {
             self.start_camera(o.camera_edge(area.w as u32, area.h as u32), window, cx);
         }
         let shortcuts = o.shortcuts;
-        let toolbar = Self::toolbar_bounds(rect, window);
         let Rect { x, y, w: width, h: bar_height } = toolbar;
         let narrow = bar_height > SINGLE_ROW;
         let menu = |kind, label, icon, enabled, cx: &Context<CanvasView>| {
@@ -414,6 +417,7 @@ impl Setup {
             .items_center()
             .flex_none()
             .gap(px(SPACING))
+            .when(!narrow, |d| d.child(toolbar::drag_grip(BUTTON, dragging_toolbar, moved_toolbar, cx)))
             .child(
                 button(if back { "Back to screenshot  ·  Esc" } else { "Cancel  ·  Esc" }, false)
                     .w(px(BUTTON))
@@ -513,6 +517,7 @@ impl Setup {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(div().size(px(9.)).rounded_full().bg(white()))
                     .child("Record")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|v, _, w, cx| v.start_recording(w, cx))),
             );
         let bar = toolbar::panel()
@@ -525,6 +530,15 @@ impl Setup {
             .rounded(px(12.))
             .gap(px(GROUP_GAP))
             .when(narrow, |bar| bar.flex_col())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.begin_toolbar_drag(ev.position, ev.click_count, window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(inputs)
             .child(actions);
         let mut result = div().absolute().size_full().text_color(rgb(INK)).text_size(px(13.));
@@ -565,7 +579,8 @@ impl Setup {
         if self.panel.is_some() || warning {
             let panel_w = 352_f32.min(sw - 16.);
             let inputs = input_width(sw);
-            let last_input = if narrow { (width + inputs) / 2. } else { EDGE + inputs } - BUTTON / 2.;
+            let grip = if narrow { 0. } else { toolbar::GRIP + SPACING };
+            let last_input = if narrow { (width + inputs) / 2. } else { EDGE + grip + inputs } - BUTTON / 2.;
             let pivot = match self.panel {
                 Some(Panel::Camera) => last_input - if bluesnap_platform::wayland() { STEP } else { 2. * STEP },
                 Some(Panel::Pointer) => last_input - STEP,
@@ -788,10 +803,16 @@ fn panel_position(
 
 fn bar_position(r: Rect, width: f32, height: f32, bar_width: f32, bar_height: f32) -> (f32, f32) {
     let x = (r.x + (r.w - bar_width) / 2.).clamp(8., (width - bar_width - 8.).max(8.));
+    let space_below = height - r.bottom();
+    let space_above = r.y;
     let y = if r.bottom() + GAP + bar_height <= height {
         r.bottom() + GAP
     } else if r.y >= GAP + bar_height {
         r.y - GAP - bar_height
+    } else if space_below >= bar_height && (space_above < bar_height || space_below >= space_above) {
+        (height - bar_height).max(r.bottom())
+    } else if space_above >= bar_height {
+        0.
     } else {
         (height - GAP - bar_height).max(0.)
     };
@@ -926,5 +947,8 @@ mod tests {
         assert_eq!(place(Rect::new(0., 10., 200., 300.)), (8., 320.));
         assert_eq!(place(Rect::new(1100., 700., 100., 100.)), (1192. - w, 690. - h));
         assert_eq!(place(Rect::new(420., 210., 100., 150.)), ((470. - w / 2.).round(), 370.));
+        // Snug outside below (e.g. maximized window above a 48px taskbar) and snug outside above.
+        assert_eq!(place(Rect::new(0., 0., 1200., 800. - h)), ((600. - w / 2.).round(), 800. - h));
+        assert_eq!(place(Rect::new(0., h + 2., 1200., 800. - h - 2.)), ((600. - w / 2.).round(), 0.));
     }
 }

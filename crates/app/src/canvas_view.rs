@@ -6,7 +6,9 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use bluesnap_core::layout::{PanelLayout, place_panels, place_size_label, place_toast};
+use bluesnap_core::layout::{
+    PanelLayout, place_panels, place_panels_at, place_size_label, place_style_bar, place_toast,
+};
 use bluesnap_core::reading_order::join_lines;
 use bluesnap_core::render::to_rgba_straight;
 use bluesnap_core::shape::Shape;
@@ -168,6 +170,13 @@ impl RedactionSource {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ToolbarDrag {
+    start: bluesnap_core::Point,
+    origin: bluesnap_core::Point,
+    moved: bool,
+}
+
 pub struct CanvasView {
     editor: Editor,
     surface: Surface,
@@ -190,6 +199,11 @@ pub struct CanvasView {
     text_previews: Option<(bluesnap_core::Color, f32, Vec<toolbar::TextPreview>)>,
     slider: Option<(bluesnap_core::Tool, f32)>,
     bg_slider: Option<(BgSlider, f32)>,
+    /// User-dragged floating toolbar position (top-left, logical window px) in Capture mode.
+    toolbar_pos: Option<bluesnap_core::Point>,
+    /// Selection rect that `toolbar_pos` was dragged for; changing/clearing it resets placement.
+    toolbar_anchor_sel: Option<PxRect>,
+    toolbar_drag: Option<ToolbarDrag>,
     canvas_hovered: bool,
     /// Distinguishes documents opened successively in the same window.
     document_generation: u64,
@@ -304,6 +318,9 @@ impl CanvasView {
             text_previews: None,
             slider: None,
             bg_slider: None,
+            toolbar_pos: None,
+            toolbar_anchor_sel: None,
+            toolbar_drag: None,
             canvas_hovered: true,
             document_generation: 0,
         }
@@ -879,12 +896,14 @@ impl CanvasView {
         self.editor.activate_pointer();
         self.editor.clear_tool_or_selection();
         self.text_menu = false;
+        self.reset_toolbar_position();
         self.recording.get_or_insert_with(crate::recording::Setup::new).dismiss();
         self.editor.select_full_screen();
         cx.notify();
     }
 
     pub(crate) fn leave_recorder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_toolbar_position();
         if let Some(mut setup) = self.recording.take() {
             setup.stop_camera(window);
         }
@@ -1094,10 +1113,96 @@ impl CanvasView {
         .detach();
     }
 
+    pub fn is_dragging_toolbar(&self) -> bool {
+        self.toolbar_drag.is_some()
+    }
+
+    pub fn has_custom_toolbar_pos(&self) -> bool {
+        self.active_toolbar_pos().is_some()
+    }
+
+    fn active_toolbar_pos(&self) -> Option<bluesnap_core::Point> {
+        self.toolbar_pos.filter(|_| self.editor.selection() == self.toolbar_anchor_sel)
+    }
+
+    fn reset_toolbar_position(&mut self) {
+        self.toolbar_pos = None;
+        self.toolbar_anchor_sel = None;
+        self.toolbar_drag = None;
+    }
+
+    fn sync_toolbar_anchor(&mut self) {
+        if self.toolbar_pos.is_some() && self.editor.selection() != self.toolbar_anchor_sel {
+            self.reset_toolbar_position();
+        }
+    }
+
+    pub fn begin_toolbar_drag(
+        &mut self,
+        pointer: Point<Pixels>,
+        click_count: usize,
+        window: &Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if !self.is_capture() || !self.editor.toolbar_visible() {
+            return;
+        }
+        if click_count >= 2 {
+            self.reset_toolbar_position();
+            return;
+        }
+        let bar = self.panel_layout(window).toolbar;
+        let start = bluesnap_core::Point::new(f32::from(pointer.x), f32::from(pointer.y));
+        self.toolbar_drag = Some(ToolbarDrag {
+            start,
+            origin: bluesnap_core::Point::new(bar.x, bar.y),
+            moved: false,
+        });
+    }
+
+    fn drag_toolbar(&mut self, ev: &MouseMoveEvent, window: &Window) -> bool {
+        let Some(mut drag) = self.toolbar_drag else { return false };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.toolbar_drag = None;
+            return false;
+        }
+        let pt = bluesnap_core::Point::new(f32::from(ev.position.x), f32::from(ev.position.y));
+        let dx = pt.x - drag.start.x;
+        let dy = pt.y - drag.start.y;
+        if !drag.moved && dx * dx + dy * dy < 4.0 {
+            return true;
+        }
+        if !drag.moved {
+            drag.moved = true;
+            self.text_menu = false;
+            if let Some(rec) = &mut self.recording {
+                rec.dismiss();
+            }
+        }
+        self.toolbar_drag = Some(drag);
+        let bar = self.panel_layout(window).toolbar;
+        let bounds = if self.recording.is_some() {
+            let s = window.viewport_size();
+            PxRect::new(0.0, 0.0, f32::from(s.width), f32::from(s.height))
+        } else {
+            self.viewport.to_window_rect(self.editor.screen())
+        };
+        let x = (drag.origin.x + dx).clamp(bounds.x, (bounds.right() - bar.w).max(bounds.x));
+        let y = (drag.origin.y + dy).clamp(bounds.y, (bounds.bottom() - bar.h).max(bounds.y));
+        self.toolbar_pos = Some(bluesnap_core::Point::new(x, y));
+        self.toolbar_anchor_sel = self.editor.selection();
+        true
+    }
+
     fn recording_bar(&self, window: &Window) -> Option<PxRect> {
         self.recording.as_ref()?;
         let area = self.viewport.to_window_rect(self.editor.selection()?);
-        Some(crate::recording::Setup::toolbar_bounds(area, window))
+        let auto = crate::recording::Setup::toolbar_bounds(area, window);
+        let Some(pos) = self.active_toolbar_pos() else { return Some(auto) };
+        let s = window.viewport_size();
+        let x = pos.x.clamp(0.0, (f32::from(s.width) - auto.w).max(0.0));
+        let y = pos.y.clamp(0.0, (f32::from(s.height) - auto.h).max(0.0));
+        Some(PxRect::new(x, y, auto.w, auto.h))
     }
 
     fn report_layout(&self, window: &Window) {
@@ -1108,7 +1213,12 @@ impl CanvasView {
             let bar = toolbar_at;
             items.push(("recording-bar".into(), (bar.x, bar.y, bar.w, bar.h)));
         } else if visible {
-            items.extend(toolbar::toolbar_items(self.toolbar_groups(), toolbar_at));
+            let draggable = self.is_capture();
+            items.extend(toolbar::toolbar_items_for(self.toolbar_groups(), toolbar_at, draggable));
+            if let Some(grip) = toolbar::toolbar_grip_rect(self.toolbar_groups(), toolbar_at, draggable) {
+                items.push(("toolbar:grip".into(), grip));
+            }
+            items.push(("toolbar".into(), (toolbar_at.x, toolbar_at.y, toolbar_at.w, toolbar_at.h)));
         }
         let layer_ops = self.layer_ops();
         if let (true, Some(at)) = (visible && self.recording.is_none(), style_at) {
@@ -1567,10 +1677,14 @@ impl CanvasView {
         cx.notify();
     }
 
-    fn mouse_move(&mut self, ev: &MouseMoveEvent, canvas_hovered: bool, cx: &mut Context<Self>) {
+    fn mouse_move(&mut self, ev: &MouseMoveEvent, canvas_hovered: bool, window: &Window, cx: &mut Context<Self>) {
         if self.editor.is_picking() && self.is_capture() {
             self.canvas_hovered = canvas_hovered;
             cx.notify();
+        }
+        if self.drag_toolbar(ev, window) {
+            self.canvas_hovered = canvas_hovered;
+            return cx.notify();
         }
         if self.slider.is_some() {
             self.drag_slider(ev.position.x);
@@ -1591,7 +1705,9 @@ impl CanvasView {
     }
 
     fn mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
-        if ev.button == MouseButton::Left && (self.slider.take().is_some() || self.bg_slider.take().is_some()) {
+        if ev.button == MouseButton::Left && self.toolbar_drag.take().is_some() {
+            cx.notify();
+        } else if ev.button == MouseButton::Left && (self.slider.take().is_some() || self.bg_slider.take().is_some()) {
             self.editor.end_continuous_edit();
             cx.notify();
         } else if ev.button == MouseButton::Left {
@@ -1950,6 +2066,9 @@ impl CanvasView {
             let screen = self.viewport.to_window_rect(self.editor.screen());
             let area = self.viewport.to_window_rect(sel);
             let size = toolbar::toolbar_size(groups, screen.w);
+            if let Some(pos) = self.active_toolbar_pos() {
+                return place_panels_at(pos, Some(area), screen, size, style, PANEL_GAP);
+            }
             let mut panels = place_panels(area, screen, size, style, toolbar::tallest_style_bar(), PANEL_GAP);
             if size.1 > toolbar::panel_size(groups, 0.).1 {
                 // A wrapped toolbar has room to center on a portrait selection.
@@ -1958,8 +2077,19 @@ impl CanvasView {
                     (area.center().x - w / 2.).min(screen.right() - w - inset).max(screen.x + inset).round()
                 };
                 panels.toolbar.x = center(size.0);
-                if let Some(style) = &mut panels.style_bar {
-                    style.x = center(style.w);
+                if let Some(style_dims) = style {
+                    let outside = if panels.toolbar.y >= area.bottom() {
+                        Some((area, true))
+                    } else if panels.toolbar.bottom() <= area.y {
+                        Some((area, false))
+                    } else {
+                        None
+                    };
+                    let mut placed = place_style_bar(panels.toolbar, outside, screen, style_dims, PANEL_GAP);
+                    if placed.bottom() <= panels.toolbar.y || placed.y >= panels.toolbar.bottom() {
+                        placed.x = center(placed.w);
+                    }
+                    panels.style_bar = Some(placed);
                 }
             }
             panels
@@ -2072,6 +2202,7 @@ impl CanvasView {
             }),
             editor_cursor: e.cursor(),
             dragging: e.is_dragging(),
+            toolbar_dragging: self.toolbar_drag.is_some(),
             cursor: match e.cursor() {
                 CursorKind::Default => CursorStyle::Arrow,
                 CursorKind::Crosshair => CursorStyle::Crosshair,
@@ -2092,6 +2223,7 @@ impl Render for CanvasView {
         if std::mem::take(&mut self.refocus_canvas) && !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
+        self.sync_toolbar_anchor();
         self.layout(window);
         let (bands, backdrop_gpu) = self.sync_gpu_resources(window);
 
@@ -2172,11 +2304,15 @@ impl Render for CanvasView {
             self.report_layout(window);
         }
         let back = self.capture_mode() == Some(CaptureMode::Standard);
+        let dragging_toolbar = self.is_dragging_toolbar();
+        let moved_toolbar = self.has_custom_toolbar_pos();
         if let Some(setup) = &mut self.recording {
-            if self.editor.toolbar_visible() && let Some(area) = self.editor.selection() {
+            if let (Some(PanelLayout { toolbar, .. }), Some(area)) = (panels, self.editor.selection()) {
                 let rect = self.viewport.to_window_rect(area);
-                root = root.child(overlay(OverlayLayer::Toolbar,
-                    setup.render(rect, &self.editor, back, window, cx)));
+                root = root.child(overlay(
+                    OverlayLayer::Toolbar,
+                    setup.render(rect, toolbar, &self.editor, back, dragging_toolbar, moved_toolbar, window, cx),
+                ));
             } else if self.editor.selection().is_none() {
                 setup.stop_camera(window);
             }
@@ -2185,6 +2321,7 @@ impl Render for CanvasView {
             let toolbar_mode = self.toolbar_mode();
             let auto = self.auto_state();
             let layer_ops = self.layer_ops();
+            let draggable = self.is_capture();
             root = root.child(overlay(
                 OverlayLayer::Toolbar,
                 toolbar::toolbar(self, groups, toolbar_mode, toolbar_at, cx),
@@ -2193,9 +2330,9 @@ impl Render for CanvasView {
                 root = root.child(overlay(
                     OverlayLayer::Toolbar,
                     if let Some(redaction) = self.editor.current_redaction() {
-                        toolbar::redact_bar(redaction, style.size, auto, layer_ops, at.x, at.y, cx)
+                        toolbar::redact_bar(redaction, style.size, auto, layer_ops, draggable, at.x, at.y, cx)
                     } else if let Some(opacity) = self.editor.current_spotlight_opacity() {
-                        toolbar::spotlight_bar(opacity, layer_ops, at.x, at.y, cx)
+                        toolbar::spotlight_bar(opacity, layer_ops, draggable, at.x, at.y, cx)
                     } else {
                         let extra = if let Some(numbering) = self.editor.current_counter_format() {
                             toolbar::Extra::Numbering(numbering)
@@ -2206,7 +2343,7 @@ impl Render for CanvasView {
                         } else {
                             toolbar::Extra::None
                         };
-                        toolbar::style_bar(tool, style, extra, layer_ops, at.x, at.y, cx)
+                        toolbar::style_bar(tool, style, extra, layer_ops, draggable, at.x, at.y, cx)
                     },
                 ));
                 if let Some(current) = self.editor.current_text_style().filter(|_| self.text_menu) {
@@ -2336,6 +2473,7 @@ struct Scene {
     caret: Option<(Bounds<Pixels>, Hsla)>,
     editor_cursor: CursorKind,
     dragging: bool,
+    toolbar_dragging: bool,
     cursor: CursorStyle,
     editing_text: bool,
 }
@@ -2493,11 +2631,23 @@ impl Scene {
         let in_top_bar = self.top_bar.is_some_and(|h| mouse_pos.y < h);
         let in_sidebar = self.sidebar_rect.is_some_and(|r| r.contains(&mouse_pos));
         let in_chrome = (in_top_bar || in_sidebar) && !self.dragging;
-        let effective_kind = if in_chrome { CursorKind::Default } else { self.editor_cursor };
-        let effective_style = if in_chrome { CursorStyle::Arrow } else { self.cursor };
+        let effective_kind = if self.toolbar_dragging {
+            CursorKind::Move
+        } else if in_chrome {
+            CursorKind::Default
+        } else {
+            self.editor_cursor
+        };
+        let effective_style = if self.toolbar_dragging {
+            CursorStyle::ClosedHand
+        } else if in_chrome {
+            CursorStyle::Arrow
+        } else {
+            self.cursor
+        };
         window.set_cursor_style(effective_style, &hitbox);
         if let Ok(win_ref) = bluesnap_platform::window_ref(window) {
-            let native_cursor = (hitbox.is_hovered(window) || self.dragging).then_some(effective_kind);
+            let native_cursor = (hitbox.is_hovered(window) || self.dragging || self.toolbar_dragging).then_some(effective_kind);
             bluesnap_platform::native().set_canvas_cursor(win_ref, native_cursor);
         }
         if self.editing_text {
@@ -2522,7 +2672,7 @@ impl Scene {
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble {
                 let hovered = hitbox.is_hovered(window);
-                entity.update(cx, |this, cx| this.mouse_move(ev, hovered, cx));
+                entity.update(cx, |this, cx| this.mouse_move(ev, hovered, window, cx));
             }
         });
         let entity = self.entity;

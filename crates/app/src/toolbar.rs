@@ -9,9 +9,9 @@ use bluesnap_core::{
 };
 use gpui::components::{Input, InputState};
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Window, div, prelude::FluentBuilder, px, rgb, rgba, svg, white,
+    AnyElement, AnyView, App, AppContext, Context, CursorStyle, Div, Entity, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Render, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb, rgba, svg, white,
 };
 
 use crate::canvas_view::CanvasView;
@@ -23,6 +23,10 @@ const GAP: f32 = 2.0;
 const SEP: f32 = 1.0 + 2.0 * 4.0; // 1px line with 4px margins
 const BUTTON: f32 = 32.0;
 const ICON: f32 = 20.0;
+/// Drag handle on floating capture toolbars: vertical 6-dot grip on single-row
+/// bars, or a thin top pill bar when wrapped on narrow portrait screens.
+pub const GRIP: f32 = 12.0;
+const GRIP_ROW: f32 = 10.0;
 const STYLE_BUTTON: f32 = 24.0;
 const STYLE_ICON: f32 = 16.0;
 /// The panel's border, included in its size.
@@ -297,10 +301,11 @@ pub fn panel_size(groups: &[&[Action]], extra: f32) -> (f32, f32) {
 
 // Wrap between groups, keeping the finish actions together. Size, drawing
 // and the demo's hit targets all use the same row boundaries.
-fn toolbar_rows<'a>(groups: &'a [&'a [Action]], width: f32) -> Vec<&'a [&'a [Action]]> {
+fn toolbar_rows<'a>(groups: &'a [&'a [Action]], width: f32, draggable: bool) -> Vec<&'a [&'a [Action]]> {
     // Put drawing tools in their own row when wrapping. Keep Undo/Redo
     // together with the actions unless even those need a separate row.
-    if panel_size(groups, 0.).0 <= width {
+    let single_w = panel_size(groups, 0.).0 + if draggable { GRIP + GAP } else { 0. };
+    if single_w <= width {
         return vec![groups];
     }
     let mut rows = vec![&groups[..1]];
@@ -312,19 +317,52 @@ fn toolbar_rows<'a>(groups: &'a [&'a [Action]], width: f32) -> Vec<&'a [&'a [Act
     rows
 }
 
-pub fn toolbar_size(groups: &[&[Action]], width: f32) -> (f32, f32) {
-    let rows = toolbar_rows(groups, width);
-    let w = rows.iter().map(|row| panel_size(row, 0.).0).fold(0., f32::max);
-    let h = 2. * (BORDER + PAD) + rows.len() as f32 * (BUTTON + GAP) - GAP;
-    (w, h)
+pub fn toolbar_size_for(groups: &[&[Action]], width: f32, draggable: bool) -> (f32, f32) {
+    let rows = toolbar_rows(groups, width, draggable);
+    if rows.len() == 1 {
+        let (w, h) = panel_size(rows[0], 0.);
+        (w + if draggable { GRIP + GAP } else { 0. }, h)
+    } else {
+        let w = rows.iter().map(|row| panel_size(row, 0.).0).fold(0., f32::max);
+        let top_grip = if draggable { GRIP_ROW + GAP } else { 0. };
+        let h = 2. * (BORDER + PAD) + top_grip + rows.len() as f32 * (BUTTON + GAP) - GAP;
+        (w, h)
+    }
 }
 
-pub fn toolbar_items(groups: &[&[Action]], rect: bluesnap_core::Rect) -> Vec<(String, (f32, f32, f32, f32))> {
+pub fn toolbar_size(groups: &[&[Action]], width: f32) -> (f32, f32) {
+    toolbar_size_for(groups, width, true)
+}
+
+pub fn toolbar_grip_rect(groups: &[&[Action]], rect: bluesnap_core::Rect, draggable: bool) -> Option<(f32, f32, f32, f32)> {
+    if !draggable {
+        return None;
+    }
+    let rows = toolbar_rows(groups, rect.w, true);
+    if rows.len() == 1 {
+        Some((rect.x + BORDER + PAD, rect.y + BORDER + PAD, GRIP, BUTTON))
+    } else {
+        Some((rect.x + BORDER + PAD, rect.y + BORDER + PAD, (rect.w - 2. * (BORDER + PAD)).max(0.), GRIP_ROW))
+    }
+}
+
+pub fn toolbar_items_for(
+    groups: &[&[Action]],
+    rect: bluesnap_core::Rect,
+    draggable: bool,
+) -> Vec<(String, (f32, f32, f32, f32))> {
+    let rows = toolbar_rows(groups, rect.w, draggable);
     let mut items = Vec::new();
-    for (i, row) in toolbar_rows(groups, rect.w).iter().enumerate() {
-        let x = rect.x + (rect.w - panel_size(row, 0.).0) / 2.;
-        let y = rect.y + i as f32 * (BUTTON + GAP);
-        items.extend(row_items(&toolbar_slots(row, 0.), BUTTON, (x, y)));
+    if rows.len() == 1 {
+        let x = rect.x + if draggable { GRIP + GAP } else { 0. };
+        items.extend(row_items(&toolbar_slots(rows[0], 0.), BUTTON, (x, rect.y)));
+    } else {
+        let y_off = if draggable { GRIP_ROW + GAP } else { 0. };
+        for (i, row) in rows.iter().enumerate() {
+            let x = rect.x + (rect.w - panel_size(row, 0.).0) / 2.;
+            let y = rect.y + y_off + i as f32 * (BUTTON + GAP);
+            items.extend(row_items(&toolbar_slots(row, 0.), BUTTON, (x, y)));
+        }
     }
     items
 }
@@ -525,6 +563,92 @@ fn on_press(
     })
 }
 
+/// Vertical 6-dot drag grip shared by floating capture and recording toolbars.
+pub fn drag_grip(height: f32, dragging: bool, moved: bool, cx: &mut Context<CanvasView>) -> Stateful<Div> {
+    let dot = || div().size(px(2.5)).rounded_full().bg(rgba(0x0000_0048));
+    let (id, tip) = if moved {
+        ("toolbar-drag-grip-moved", "Drag to move · Double-click to reset")
+    } else {
+        ("toolbar-drag-grip", "Drag to move toolbar")
+    };
+    let mut grip = div()
+        .id(id)
+        .flex_none()
+        .w(px(GRIP))
+        .h(px(height))
+        .rounded(px(4.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(3.0))
+        .cursor(if dragging { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
+        .hover(|s| s.bg(rgba(0x0000_000F)))
+        .child(div().flex().flex_row().gap(px(2.5)).child(dot()).child(dot()))
+        .child(div().flex().flex_row().gap(px(2.5)).child(dot()).child(dot()))
+        .child(div().flex().flex_row().gap(px(2.5)).child(dot()).child(dot()))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.begin_toolbar_drag(ev.position, ev.click_count, window, cx);
+                cx.notify();
+            }),
+        );
+    if !dragging {
+        grip = grip.tooltip(tooltip(tip));
+    }
+    grip
+}
+
+fn horizontal_drag_grip(dragging: bool, moved: bool, cx: &mut Context<CanvasView>) -> Stateful<Div> {
+    let (id, tip) = if moved {
+        ("toolbar-drag-grip-moved", "Drag to move · Double-click to reset")
+    } else {
+        ("toolbar-drag-grip", "Drag to move toolbar")
+    };
+    let mut grip = div()
+        .id(id)
+        .flex_none()
+        .w_full()
+        .h(px(GRIP_ROW))
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(if dragging { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
+        .hover(|s| s.bg(rgba(0x0000_000F)))
+        .child(div().w(px(32.0)).h(px(3.0)).rounded_full().bg(rgba(0x0000_0040)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.begin_toolbar_drag(ev.position, ev.click_count, window, cx);
+                cx.notify();
+            }),
+        );
+    if !dragging {
+        grip = grip.tooltip(tooltip(tip));
+    }
+    grip
+}
+
+fn make_draggable(panel: Div, draggable: bool, cx: &mut Context<CanvasView>) -> Div {
+    if !draggable {
+        return panel;
+    }
+    panel
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.begin_toolbar_drag(ev.position, ev.click_count, window, cx);
+                cx.notify();
+            }),
+        )
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+}
+
 /// Render the same action groups in one or more centered rows.
 pub fn toolbar(
     view: &CanvasView,
@@ -533,9 +657,24 @@ pub fn toolbar(
     rect: bluesnap_core::Rect,
     cx: &mut Context<CanvasView>,
 ) -> AnyElement {
-    let mut panel = floating_panel((rect.w, rect.h), rect.x, rect.y).flex_col();
-    for row in toolbar_rows(groups, rect.w) {
-        panel = panel.child(action_row(view, row, mode, cx));
+    let draggable = mode != ToolbarMode::Editor;
+    let dragging = view.is_dragging_toolbar();
+    let moved = view.has_custom_toolbar_pos();
+    let rows = toolbar_rows(groups, rect.w, draggable);
+    let mut panel = make_draggable(floating_panel((rect.w, rect.h), rect.x, rect.y), draggable, cx);
+    if rows.len() == 1 {
+        if draggable {
+            panel = panel.child(drag_grip(BUTTON, dragging, moved, cx));
+        }
+        panel = panel.child(action_row(view, rows[0], mode, cx));
+    } else {
+        panel = panel.flex_col();
+        if draggable {
+            panel = panel.child(horizontal_drag_grip(dragging, moved, cx));
+        }
+        for row in rows {
+            panel = panel.child(action_row(view, row, mode, cx));
+        }
     }
     panel.into_any_element()
 }
@@ -743,12 +882,14 @@ pub fn style_bar(
     style: bluesnap_core::Style,
     extra: Extra,
     layer_ops: Option<(bool, bool)>,
+    draggable: bool,
     x: f32,
     y: f32,
     cx: &mut Context<CanvasView>,
 ) -> AnyElement {
     let (size, color) = (style.size, style.color);
-    let mut bar = size_dots(floating_panel(style_bar_size_ex(tool, layer_ops.is_some()), x, y), size, true, cx);
+    let base = make_draggable(floating_panel(style_bar_size_ex(tool, layer_ops.is_some()), x, y), draggable, cx);
+    let mut bar = size_dots(base, size, true, cx);
     if tool.uses_color() {
         bar = bar.child(separator());
         for c in PALETTE {
@@ -1120,11 +1261,16 @@ pub fn redact_bar(
     size: SizeLevel,
     auto: Auto,
     layer_ops: Option<(bool, bool)>,
+    draggable: bool,
     x: f32,
     y: f32,
     cx: &mut Context<CanvasView>,
 ) -> AnyElement {
-    let mut bar = floating_panel(style_bar_size_ex(Tool::Redact, layer_ops.is_some()), x, y);
+    let mut bar = make_draggable(
+        floating_panel(style_bar_size_ex(Tool::Redact, layer_ops.is_some()), x, y),
+        draggable,
+        cx,
+    );
     for area in RedactArea::ALL {
         let (label, icon) = match area {
             RedactArea::Brush => ("Brush: paint over what to hide", "icons/brush.svg"),
@@ -1192,11 +1338,16 @@ pub fn redact_bar(
 pub fn spotlight_bar(
     opacity: f32,
     layer_ops: Option<(bool, bool)>,
+    draggable: bool,
     x: f32,
     y: f32,
     cx: &mut Context<CanvasView>,
 ) -> AnyElement {
-    let mut bar = floating_panel(style_bar_size_ex(Tool::Spotlight, layer_ops.is_some()), x, y);
+    let mut bar = make_draggable(
+        floating_panel(style_bar_size_ex(Tool::Spotlight, layer_ops.is_some()), x, y),
+        draggable,
+        cx,
+    );
     bar = bar
         .child(
             div()
@@ -1303,10 +1454,14 @@ mod tests {
             for width in [320., 540., 640., 768., 1280.] {
                 let (w, h) = toolbar_size(groups, width);
                 assert!(w <= width);
-                let items = toolbar_items(groups, bluesnap_core::Rect::new(0., 0., w, h));
+                let items = toolbar_items_for(groups, bluesnap_core::Rect::new(0., 0., w, h), true);
+                let grip = toolbar_grip_rect(groups, bluesnap_core::Rect::new(0., 0., w, h), true).unwrap();
+                assert!(grip.0 >= PAD && grip.1 >= PAD && grip.0 + grip.2 <= w - PAD && grip.1 + grip.3 <= h - PAD);
                 assert_eq!(items.len(), groups.iter().map(|g| g.len()).sum::<usize>());
                 for (_, (x, y, bw, bh)) in &items {
                     assert!(*x >= PAD && *y >= PAD && x + bw <= w - PAD && y + bh <= h - PAD);
+                    let overlaps_grip = *x < grip.0 + grip.2 && x + bw > grip.0 && *y < grip.1 + grip.3 && y + bh > grip.1;
+                    assert!(!overlaps_grip, "button ({x},{y},{bw},{bh}) overlaps grip {grip:?}");
                 }
                 for ((name, (_, y, _, _)), expected) in items.iter().rev().zip(["Done", "Cancel", "Save"]) {
                     assert_eq!(name, expected);
@@ -1314,6 +1469,10 @@ mod tests {
                 }
             }
         }
+        // Single-row capture toolbar keeps the same 42px height as non-draggable panels so it fits over a taskbar.
+        let (w, h) = toolbar_size(CAPTURE_TOOLBAR, 1280.);
+        assert_eq!(h, 42.0);
+        assert_eq!(w, panel_size(CAPTURE_TOOLBAR, 0.).0 + GRIP + GAP);
     }
 
     #[test]

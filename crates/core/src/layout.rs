@@ -9,13 +9,140 @@ pub struct PanelLayout {
     pub style_bar: Option<Rect>,
 }
 
-/// Puts the toolbar under the selection, right-aligned with it. Falls back to above
-/// the selection, then to inside its bottom edge, when there is no room on screen.
-/// The style bar sits on the far side of the toolbar from the selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerticalZone {
+    OutsideBelow,
+    OutsideAbove,
+    Inside,
+}
+
+/// Places an optional `style_bar` beside `toolbar` without moving `toolbar`.
 ///
-/// Room is always set aside for a style bar `reserve` tall (the tallest one any
-/// tool shows), whether or not `style_bar` is showing now, so picking a tool
-/// never makes both bars jump to the other side of the selection.
+/// When `toolbar` sits outside `sel` (below or above), prefers the far vertical
+/// side first, then horizontally beside `toolbar` on the same outside strip so
+/// neither bar covers `sel`, and only falls back to the opposite vertical side
+/// when the screen is too narrow to fit both side by side. When `toolbar` is
+/// inside `sel` or freely dragged (`placement == None`), prefers below then
+/// above, then horizontally beside.
+pub fn place_style_bar(
+    toolbar: Rect,
+    sel_below_or_above: Option<(Rect, bool)>,
+    screen: Rect,
+    (sw, sh): (f32, f32),
+    gap: f32,
+) -> Rect {
+    let placement = sel_below_or_above.map(|(sel, below)| {
+        (sel, if below { VerticalZone::OutsideBelow } else { VerticalZone::OutsideAbove })
+    });
+    place_style_bar_in_zone(toolbar, placement, screen, (sw, sh), gap)
+}
+
+fn place_style_bar_in_zone(
+    toolbar: Rect,
+    placement: Option<(Rect, VerticalZone)>,
+    screen: Rect,
+    (sw, sh): (f32, f32),
+    gap: f32,
+) -> Rect {
+    let sx = toolbar.x.min(screen.right() - sw).max(screen.x);
+    let below_y = toolbar.bottom() + gap;
+    let above_y = toolbar.y - gap - sh;
+    let below_fits = below_y + sh <= screen.bottom();
+    let above_fits = above_y >= screen.y;
+
+    let beside = |guard: Option<(Rect, VerticalZone)>| -> Option<Rect> {
+        let mut sy = toolbar.y + (toolbar.h - sh) / 2.0;
+        if let Some((sel, zone)) = guard {
+            match zone {
+                VerticalZone::OutsideBelow => sy = sy.max(sel.bottom()),
+                VerticalZone::OutsideAbove => sy = sy.min(sel.y - sh),
+                VerticalZone::Inside => {}
+            }
+        }
+        sy = sy.clamp(screen.y, (screen.bottom() - sh).max(screen.y));
+        if let Some((sel, zone)) = guard {
+            let clear = match zone {
+                VerticalZone::OutsideBelow => sy >= sel.bottom(),
+                VerticalZone::OutsideAbove => sy + sh <= sel.y,
+                VerticalZone::Inside => true,
+            };
+            if !clear {
+                return None;
+            }
+        }
+        let left_x = toolbar.x - gap - sw;
+        if left_x >= screen.x {
+            return Some(Rect::new(left_x, sy, sw, sh));
+        }
+        let right_x = toolbar.right() + gap;
+        if right_x + sw <= screen.right() {
+            return Some(Rect::new(right_x, sy, sw, sh));
+        }
+        None
+    };
+
+    match placement {
+        Some((sel, VerticalZone::OutsideBelow)) => {
+            if below_fits {
+                Rect::new(sx, below_y, sw, sh)
+            } else if above_fits && above_y >= sel.bottom() {
+                Rect::new(sx, above_y, sw, sh)
+            } else if let Some(r) = beside(Some((sel, VerticalZone::OutsideBelow))) {
+                r
+            } else if above_fits {
+                Rect::new(sx, above_y, sw, sh)
+            } else {
+                Rect::new(sx, below_y.clamp(screen.y, (screen.bottom() - sh).max(screen.y)), sw, sh)
+            }
+        }
+        Some((sel, VerticalZone::OutsideAbove)) => {
+            if above_fits {
+                Rect::new(sx, above_y, sw, sh)
+            } else if below_fits && below_y + sh <= sel.y {
+                Rect::new(sx, below_y, sw, sh)
+            } else if let Some(r) = beside(Some((sel, VerticalZone::OutsideAbove))) {
+                r
+            } else if below_fits {
+                Rect::new(sx, below_y, sw, sh)
+            } else {
+                Rect::new(sx, above_y.clamp(screen.y, (screen.bottom() - sh).max(screen.y)), sw, sh)
+            }
+        }
+        Some((_, VerticalZone::Inside)) => {
+            if above_fits {
+                Rect::new(sx, above_y, sw, sh)
+            } else if below_fits {
+                Rect::new(sx, below_y, sw, sh)
+            } else if let Some(r) = beside(None) {
+                r
+            } else {
+                Rect::new(sx, above_y.clamp(screen.y, (screen.bottom() - sh).max(screen.y)), sw, sh)
+            }
+        }
+        None => {
+            if below_fits {
+                Rect::new(sx, below_y, sw, sh)
+            } else if above_fits {
+                Rect::new(sx, above_y, sw, sh)
+            } else if let Some(r) = beside(None) {
+                r
+            } else {
+                Rect::new(sx, below_y.clamp(screen.y, (screen.bottom() - sh).max(screen.y)), sw, sh)
+            }
+        }
+    }
+}
+
+/// Puts the toolbar outside the selection (below its bottom border first, then
+/// above its top border) whenever it fits on `screen`, so the floating bar does
+/// not cover the selected content. Falls back to inside its bottom edge only
+/// when neither outside edge has room for the toolbar within `screen`.
+///
+/// Room is set aside for a style bar `reserve` tall (the tallest one any tool
+/// shows) when choosing stacked outside sides, so picking a tool never makes
+/// the toolbar jump. When neither outside edge can stack both bars vertically,
+/// the toolbar still stays outside the selection and any active style bar sits
+/// horizontally beside it on the same outside strip if there is room.
 pub fn place_panels(
     sel: Rect,
     screen: Rect,
@@ -29,22 +156,71 @@ pub fn place_panels(
     let extra = if reserved > 0.0 { reserved + gap } else { 0.0 };
     let x = (sel.right() - tw).min(screen.right() - tw).max(screen.x);
 
-    let below = sel.bottom() + gap;
-    let above = sel.y - gap - th;
-    let (ty, style_below) = if below + th + extra <= screen.bottom() {
-        (below, true)
-    } else if above - extra >= screen.y {
-        (above, false)
+    let below_gap = sel.bottom() + gap;
+    let above_gap = sel.y - gap - th;
+    let space_below = screen.bottom() - sel.bottom();
+    let space_above = sel.y - screen.y;
+
+    let (tx, ty, zone) = if below_gap + th + extra <= screen.bottom() {
+        // Both toolbar and reserved style bar fit stacked below the selection.
+        (x, below_gap, VerticalZone::OutsideBelow)
+    } else if above_gap - extra >= screen.y {
+        // Both toolbar and reserved style bar fit stacked above the selection.
+        (x, above_gap, VerticalZone::OutsideAbove)
+    } else if below_gap + th <= screen.bottom() {
+        // Toolbar fits outside below with full gap.
+        (x, below_gap, VerticalZone::OutsideBelow)
+    } else if above_gap >= screen.y {
+        // Toolbar fits outside above with full gap.
+        (x, above_gap, VerticalZone::OutsideAbove)
+    } else if space_below >= th && (space_above < th || space_below >= space_above) {
+        // Toolbar fits snugly outside below (e.g. over a taskbar), without overlapping `sel`.
+        (x, (screen.bottom() - th).max(sel.bottom()), VerticalZone::OutsideBelow)
+    } else if space_above >= th {
+        // Toolbar fits snugly outside above (e.g. over a menu bar), without overlapping `sel`.
+        (x, (sel.y - gap - th).max(screen.y), VerticalZone::OutsideAbove)
     } else {
-        ((sel.bottom() - gap - th).min(screen.bottom() - th - extra).max(screen.y), true)
+        // Neither outside edge fits the toolbar within `screen`: tuck it into
+        // the bottom-right corner of `sel` with equal horizontal and vertical
+        // padding (`gap`), and let any style bar stack cleanly above it.
+        let inset_x = gap.min(((screen.w - tw) / 2.0).max(0.0));
+        let inset_y = gap.min(((screen.h - th) / 2.0).max(0.0));
+        let tx = (sel.right() - gap - tw).min(screen.right() - inset_x - tw).max(screen.x + inset_x);
+        let ty = (sel.bottom() - gap - th).min(screen.bottom() - inset_y - th).max(screen.y + inset_y);
+        (tx, ty, VerticalZone::Inside)
     };
 
-    let toolbar = Rect::new(x, ty, tw, th);
-    let style_bar = style_bar.map(|(sw, sh)| {
-        let sx = x.min(screen.right() - sw).max(screen.x);
-        let sy = if style_below { ty + th + gap } else { ty - gap - sh };
-        Rect::new(sx, sy, sw, sh)
+    let toolbar = Rect::new(tx, ty, tw, th);
+    let style_bar = style_bar.map(|style| place_style_bar_in_zone(toolbar, Some((sel, zone)), screen, style, gap));
+    PanelLayout { toolbar, style_bar }
+}
+
+/// Positions a user-dragged floating toolbar (clamped within `screen`) and
+/// attaches any active `style_bar` without moving `toolbar`. When `sel` is
+/// provided and the dragged toolbar stays outside `sel` (below or above it),
+/// the style bar also tries to stay outside `sel` rather than flipping into it.
+pub fn place_panels_at(
+    origin: Point,
+    sel: Option<Rect>,
+    screen: Rect,
+    toolbar: (f32, f32),
+    style_bar: Option<(f32, f32)>,
+    gap: f32,
+) -> PanelLayout {
+    let (tw, th) = toolbar;
+    let x = origin.x.clamp(screen.x, (screen.right() - tw).max(screen.x));
+    let y = origin.y.clamp(screen.y, (screen.bottom() - th).max(screen.y));
+    let toolbar = Rect::new(x, y, tw, th);
+    let placement = sel.and_then(|sel| {
+        if toolbar.y >= sel.bottom() {
+            Some((sel, VerticalZone::OutsideBelow))
+        } else if toolbar.bottom() <= sel.y {
+            Some((sel, VerticalZone::OutsideAbove))
+        } else {
+            None
+        }
     });
+    let style_bar = style_bar.map(|style| place_style_bar_in_zone(toolbar, placement, screen, style, gap));
     PanelLayout { toolbar, style_bar }
 }
 
@@ -244,7 +420,7 @@ mod tests {
         assert_eq!(l.toolbar.y, 252.0);
         let full = place_panels(SCREEN, SCREEN, (300.0, 40.0), None, 0.0, 8.0);
         assert_eq!(full.toolbar.y, 752.0);
-        assert_eq!(full.toolbar.x, 700.0);
+        assert_eq!(full.toolbar.x, 692.0);
     }
 
     #[test]
@@ -265,11 +441,123 @@ mod tests {
             // The style bar fits on screen and doesn't cover the toolbar.
             let s = shown.style_bar.unwrap();
             assert!(s.y >= SCREEN.y && s.bottom() <= SCREEN.bottom(), "{sel:?}: {s:?}");
-            assert!(s.bottom() <= shown.toolbar.y || s.y >= shown.toolbar.bottom(), "{sel:?}");
+            assert!(s.x >= SCREEN.x && s.right() <= SCREEN.right(), "{sel:?}: {s:?}");
+            assert!(s.intersect(&shown.toolbar).is_none(), "{sel:?}: {s:?} vs {:?}", shown.toolbar);
         }
         // The first case is the reported one: everything goes above, even before a tool is picked.
         let l = place_panels(cases[0], SCREEN, toolbar, None, style.1, gap);
         assert_eq!(l.toolbar.y, 300.0 - gap - 40.0);
+        // The fourth case (60 px above, 25 px below) keeps both toolbar and style bar outside above `sel`.
+        let top_only = place_panels(cases[3], SCREEN, toolbar, Some(style), style.1, gap);
+        assert_eq!(top_only.toolbar.bottom(), 60.0 - gap);
+        assert!(top_only.toolbar.intersect(&cases[3]).is_none());
+        assert!(top_only.style_bar.unwrap().intersect(&cases[3]).is_none());
+    }
+
+    #[test]
+    fn toolbar_stays_outside_on_maximized_windows_and_tall_selections() {
+        let screen = Rect::new(0.0, 0.0, 1280.0, 720.0);
+        let toolbar = (656.0, 42.0);
+        let redact_style = (460.0, 34.0);
+        let reserve = 34.0;
+        let gap = 8.0;
+
+        // Windows 11 maximized window: 0 px above, 48 px taskbar below (snug outside below).
+        let win_max = Rect::new(0.0, 0.0, 1280.0, 672.0);
+        let hidden = place_panels(win_max, screen, toolbar, None, reserve, gap);
+        let shown = place_panels(win_max, screen, toolbar, Some(redact_style), reserve, gap);
+        assert_eq!(hidden.toolbar, shown.toolbar);
+        assert!(shown.toolbar.y >= win_max.bottom(), "toolbar should sit below selection: {:?}", shown.toolbar);
+        assert!(shown.toolbar.bottom() <= screen.bottom());
+        let style = shown.style_bar.unwrap();
+        assert!(style.y >= win_max.bottom(), "style bar should also stay outside selection: {style:?}");
+        assert!(style.intersect(&shown.toolbar).is_none());
+        assert!(style.x >= screen.x && style.right() <= screen.right());
+
+        // macOS maximized window: 32 px menu bar above, 68 px Dock below (full-gap outside below).
+        let mac_max = Rect::new(0.0, 32.0, 1280.0, 620.0);
+        let mac = place_panels(mac_max, screen, toolbar, Some(redact_style), reserve, gap);
+        assert_eq!(mac.toolbar.y, mac_max.bottom() + gap);
+        assert!(mac.toolbar.intersect(&mac_max).is_none());
+        let style = mac.style_bar.unwrap();
+        assert!(style.intersect(&mac_max).is_none());
+        assert!(style.intersect(&mac.toolbar).is_none());
+
+        // Tall selection touching the bottom with 52 px free above -> sits outside above.
+        let near_bottom = Rect::new(80.0, 52.0, 1120.0, 668.0);
+        let top = place_panels(near_bottom, screen, toolbar, Some(redact_style), reserve, gap);
+        assert_eq!(top.toolbar.bottom(), near_bottom.y - gap);
+        assert!(top.toolbar.intersect(&near_bottom).is_none());
+        let style = top.style_bar.unwrap();
+        assert!(style.intersect(&near_bottom).is_none());
+        assert!(style.intersect(&top.toolbar).is_none());
+
+        // Snug outside above (45 px above, 0 px below) -> sits at screen.y, clear of selection.
+        let snug_top = Rect::new(80.0, 45.0, 1120.0, 675.0);
+        let snug = place_panels(snug_top, screen, toolbar, Some(redact_style), reserve, gap);
+        assert_eq!(snug.toolbar.y, 0.0);
+        assert!(snug.toolbar.bottom() <= snug_top.y);
+
+        // Full-height selection (0 px above, 0 px below) -> falls back inside bottom-right
+        // with equal horizontal and vertical padding (`gap`) from the edges, and style bar above it.
+        let full_hidden = place_panels(screen, screen, toolbar, None, reserve, gap);
+        let full = place_panels(screen, screen, toolbar, Some(redact_style), reserve, gap);
+        assert_eq!(full_hidden.toolbar, full.toolbar);
+        assert_eq!(screen.right() - full.toolbar.right(), gap);
+        assert_eq!(screen.bottom() - full.toolbar.bottom(), gap);
+        let style = full.style_bar.unwrap();
+        assert_eq!(style.bottom(), full.toolbar.y - gap);
+        assert_eq!(style.x, full.toolbar.x);
+        assert!(style.intersect(&full.toolbar).is_none());
+
+        // Almost-fullscreen selection (12 px margins on all sides) -> equal `gap` inset from
+        // the selection's right and bottom edges, with style bar stacking cleanly above it.
+        let almost = Rect::new(12.0, 12.0, 1256.0, 696.0);
+        let almost_layout = place_panels(almost, screen, toolbar, Some(redact_style), reserve, gap);
+        assert_eq!(almost.right() - almost_layout.toolbar.right(), gap);
+        assert_eq!(almost.bottom() - almost_layout.toolbar.bottom(), gap);
+        let almost_style = almost_layout.style_bar.unwrap();
+        assert_eq!(almost_style.bottom(), almost_layout.toolbar.y - gap);
+
+        // Narrow screen where toolbar fits snugly below (48 px) but toolbar + style bar
+        // are too wide to sit side by side: toolbar stays outside below and style bar
+        // falls back cleanly above the toolbar without overlapping it.
+        let narrow_screen = Rect::new(0.0, 0.0, 800.0, 720.0);
+        let narrow_max = Rect::new(0.0, 0.0, 800.0, 672.0);
+        let narrow = place_panels(narrow_max, narrow_screen, toolbar, Some(redact_style), reserve, gap);
+        assert!(narrow.toolbar.y >= narrow_max.bottom());
+        let ns = narrow.style_bar.unwrap();
+        assert!(ns.x >= narrow_screen.x && ns.right() <= narrow_screen.right());
+        assert!(ns.y >= narrow_screen.y && ns.bottom() <= narrow_screen.bottom());
+        assert!(ns.intersect(&narrow.toolbar).is_none());
+    }
+
+    #[test]
+    fn dragged_toolbar_clamps_to_screen_and_keeps_style_bar_visible() {
+        let toolbar = (300.0, 42.0);
+        let style = (220.0, 34.0);
+        // Dragged past top-left clamps inside screen and places style bar below.
+        let tl = place_panels_at(Point::new(-50.0, -20.0), None, SCREEN, toolbar, Some(style), 8.0);
+        assert_eq!(tl.toolbar, Rect::new(0.0, 0.0, 300.0, 42.0));
+        assert_eq!(tl.style_bar, Some(Rect::new(0.0, 50.0, 220.0, 34.0)));
+
+        // Dragged to bottom-right clamps inside screen and flips style bar above.
+        let br = place_panels_at(Point::new(900.0, 790.0), None, SCREEN, toolbar, Some(style), 8.0);
+        assert_eq!(br.toolbar, Rect::new(700.0, 758.0, 300.0, 42.0));
+        assert_eq!(br.style_bar, Some(Rect::new(700.0, 716.0, 220.0, 34.0)));
+
+        // Nudging a toolbar horizontally while above the selection keeps the style bar
+        // above it (outside the selection) instead of flipping into the selection.
+        let sel = Rect::new(100.0, 300.0, 600.0, 460.0);
+        let above = place_panels_at(Point::new(220.0, 250.0), Some(sel), SCREEN, toolbar, Some(style), 8.0);
+        assert_eq!(above.style_bar, Some(Rect::new(220.0, 208.0, 220.0, 34.0)));
+        assert!(above.style_bar.unwrap().intersect(&sel).is_none());
+
+        // Nudging a snug taskbar toolbar horizontally keeps the style bar beside it outside `sel`.
+        let win_max = Rect::new(0.0, 0.0, 1000.0, 752.0);
+        let snug = place_panels_at(Point::new(600.0, 758.0), Some(win_max), SCREEN, toolbar, Some(style), 8.0);
+        let ss = snug.style_bar.unwrap();
+        assert!(ss.y >= win_max.bottom() && ss.intersect(&snug.toolbar).is_none());
     }
 
     #[test]
