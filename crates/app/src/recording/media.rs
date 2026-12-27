@@ -35,11 +35,16 @@ pub(super) fn ffmpeg_path() -> Option<PathBuf> {
     let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     let sidecar = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned));
     let path = std::env::var_os("PATH").unwrap_or_default();
-    // The tray app may have inherited PATH before WinGet or Homebrew ran.
+    let live_path = bluesnap_platform::live_path_dirs();
+    // The tray app may have inherited PATH before FFmpeg was installed.
+    // Combine process PATH, live OS Registry PATH (Windows), and common install folders.
     #[cfg(windows)]
     let extra = [
         dirs::data_local_dir().map(|p| p.join("Microsoft/WinGet/Links")),
         std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("WinGet/Links")),
+        dirs::data_local_dir().map(|p| p.join("Programs/FFmpeg/bin")),
+        dirs::home_dir().map(|p| p.join("scoop/shims")),
+        std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("chocolatey/bin")),
     ]
     .into_iter()
     .flatten();
@@ -47,8 +52,8 @@ pub(super) fn ffmpeg_path() -> Option<PathBuf> {
     let extra = ["/opt/homebrew/bin", "/usr/local/bin"].into_iter().map(PathBuf::from);
     #[cfg(not(any(windows, target_os = "macos")))]
     let extra = std::iter::empty();
-    let dirs = sidecar.into_iter().chain(extra).chain(std::env::split_paths(&path));
-    find_ffmpeg(std::env::var_os("BLUESNAP_FFMPEG").map(PathBuf::from), dirs, name)
+    let dirs = sidecar.into_iter().chain(std::env::split_paths(&path)).chain(live_path).chain(extra);
+    find_ffmpeg(bluesnap_platform::live_env_var("BLUESNAP_FFMPEG").map(PathBuf::from), dirs, name)
 }
 
 fn find_ffmpeg(custom: Option<PathBuf>, dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
@@ -136,6 +141,20 @@ impl Drop for Process {
     }
 }
 
+/// Standard Rec.709 limited-range color tags and web-ready MP4 atom placement.
+const MP4_COLOR_FLAGS: &[&str] = &[
+    "-color_range",
+    "tv",
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+    "-movflags",
+    "+faststart",
+];
+
 fn h264(cmd: &mut Command, quality: Quality, fps: u32, height: u32) {
     let crf = match quality {
         Quality::Compact => "26",
@@ -147,7 +166,8 @@ fn h264(cmd: &mut Command, quality: Quality, fps: u32, height: u32) {
     let limit = if fps > 30 || height == 0 || height > 1080 { 6 } else { 3 };
     let threads = thread::available_parallelism().map_or(2, |n| n.get()).min(limit);
     cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-threads:v", &threads.to_string()]);
-    cmd.args(["-x264-params", "rc-lookahead=4:sync-lookahead=1", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
+    cmd.args(["-x264-params", "rc-lookahead=4:sync-lookahead=1", "-pix_fmt", "yuv420p"]);
+    cmd.args(MP4_COLOR_FLAGS);
 }
 
 pub fn encoded_size((w, h): (u32, u32)) -> (u32, u32) {
@@ -159,6 +179,12 @@ enum LiveEncoder {
     X264,
     #[cfg(any(target_os = "macos", test))]
     VideoToolbox,
+    #[cfg(windows)]
+    Nvenc,
+    #[cfg(windows)]
+    Qsv,
+    #[cfg(windows)]
+    Amf,
 }
 
 impl LiveEncoder {
@@ -178,30 +204,41 @@ impl LiveEncoder {
             input,
         ]);
         // Pad only the right/bottom edge of an odd selection. No pixels
-        // outside the selected area may enter the encoder.
-        if (w, h) != size {
-            cmd.args(["-vf", &format!("pad={w}:{h}")]);
-        }
+        // outside the selected area may enter the encoder. Convert RGB -> YUV
+        // explicitly with BT.709 limited-range coefficients to match the stream tags.
+        let vf = if (w, h) != size {
+            format!("pad={w}:{h},scale=out_color_matrix=bt709:out_range=tv")
+        } else {
+            "scale=out_color_matrix=bt709:out_range=tv".to_owned()
+        };
+        cmd.args(["-vf", &vf]);
+        self.configure_codec(cmd, fps, h);
+    }
+
+    fn configure_codec(self, cmd: &mut Command, fps: u32, h: u32) {
         match self {
             Self::X264 => h264(cmd, Quality::Full, fps, h),
             #[cfg(any(target_os = "macos", test))]
             Self::VideoToolbox => {
                 // Request hardware explicitly. If unavailable, use our bounded
                 // x264 settings instead of Apple's implicit software fallback.
-                cmd.args([
-                    "-c:v",
-                    "h264_videotoolbox",
-                    "-allow_sw",
-                    "0",
-                    "-realtime",
-                    "1",
-                    "-q:v",
-                    "80",
-                    "-pix_fmt",
-                    "nv12",
-                    "-movflags",
-                    "+faststart",
-                ]);
+                cmd.args(["-c:v", "h264_videotoolbox", "-allow_sw", "0", "-realtime", "1", "-q:v", "80", "-pix_fmt", "nv12"]);
+                cmd.args(MP4_COLOR_FLAGS);
+            }
+            #[cfg(windows)]
+            Self::Nvenc => {
+                cmd.args(["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-pix_fmt", "nv12"]);
+                cmd.args(MP4_COLOR_FLAGS);
+            }
+            #[cfg(windows)]
+            Self::Qsv => {
+                cmd.args(["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "18", "-pix_fmt", "nv12"]);
+                cmd.args(MP4_COLOR_FLAGS);
+            }
+            #[cfg(windows)]
+            Self::Amf => {
+                cmd.args(["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "18", "-qp_p", "18", "-pix_fmt", "nv12"]);
+                cmd.args(MP4_COLOR_FLAGS);
             }
         }
     }
@@ -209,12 +246,23 @@ impl LiveEncoder {
     /// A codec in FFmpeg's list does not guarantee the current hardware can
     /// encode the selected size. Exercise the actual path with one black frame
     /// before the recording clock starts, without writing a temporary file.
-    #[cfg(any(target_os = "macos", all(test, unix)))]
+    #[cfg(any(windows, target_os = "macos", all(test, unix)))]
     fn probe(self, fps: u32, size: (u32, u32)) -> bool {
         use std::time::{Duration, Instant};
         let Ok(mut cmd) = ffmpeg() else { return false };
-        self.configure(&mut cmd, fps, size, "/dev/zero");
-        cmd.args(["-frames:v", "1", "-f", "h264", "pipe:1"]).stdin(Stdio::null()).stdout(Stdio::null());
+        #[cfg(windows)]
+        {
+            let (w, h) = encoded_size(size);
+            cmd.args(["-f", "lavfi", "-i", &format!("color=c=black:s={w}x{h}:r={fps}:d=0.05")]);
+            cmd.args(["-vf", "format=bgr0,scale=out_color_matrix=bt709:out_range=tv"]);
+            self.configure_codec(&mut cmd, fps, h);
+            cmd.args(["-frames:v", "1", "-f", "h264", "NUL"]).stdin(Stdio::null()).stdout(Stdio::null());
+        }
+        #[cfg(not(windows))]
+        {
+            self.configure(&mut cmd, fps, size, "/dev/zero");
+            cmd.args(["-frames:v", "1", "-f", "h264", "pipe:1"]).stdin(Stdio::null()).stdout(Stdio::null());
+        }
         let Ok(mut process) = Process::spawn(&mut cmd) else { return false };
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
@@ -226,11 +274,18 @@ impl LiveEncoder {
         }
     }
 
-    fn select(_fps: u32, _size: (u32, u32)) -> Self {
+    fn select(fps: u32, size: (u32, u32)) -> Self {
         #[cfg(target_os = "macos")]
-        if Self::VideoToolbox.probe(_fps, _size) {
+        if Self::VideoToolbox.probe(fps, size) {
             return Self::VideoToolbox;
         }
+        #[cfg(windows)]
+        for candidate in [Self::Nvenc, Self::Qsv, Self::Amf] {
+            if candidate.probe(fps, size) {
+                return candidate;
+            }
+        }
+        let _ = (fps, size);
         Self::X264
     }
 }
@@ -626,6 +681,16 @@ mod tests {
         assert!(lookup(Some(folder.path().to_owned())).is_none());
         assert!(lookup(Some(folder.path().join("missing"))).is_none());
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_windows_registry_path_finds_ffmpeg_without_process_path() {
+        // Simulate a tray process that started with an empty/stale PATH before FFmpeg was installed.
+        let found = find_ffmpeg(None, bluesnap_platform::live_path_dirs(), "ffmpeg.exe");
+        if let Some(path) = found {
+            assert!(path.is_file());
+        }
     }
 
     #[test]

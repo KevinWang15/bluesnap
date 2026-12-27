@@ -437,12 +437,9 @@ fn record_take(
         // never queue a backlog of full-resolution frames in memory.
         captured += 1;
         let due = frames(elapsed, CAPTURE_FPS) + 1;
-        // A sustained slowdown needs timestamp correction below. Feeding
-        // four duplicate 4K frames per capture would compound the slowdown.
-        let copies = match due.saturating_sub(written) {
-            count @ 2..=4 => count,
-            _ => 1,
-        };
+        // Cap duplicate copies per captured frame so brief stalls stay in wall-clock
+        // sync (avoiding uneven playback speed after retiming) without bursting the pipe.
+        let copies = due.saturating_sub(written).clamp(1, 6);
         let mut frame_shortcut = if post.is_some() { shortcut.take() } else { None };
         for copy in 0..copies {
             encoder.write(&frame.bgrx)?;

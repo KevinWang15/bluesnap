@@ -610,7 +610,7 @@ impl Setup {
 /// The capture overlay sits above ordinary applications. Explicitly close
 /// it when handing off to the browser or the user's terminal.
 fn installation_help(rechecked: bool, cx: &Context<CanvasView>) -> Div {
-    let custom = std::env::var_os("BLUESNAP_FFMPEG").is_some();
+    let custom = bluesnap_platform::live_env_var("BLUESNAP_FFMPEG").is_some();
     let (hint, command) = if custom {
         (
             "The file set in BLUESNAP_FFMPEG is missing or cannot run. Fix or remove this setting, then restart BlueSnap.",

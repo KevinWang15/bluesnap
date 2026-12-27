@@ -1,6 +1,7 @@
-//! Windows backend: GDI capture, `EnumWindows` + DWM for window bounds.
+//! Windows backend: DXGI HDR-aware capture with GDI fallback, `EnumWindows` + DWM for window bounds.
 
 mod audio;
+pub(crate) mod hdr;
 
 use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
@@ -29,9 +30,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, RGN_DIFF,
     ROP_CODE, ReleaseDC, SRCCOPY, SelectObject, SetWindowRgn,
 };
+use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
-    RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -299,6 +301,11 @@ impl Platform for Native {
 
     fn capture_region(&self, display: &DisplayInfo, rect: PixelRect) -> anyhow::Result<Image> {
         with_per_monitor_dpi(|| {
+            match hdr::capture_region_if_hdr(display.id as isize, rect) {
+                Ok(Some(image)) => return Ok(image),
+                Ok(None) => {}
+                Err(e) => log::debug!("DXGI HDR region capture unavailable, falling back to GDI: {e:#}"),
+            }
             let (x, y) = (display.bounds.x as i32 + rect.x, display.bounds.y as i32 + rect.y);
             let rc = RECT { left: x, top: y, right: x + rect.width, bottom: y + rect.height };
             // No CAPTUREBLT: with DWM it isn't needed, and it makes the cursor flicker
@@ -325,6 +332,20 @@ impl Platform for Native {
             };
             anyhow::ensure!((rect.width, rect.height) == (window.bounds.width, window.bounds.height),
                 "The recorded window changed size");
+            // On HDR monitors, GDI `PrintWindow` washes out hardware-accelerated HDR swapchains
+            // (such as Chrome HDR video). Prefer DXGI HDR capture cropped to the window bounds;
+            // overlapping third-party windows in front of it will appear, while BlueSnap's own
+            // floating controls stay excluded via `WDA_EXCLUDEFROMCAPTURE`.
+            match hdr::capture_window_rect_if_hdr(
+                display.id as isize,
+                rect,
+                display.bounds.width as i32,
+                display.bounds.height as i32,
+            ) {
+                Ok(Some(image)) => return Ok((image, rect)),
+                Ok(None) => {}
+                Err(e) => log::debug!("DXGI HDR window capture unavailable, falling back to PrintWindow: {e:#}"),
+            }
             let image = capture_dib(rect.width, rect.height, |mem, _| {
                 // Print the window itself, excluding the invisible resize frame.
                 SetWindowOrgEx(mem, frame.left + b - outer.left, frame.top + b - outer.top, null_mut());
@@ -739,22 +760,15 @@ impl Platform for Native {
     }
 }
 
-/// Reads a `REG_SZ` string value under `root\subkey`.
-fn reg_get_sz(root: HKEY, subkey: &str, name: Option<&str>) -> Option<String> {
+/// Reads a string value under `root\subkey` matching `flags` (e.g. `RRF_RT_REG_SZ`
+/// or `RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ`).
+fn reg_get_string(root: HKEY, subkey: &str, name: Option<&str>, flags: u32) -> Option<String> {
     let key = wide(subkey);
     let name_w = name.map(wide);
     let name_ptr = name_w.as_ref().map_or(null(), |v| v.as_ptr());
     let mut byte_len: u32 = 0;
     let status = unsafe {
-        RegGetValueW(
-            root,
-            key.as_ptr(),
-            name_ptr,
-            RRF_RT_REG_SZ,
-            null_mut(),
-            null_mut(),
-            &mut byte_len,
-        )
+        RegGetValueW(root, key.as_ptr(), name_ptr, flags, null_mut(), null_mut(), &mut byte_len)
     };
     if status != ERROR_SUCCESS || byte_len < 2 {
         return None;
@@ -766,7 +780,7 @@ fn reg_get_sz(root: HKEY, subkey: &str, name: Option<&str>) -> Option<String> {
             root,
             key.as_ptr(),
             name_ptr,
-            RRF_RT_REG_SZ,
+            flags,
             null_mut(),
             buf.as_mut_ptr().cast(),
             &mut actual,
@@ -777,6 +791,65 @@ fn reg_get_sz(root: HKEY, subkey: &str, name: Option<&str>) -> Option<String> {
     }
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+/// Reads a `REG_SZ` or `REG_EXPAND_SZ` string value under `root\subkey`, expanding
+/// `%VAR%` environment placeholders so live Registry `PATH` entries resolve cleanly.
+fn reg_get_env_string(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+    let raw = reg_get_string(root, subkey, Some(name), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ)?;
+    Some(if raw.contains('%') { expand_env_strings(&raw) } else { raw })
+}
+
+fn expand_env_strings(input: &str) -> String {
+    let src = wide(input);
+    let needed = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), null_mut(), 0) };
+    if needed == 0 {
+        return input.to_owned();
+    }
+    let mut out = vec![0u16; needed as usize];
+    let written = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), out.as_mut_ptr(), needed) };
+    if written == 0 {
+        return input.to_owned();
+    }
+    let end = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+    String::from_utf16_lossy(&out[..end])
+}
+
+const USER_ENV_KEY: &str = "Environment";
+const SYSTEM_ENV_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+
+/// Returns directories from the live Windows Registry System and User `Path`
+/// values so a long-running tray app sees newly installed tools (like FFmpeg)
+/// without needing a restart.
+pub fn live_path_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for (root, subkey) in [(HKEY_LOCAL_MACHINE, SYSTEM_ENV_KEY), (HKEY_CURRENT_USER, USER_ENV_KEY)] {
+        if let Some(raw) = reg_get_env_string(root, subkey, "Path") {
+            dirs.extend(std::env::split_paths(&OsString::from(raw)).filter(|p| !p.as_os_str().is_empty()));
+        }
+    }
+    dirs
+}
+
+/// Reads an environment variable from the current process first, falling back to
+/// the live Windows Registry (User then System) when unset in the process block.
+pub fn live_env_var(name: &str) -> Option<OsString> {
+    if let Some(val) = std::env::var_os(name) {
+        return Some(val);
+    }
+    for (root, subkey) in [(HKEY_CURRENT_USER, USER_ENV_KEY), (HKEY_LOCAL_MACHINE, SYSTEM_ENV_KEY)] {
+        if let Some(raw) = reg_get_env_string(root, subkey, name)
+            && !raw.is_empty()
+        {
+            return Some(OsString::from(raw));
+        }
+    }
+    None
+}
+
+/// Reads a `REG_SZ` string value under `root\subkey`.
+fn reg_get_sz(root: HKEY, subkey: &str, name: Option<&str>) -> Option<String> {
+    reg_get_string(root, subkey, name, RRF_RT_REG_SZ)
 }
 
 /// Writes a NUL-terminated UTF-16 `REG_SZ` value under `HKEY_CURRENT_USER\subkey`.
@@ -879,7 +952,18 @@ fn capture_under_cursor() -> anyhow::Result<Capture> {
         scale_factor: monitor_scale(monitor),
     };
 
-    let image = capture_rect(&rc, SRCCOPY | CAPTUREBLT)?;
+    let image = match hdr::capture_monitor_if_hdr(
+        monitor as isize,
+        (rc.right - rc.left) as u32,
+        (rc.bottom - rc.top) as u32,
+    ) {
+        Ok(Some(img)) => img,
+        Ok(None) => capture_rect(&rc, SRCCOPY | CAPTUREBLT)?,
+        Err(e) => {
+            log::warn!("DXGI HDR capture failed, falling back to GDI BitBlt: {e:#}");
+            capture_rect(&rc, SRCCOPY | CAPTUREBLT)?
+        }
+    };
     let captured = started.elapsed();
     let windows = visible_windows(&rc, &info.rcWork, display.scale_factor);
     log::debug!(
@@ -1126,5 +1210,16 @@ mod tests {
         assert!(is_snapped_or_filling(&rect(960, 516, 1920, 1032), &monitor, &work));
         assert!(is_snapped_or_filling(&work, &monitor, &work));
         assert!(is_snapped_or_filling(&monitor, &monitor, &work));
+    }
+
+    #[test]
+    fn live_registry_path_reads_and_expands_windows_paths() {
+        let expanded = expand_env_strings("%SystemRoot%\\System32");
+        assert!(!expanded.contains('%'), "expected %SystemRoot% to expand: {expanded}");
+        assert!(expanded.to_ascii_lowercase().ends_with("\\system32"), "unexpected expansion: {expanded}");
+
+        let dirs = live_path_dirs();
+        assert!(!dirs.is_empty(), "expected non-empty live Registry PATH");
+        assert!(dirs.iter().all(|d| d.is_absolute()), "expected absolute paths from Registry PATH: {dirs:?}");
     }
 }

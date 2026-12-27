@@ -79,6 +79,13 @@ impl Screen<'_> {
     }
 }
 
+impl Drop for Screen<'_> {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        crate::windows::hdr::release_cached_duplicator();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
     Mp4,

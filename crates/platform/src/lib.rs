@@ -463,7 +463,17 @@ mod tray;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::Native;
+pub use windows::{Native, live_env_var, live_path_dirs};
+
+#[cfg(not(target_os = "windows"))]
+pub fn live_path_dirs() -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn live_env_var(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name)
+}
 
 #[cfg(target_os = "macos")]
 mod macos;
